@@ -25,6 +25,7 @@ import type {
   SettingsTab,
   ThemePref,
   ThinkingMode,
+  UpdateCheck,
 } from '../../shared/api';
 import { Segmented } from './Segmented';
 import { Toggle } from './Toggle';
@@ -91,6 +92,7 @@ export function SettingsModal() {
   const [fetchingModels, setFetchingModels] = useState(false);
   const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
   const [manualModel, setManualModel] = useState('');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   // DingTalk draft state
   const [dingtalkDir, setDingtalkDir] = useState(settings.dingtalkDir);
@@ -230,6 +232,32 @@ export function SettingsModal() {
       if (res.path) setDingtalkDir(res.path);
     } catch (e) {
       toast(String(e), 'error');
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      const result = await rpc<UpdateCheck>('app.checkUpdates');
+      if (result.state === 'available') {
+        toast(result.notes || '退出应用后手动替换程序，本机用户数据会保留。', 'info', {
+          title: `发现新版本 ${result.version ?? ''}`,
+          ttl: 0,
+          action: {
+            label: '打开下载页',
+            run: () => {
+              if (!result.url) return;
+              void rpc('app.openExternal', { url: result.url }).catch((e) => toast(String(e), 'error'));
+            },
+          },
+        });
+      } else {
+        toast(result.state === 'unconfigured' ? '尚未配置发布源。' : '暂无适用的新版本。', 'info');
+      }
+    } catch (e) {
+      toast(`检查更新失败：${String(e)}`, 'error');
+    } finally {
+      setCheckingUpdate(false);
     }
   };
 
@@ -723,6 +751,15 @@ export function SettingsModal() {
 
                 <div className="form-actions end">
                   <span className="settings-version">DingTalkMate v{appVersion || '0.3.0'}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <RefreshCw size={13} className={checkingUpdate ? 'spin' : ''} />
+                    {checkingUpdate ? '检查中...' : '检查更新'}
+                  </button>
                   {isTauriRuntime() && (
                     <button type="button" className="btn danger" onClick={() => void rpc('app.quit')}>
                       <Power size={14} />

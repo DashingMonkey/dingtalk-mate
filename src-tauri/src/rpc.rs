@@ -5,11 +5,13 @@ use std::sync::Arc;
 use dingtalk_mate_core::{
     Service,
     model::{BindingInput, ModelProbeInput, ModelSaveInput, ProjectInput, Settings},
+    updates,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 use tokio::sync::Notify;
+use url::Url;
 
 use crate::{AppState, worker};
 
@@ -18,6 +20,8 @@ const ALLOWED_METHODS: &[&str] = &[
     "app.copy",
     "app.pickDirectory",
     "app.openPath",
+    "app.openExternal",
+    "app.checkUpdates",
     "app.quit",
     "window.minimize",
     "window.toggleMaximize",
@@ -112,6 +116,25 @@ fn open_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn open_external_url(raw: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|_| "外部链接格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("只允许打开 http/https 外部链接".to_string());
+    }
+    let href = parsed.as_str();
+    #[cfg(target_os = "windows")]
+    let spawned = std::process::Command::new("explorer").arg(href).spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open").arg(href).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawned = std::process::Command::new("xdg-open").arg(href).spawn();
+    spawned.map_err(|e| format!("无法打开外部链接：{e}"))?;
+    Ok(())
+}
+
 fn dispatch(
     app: &AppHandle,
     service: &Arc<Service>,
@@ -150,6 +173,21 @@ fn dispatch(
             let path: String = field(&params, "path")?;
             open_path(&path)?;
             ok()
+        }
+        "app.openExternal" => {
+            let url: String = field(&params, "url")?;
+            open_external_url(&url)?;
+            ok()
+        }
+        "app.checkUpdates" => {
+            let feed = updates::release_feed();
+            updates::check_updates(
+                feed.as_deref(),
+                env!("CARGO_PKG_VERSION"),
+                crate::node_platform(),
+                crate::node_arch(),
+            )
+            .map_err(err)
         }
         "app.quit" => {
             app.exit(0);

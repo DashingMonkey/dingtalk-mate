@@ -206,3 +206,11 @@ export interface PickDirectoryResult {
 export interface OkResult {
   ok: boolean;
 }
+
+/** 检查更新结果（参考 Collate）：unconfigured | current | available。 */
+export interface UpdateCheck {
+  state: 'unconfigured' | 'current' | 'available';
+  version?: string;
+  url?: string;
+  notes?: string;
+}

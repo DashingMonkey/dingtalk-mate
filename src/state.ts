@@ -21,7 +21,7 @@ import type {
 import { rpc } from './bridge';
 import { isActiveStatus } from './lib';
 import { applyAppearance } from './theme';
-import { createToast, dropToast, pushToast, type Toast, type ToastTone } from './toast';
+import { createToast, dropToast, pushToast, type Toast, type ToastOptions, type ToastTone } from './toast';
 
 export type { Toast, ToastTone } from './toast';
 
@@ -65,7 +65,7 @@ interface AppStore {
   setSearchQuery: (q: string) => void;
   selectTodo: (id: string | null) => void;
 
-  toast: (message: string, tone?: ToastTone) => void;
+  toast: (message: string, tone?: ToastTone, options?: ToastOptions) => void;
   dismissToast: (id: string) => void;
   dismissBindingPrompt: () => void;
   confirmBindingPrompt: (projectIds: string[]) => Promise<void>;
@@ -177,8 +177,8 @@ export const useApp = create<AppStore>((set, get) => ({
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   selectTodo: (selectedId) => set({ selectedId }),
 
-  toast: (message, tone = 'info') => {
-    const next = createToast(tone, message);
+  toast: (message, tone = 'info', options) => {
+    const next = createToast(tone, message, options);
     set((s) => ({ toasts: pushToast(s.toasts, next) }));
   },
 

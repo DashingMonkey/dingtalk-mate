@@ -8,6 +8,7 @@ pub mod model;
 pub mod secrets;
 pub mod service;
 pub mod store;
+pub mod updates;
 
 pub use error::{CoreError, Result};
 pub use model::{

@@ -3,6 +3,8 @@ export const IPC_METHODS = [
   'app.copy',
   'app.pickDirectory',
   'app.openPath',
+  'app.openExternal',
+  'app.checkUpdates',
   'app.quit',
   'window.minimize',
   'window.toggleMaximize',

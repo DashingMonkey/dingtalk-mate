@@ -500,6 +500,8 @@ CREATE INDEX IF NOT EXISTS idx_todos_created ON todos(created_at DESC);
 | `app.copy` | `{ text }` | `{ ok }` | 写系统剪贴板 |
 | `app.pickDirectory` | `{ initial? }` | `{ path: string \| null }` | 系统文件夹选择 |
 | `app.openPath` | `{ path }` | `{ ok }` | 在资源管理器中打开目录（可选） |
+| `app.openExternal` | `{ url }` | `{ ok }` | 用系统默认浏览器打开 http/https 外部链接（检查更新的「打开下载页」） |
+| `app.checkUpdates` | — | `{ state: 'unconfigured' \| 'current' \| 'available', version?, url?, notes? }` | 按 `shared/release.json` 的发布源（GitHub Releases API）检查更新，挑选当前平台产物 |
 | `window.minimize` / `window.toggleMaximize` / `window.close` | — | — | 窗口控制 |
 | `todo.complete` | `{ id, reply? }` | `{ todo }` | 标记完成；`reply` 存在时先保存草稿 |
 | `todo.reopen` | `{ id }` | `{ todo }` | 重开（→ pending） |

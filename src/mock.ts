@@ -379,12 +379,15 @@ export async function mockRpc<T>(method: string, params: unknown = {}): Promise<
     case 'app.pickDirectory':
       return { path: '/Users/dev/repos/new-project' } as T;
     case 'app.openPath':
+    case 'app.openExternal':
     case 'app.quit':
     case 'window.minimize':
     case 'window.toggleMaximize':
     case 'window.close':
     case 'window.show':
       return { ok: true } as T;
+    case 'app.checkUpdates':
+      return { state: 'current' } as T;
     case 'settings.save': {
       state.settings = { ...state.settings, ...(p as unknown as Settings) };
       return clone(state.settings) as T;

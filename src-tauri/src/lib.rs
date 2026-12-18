@@ -37,6 +37,14 @@ pub fn node_platform() -> &'static str {
     }
 }
 
+pub fn node_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn configure_macos_titlebar(win: &WebviewWindow) {
     use objc2::{MainThreadMarker, MainThreadOnly};

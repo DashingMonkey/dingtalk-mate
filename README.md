@@ -70,13 +70,14 @@ Windows 下可直接运行 `build.bat` 一键关闭旧进程、检查依赖、�
 - **人工在环应答台**：按 `## 定位结论`、`## SQL 语句`（可选）与 `## 建议回复` 结构化展示；支持任务状态机（`pending → detecting → reviewing → done / voided / ignored`）、按 `cid:mid` 去重、草稿编辑、一键复制与重检，绝不自动替你发消息。
 - **本地加密凭据库**：API Key 以 AES-256-GCM 加密保存在应用数据目录的 `secrets/` 中，明文在内存释放时通过 `zeroize` 清零。Windows 下主密钥 `vault.key` 额外使用系统 DPAPI（`CryptProtectData`）封装；macOS/Linux 下以 `0600` 权限落盘。Key 不会写入设置文件，也不回传渲染进程。
 - **托盘常驻与工作台主题**：支持单实例运行、关闭窗口最小化到系统托盘后台持续监听；提供浅色 / 深色 / 跟随系统主题与 4 种强调色（Jade / Amber / Slate / Rose），以及无网络依赖的本地演示模式。
+- **检查更新**：应用内「设置 → 外观与托盘」可一键检查 GitHub Releases 新版本，发现更新时通知里直接提供「打开下载页」（发布源配置见 `shared/release.json`）。
 
 ## 工程结构
 
 | 路径 | 职责 |
 | --- | --- |
 | `src/` | React 工作台（任务应答台、项目资产库、会话关联、AI 引擎与设置）、主题与内存 Mock 预览 |
-| `shared/` | 前端类型契约（`api.ts`）与 RPC 方法白名单（`methods.ts`，与后端静态对齐） |
+| `shared/` | 前端类型契约（`api.ts`）、RPC 方法白名单（`methods.ts`，与后端静态对齐）与检查更新发布源（`release.json`） |
 | `src-tauri/` | Tauri v2 原生窗口壳、单实例与系统托盘、白名单 RPC（`rpc.rs`）、后台轮询与分析 Worker（`worker.rs`） |
 | `core/src/dingtalk/` | 账号发现与日志 UID 解析（`account.rs`）、AES-ECB 页解密与 WAL 重建（`crypto.rs`）、只读快照解析（`snapshot.rs`） |
 | `core/src/builtin.rs` | 两阶段内置 AI 引擎：多厂商 Chat Completions 适配、Triage 分诊归并、多项目只读文件/SQL/Git 工具箱 |
