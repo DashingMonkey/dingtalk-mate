@@ -1,0 +1,471 @@
+use serde::{Deserialize, Serialize};
+
+pub const THEMES: [&str; 3] = ["system", "light", "dark"];
+pub const ACCENTS: [&str; 4] = ["jade", "amber", "slate", "rose"];
+pub const THINKING_MODES: [&str; 6] = ["default", "disabled", "enabled", "low", "medium", "high"];
+pub const INTENTS: [&str; 6] = ["bug", "field", "feasibility", "sql", "general", "chitchat"];
+
+/// 应用设置（对应 `settings` 表里的 JSON）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// system | light | dark
+    pub theme: String,
+    /// jade | amber | slate | rose
+    pub accent: String,
+    /// 空 = 自动发现钉钉账号目录
+    pub dingtalk_dir: String,
+    /// 空 = 自动从日志解析真实 UID
+    pub uid: String,
+    pub poll_interval_secs: u64,
+    /// 未命中群/人关联项目时，允许 AI 看到全量项目库做兜底路由
+    #[serde(default = "default_true")]
+    pub fallback_all_projects: bool,
+    /// 允许 AI 将同一会话/联系人的后续相关讨论自动归并到已有未完成任务
+    #[serde(default = "default_true")]
+    pub auto_merge_followups: bool,
+    /// 自动过滤寒暄/确认类非任务消息
+    #[serde(default = "default_true")]
+    pub filter_chitchat: bool,
+    /// 关闭窗口时最小化到系统托盘保持后台监听
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    /// 演示模式：不请求远程大模型，返回本地模拟分析结果
+    #[serde(default)]
+    pub demo_mode: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            accent: "jade".into(),
+            dingtalk_dir: String::new(),
+            uid: String::new(),
+            poll_interval_secs: 5,
+            fallback_all_projects: true,
+            auto_merge_followups: true,
+            filter_chitchat: true,
+            minimize_to_tray: true,
+            demo_mode: false,
+        }
+    }
+}
+
+impl Settings {
+    /// 收敛取值，避免前端/配置文件写入越界值。
+    pub fn sanitized(mut self) -> Self {
+        if !THEMES.contains(&self.theme.as_str()) {
+            self.theme = "system".into();
+        }
+        if !ACCENTS.contains(&self.accent.as_str()) {
+            self.accent = "jade".into();
+        }
+        self.poll_interval_secs = self.poll_interval_secs.clamp(3, 120);
+        self.dingtalk_dir = self.dingtalk_dir.trim().to_string();
+        self.uid = self.uid.trim().to_string();
+        self
+    }
+}
+
+/// 单次分析的工具调用轮数上限（对齐 Collate，固定不可配置）。
+pub const FIXED_MAX_ROUNDS: u32 = 48;
+
+/// 内置只读模型的连接配置（参考 Collate Provider 配置；API Key 单独加密存本地凭据库）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSettings {
+    /// deepseek | glm | dashscope | volcengine | gemini | openai | ollama | compatible
+    #[serde(default = "default_preset")]
+    pub preset_id: String,
+    pub base_url: String,
+    pub model: String,
+    /// default | disabled | enabled | low | medium | high
+    #[serde(default = "default_thinking")]
+    pub thinking: String,
+    pub max_rounds: u32,
+    pub timeout_secs: u64,
+}
+
+fn default_preset() -> String {
+    "deepseek".into()
+}
+
+fn default_thinking() -> String {
+    "default".into()
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self {
+            preset_id: "deepseek".into(),
+            base_url: "https://api.deepseek.com".into(),
+            model: "deepseek-flash".into(),
+            thinking: "default".into(),
+            max_rounds: FIXED_MAX_ROUNDS,
+            timeout_secs: 120,
+        }
+    }
+}
+
+/// 规范化 OpenAI 兼容接口 Base URL：去除结尾 `/` 与误粘贴的 `/chat/completions`，
+/// 后端请求时统一再拼一次 `/chat/completions`。
+pub fn normalize_base_url(raw: &str) -> String {
+    let mut url = raw.trim().trim_end_matches('/').to_string();
+    loop {
+        let lower = url.to_ascii_lowercase();
+        if let Some(prefix) = lower.strip_suffix("/chat/completions") {
+            let cut = prefix.len();
+            url.truncate(cut);
+            url = url.trim_end_matches('/').to_string();
+        } else {
+            break;
+        }
+    }
+    url
+}
+
+impl ModelSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.preset_id = self.preset_id.trim().to_lowercase();
+        if self.preset_id.is_empty() {
+            self.preset_id = "compatible".into();
+        }
+        self.base_url = normalize_base_url(&self.base_url);
+        // 核对 preset_id 与 base_url 域名是否一致，避免旧配置默认 deepseek 误套用方言
+        let url_lower = self.base_url.to_ascii_lowercase();
+        if !url_lower.is_empty() {
+            let domain_matches = match self.preset_id.as_str() {
+                "deepseek" => url_lower.contains("deepseek.com"),
+                "glm" => url_lower.contains("bigmodel.cn") || url_lower.contains("z.ai"),
+                "dashscope" => url_lower.contains("dashscope"),
+                "volcengine" => url_lower.contains("volces.com"),
+                "gemini" => url_lower.contains("generativelanguage.googleapis.com"),
+                "openai" => url_lower.contains("api.openai.com"),
+                "ollama" => url_lower.contains("127.0.0.1") || url_lower.contains("localhost"),
+                _ => true,
+            };
+            if !domain_matches {
+                self.preset_id = "compatible".into();
+            }
+        }
+        self.model = self.model.trim().to_string();
+        if !THINKING_MODES.contains(&self.thinking.as_str()) {
+            self.thinking = "default".into();
+        }
+        // 固定 48 轮，不允许通过配置修改
+        self.max_rounds = FIXED_MAX_ROUNDS;
+        self.timeout_secs = self.timeout_secs.clamp(15, 600);
+        self
+    }
+}
+
+/// 回传给前端的模型配置（只告诉有没有 Key，绝不回传 Key 本身）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub preset_id: String,
+    pub base_url: String,
+    pub model: String,
+    pub thinking: String,
+    pub max_rounds: u32,
+    pub timeout_secs: u64,
+    pub has_key: bool,
+}
+
+impl ModelInfo {
+    pub fn new(settings: &ModelSettings, has_key: bool) -> Self {
+        Self {
+            preset_id: settings.preset_id.clone(),
+            base_url: settings.base_url.clone(),
+            model: settings.model.clone(),
+            thinking: settings.thinking.clone(),
+            max_rounds: settings.max_rounds,
+            timeout_secs: settings.timeout_secs,
+            has_key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSaveInput {
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// 留空/省略表示不修改已保存的 Key
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_key: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProbeInput {
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProbe {
+    pub ok: bool,
+    pub message: String,
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelInfo {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+}
+
+/// 项目资产：名称、别名、备注、本地文件地址。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub path: String,
+    #[serde(default)]
+    pub notes: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub path: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// 群聊/联系人 ↔ 项目的多对多关联。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Binding {
+    pub id: String,
+    /// group | direct
+    pub kind: String,
+    /// 会话 cid 或对方 uid
+    pub target_id: String,
+    pub target_name: String,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    /// 由「完成/复制答案」自动沉淀的关联项目 ID（手动编辑保存后保留来源标记）
+    #[serde(default)]
+    pub auto_project_ids: Vec<String>,
+    /// 该会话专属的补充说明（如指定分支、客户环境等）
+    #[serde(default)]
+    pub hint: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: String,
+    pub target_id: String,
+    pub target_name: String,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationInfo {
+    pub cid: String,
+    #[serde(rename = "type")]
+    pub conv_type: String,
+    pub title: String,
+    pub other_uid: String,
+    pub member_count: i64,
+    pub last_modify: i64,
+}
+
+/// 归属在某个任务时间线下的单条钉钉消息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMessage {
+    pub id: String,
+    pub task_id: String,
+    pub msg_key: String,
+    pub sender_id: i64,
+    pub sender_name: String,
+    pub is_mine: bool,
+    pub content: String,
+    /// 该条消息附带的本地图片绝对路径（供多模态模型读取）
+    #[serde(default)]
+    pub images: Vec<String>,
+    pub msg_time: i64,
+    pub auto_merged: bool,
+}
+
+/// AI 只读工具调用轨迹条目。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolTraceEntry {
+    pub tool: String,
+    pub project: String,
+    pub args: String,
+    pub result_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Todo {
+    pub id: String,
+    pub msg_key: String,
+    pub msg_id: i64,
+    pub cid: String,
+    pub conv_type: String,
+    pub conv_title: String,
+    pub sender_id: i64,
+    pub sender_name: String,
+    /// AI 归纳的任务标题
+    pub title: String,
+    /// bug | field | feasibility | sql | general | chitchat
+    pub intent: String,
+    /// 主项目路径（兼容旧字段与快速打开目录）
+    pub project_path: String,
+    /// 命中的所有项目 ID
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    /// bound | fallback
+    pub routing_mode: String,
+    /// AI 路由/归并理由
+    pub routing_reason: String,
+    pub content: String,
+    /// 触发本任务的原始消息图片本地路径
+    #[serde(default)]
+    pub images: Vec<String>,
+    pub msg_time: i64,
+    /// mention | direct | mention_all | followup
+    pub trigger: String,
+    /// pending | detecting | reviewing | failed | stopped | done | voided | ignored
+    pub status: String,
+    pub error: Option<String>,
+    pub report_md: Option<String>,
+    pub reply_draft: Option<String>,
+    pub sql_snippet: Option<String>,
+    #[serde(default)]
+    pub tool_trace: Vec<ToolTraceEntry>,
+    #[serde(default)]
+    pub messages: Vec<TaskMessage>,
+    pub duration_ms: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub copied_at: Option<i64>,
+    pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub custom_prompt: String,
+    /// 分诊 AI 根据最近会话历史生成的上下文摘要（用于分析时理解指代与短消息）
+    #[serde(default)]
+    pub context_summary: String,
+}
+
+/// 新建待办的内部入参。
+#[derive(Debug, Clone)]
+pub struct NewTodo {
+    pub msg_key: String,
+    pub msg_id: i64,
+    pub cid: String,
+    pub conv_type: String,
+    pub conv_title: String,
+    pub sender_id: i64,
+    pub sender_name: String,
+    pub title: String,
+    pub intent: String,
+    pub project_path: String,
+    pub project_ids: Vec<String>,
+    pub routing_mode: String,
+    pub routing_reason: String,
+    pub content: String,
+    pub images: Vec<String>,
+    pub msg_time: i64,
+    pub trigger: String,
+    pub created_at: i64,
+    pub custom_prompt: String,
+    pub context_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStatus {
+    pub configured: bool,
+    pub dir: Option<String>,
+    pub version: Option<String>,
+    pub uid: Option<String>,
+    pub ok: bool,
+    pub error: Option<String>,
+    /// 未添加项目或未配置 AI 引擎时暂停监听（不读取聊天记录、不建任务）
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub pause_reason: Option<String>,
+    pub last_sync_at: Option<i64>,
+    pub last_sync_error: Option<String>,
+    pub conversation_count: i64,
+    pub message_count: i64,
+    pub latest_message_at: Option<i64>,
+    pub cursor_ms: Option<i64>,
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bootstrap {
+    pub settings: Settings,
+    pub projects: Vec<Project>,
+    pub bindings: Vec<Binding>,
+    pub todos: Vec<Todo>,
+    pub conversations: Vec<ConversationInfo>,
+    pub source: SourceStatus,
+    pub model: ModelInfo,
+    pub cursor_ms: Option<i64>,
+    pub app_version: String,
+}
+
+pub fn now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

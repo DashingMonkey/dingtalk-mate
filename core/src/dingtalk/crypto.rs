@@ -1,0 +1,346 @@
+//! 钉钉本地数据库解密：密钥派生、AES-128-ECB 页面解密、WAL 帧解密与校验和重建。
+//!
+//! 算法对齐 `qqshow/dingtalk-agent`（MIT）的 `internal/decrypt`：
+//! - V3（`<hash>_v3`）：`md5(pbkdf2_hmac_sha1(uid + salt, "666DingT", 1000, 32))` 的十六进制前 16 个字符；
+//! - V2（`<uid>_v2`）：`md5(uid)` 的十六进制前 16 个字符；
+//! - 每个 4096 字节的 SQLite 页用 AES-128-ECB 逐块解密。
+
+use std::{
+    fs,
+    io::{BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
+use base64::Engine as _;
+use md5::{Digest as _, Md5};
+use sha1::Sha1;
+
+use crate::error::{CoreError, Result};
+
+pub const PAGE_SIZE: usize = 4096;
+const WAL_HEADER_SIZE: usize = 32;
+const WAL_FRAME_HEADER_SIZE: usize = 24;
+const PBKDF2_ITERATIONS: u32 = 1000;
+const PBKDF2_KEY_LEN: usize = 32;
+const PBKDF2_SALT: &[u8] = b"666DingT"; // "666DingTalk888" 的前 8 字节
+
+pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// 给路径追加后缀（用于 `dingtalk.db` → `dingtalk.db-wal`）。
+pub fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+pub fn is_v2(account_dir: &Path) -> bool {
+    account_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().ends_with("_v2"))
+        .unwrap_or(false)
+}
+
+/// 读取 `<账户目录>/user_config`（base64 JSON）里的 salt。
+pub fn load_salt(account_dir: &Path) -> Result<String> {
+    let p = account_dir.join("user_config");
+    let raw = fs::read_to_string(&p)
+        .map_err(|e| CoreError::msg(format!("读取 V3 user_config 失败（{}）：{e}", p.display())))?;
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|e| CoreError::msg(format!("解码 V3 user_config 失败：{e}")))?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded)
+        .map_err(|e| CoreError::msg(format!("解析 V3 user_config 失败：{e}")))?;
+    let salt = match value.get("salt") {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if salt.is_empty() {
+        return Err(CoreError::msg("V3 user_config 中没有 salt 字段"));
+    }
+    Ok(salt)
+}
+
+/// V3 密钥派生：`md5(pbkdf2_sha1(uid + salt, "666DingT", 1000, 32))` 十六进制前 16 个 ASCII 字符。
+pub fn derive_key_v3(uid: &str, salt: &str) -> [u8; 16] {
+    let mut dk = [0u8; PBKDF2_KEY_LEN];
+    let password = format!("{uid}{salt}");
+    pbkdf2::pbkdf2_hmac::<Sha1>(password.as_bytes(), PBKDF2_SALT, PBKDF2_ITERATIONS, &mut dk);
+    let digest = Md5::digest(dk);
+    let hex = hex::encode(digest);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&hex.as_bytes()[..16]);
+    key
+}
+
+/// V2 密钥派生：`md5(uid)` 十六进制前 16 个 ASCII 字符。
+pub fn derive_key_v2(uid: &str) -> [u8; 16] {
+    let digest = Md5::digest(uid.as_bytes());
+    let hex = hex::encode(digest);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&hex.as_bytes()[..16]);
+    key
+}
+
+/// 按账户目录版本派生密钥。
+pub fn key_for(account_dir: &Path, uid: &str) -> Result<[u8; 16]> {
+    if is_v2(account_dir) {
+        Ok(derive_key_v2(uid))
+    } else {
+        let salt = load_salt(account_dir)?;
+        Ok(derive_key_v3(uid, &salt))
+    }
+}
+
+/// 用 uid 尝试解密数据库第一页的前 16 字节，判断密钥是否正确。
+pub fn check_key(account_dir: &Path, uid: &str) -> bool {
+    let Ok(key) = key_for(account_dir, uid) else {
+        return false;
+    };
+    let db = account_dir.join("DBFiles").join("dingtalk.db");
+    let Ok(mut f) = fs::File::open(db) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    if f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    decrypt_block_in_place(&key, &mut buf);
+    buf == *SQLITE_MAGIC
+}
+
+fn decrypt_block_in_place(key: &[u8; 16], buf: &mut [u8; 16]) {
+    let cipher = aes::Aes128::new(GenericArray::from_slice(key));
+    cipher.decrypt_block(GenericArray::from_mut_slice(buf));
+}
+
+fn ecb_decrypt_pages(key: &[u8; 16], data: &mut [u8]) {
+    let cipher = aes::Aes128::new(GenericArray::from_slice(key));
+    for chunk in data.as_chunks_mut::<16>().0 {
+        cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
+    }
+}
+
+/// 明文解密产物属敏感数据：Unix 下以 0600 创建并在写入前收紧已有文件权限。
+fn create_private_file(path: &Path) -> Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(fs::File::create(path)?)
+    }
+}
+
+/// 逐页解密整个数据库文件到 `dst`。不足一页的尾部原样拷贝。
+pub fn decrypt_pages(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<()> {
+    let input = fs::File::open(src)?;
+    let output = create_private_file(dst)?;
+    let mut reader = BufReader::with_capacity(1 << 20, input);
+    let mut writer = BufWriter::with_capacity(1 << 20, output);
+    let mut page = vec![0u8; PAGE_SIZE];
+    loop {
+        let mut filled = 0;
+        while filled < PAGE_SIZE {
+            let n = reader.read(&mut page[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        if filled == PAGE_SIZE {
+            ecb_decrypt_pages(key, &mut page);
+        } else {
+            let full_blocks = (filled / 16) * 16;
+            ecb_decrypt_pages(key, &mut page[..full_blocks]);
+        }
+        writer.write_all(&page[..filled])?;
+        if filled < PAGE_SIZE {
+            break;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn wal_checksum(data: &[u8], big_endian: bool, mut s0: u32, mut s1: u32) -> (u32, u32) {
+    for chunk in data.as_chunks::<8>().0 {
+        let (a, b) = if big_endian {
+            (
+                u32::from_be_bytes(chunk[..4].try_into().unwrap()),
+                u32::from_be_bytes(chunk[4..].try_into().unwrap()),
+            )
+        } else {
+            (
+                u32::from_le_bytes(chunk[..4].try_into().unwrap()),
+                u32::from_le_bytes(chunk[4..].try_into().unwrap()),
+            )
+        };
+        s0 = s0.wrapping_add(a).wrapping_add(s1);
+        s1 = s1.wrapping_add(b).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+/// 解密 WAL 的每一帧并重算校验和链，输出 SQLite 可接受的明文 WAL。
+/// 返回实际写入的帧数；截断的帧（拷贝时正在写）会被忽略。
+pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
+    let input = fs::File::open(src)?;
+    let mut reader = BufReader::with_capacity(1 << 20, input);
+    let mut header = [0u8; WAL_HEADER_SIZE];
+    if let Err(e) = reader.read_exact(&mut header) {
+        return Err(CoreError::msg(format!("读取 WAL 头失败：{e}")));
+    }
+    let magic = u32::from_be_bytes(header[..4].try_into().unwrap());
+    let big_endian = match magic {
+        0x377F_0682 => false,
+        0x377F_0683 => true,
+        other => return Err(CoreError::msg(format!("不支持的 WAL 魔数 0x{other:08x}"))),
+    };
+    let mut page_size = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
+    if page_size == 1 {
+        page_size = 65536;
+    }
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(CoreError::msg(format!("非法的 WAL 页大小 {page_size}")));
+    }
+
+    let output = create_private_file(dst)?;
+    let mut writer = BufWriter::with_capacity(1 << 20, output);
+    writer.write_all(&header)?;
+
+    let (mut s0, mut s1) = wal_checksum(&header[..24], big_endian, 0, 0);
+    let cipher = aes::Aes128::new(GenericArray::from_slice(key));
+    let mut frame_header = [0u8; WAL_FRAME_HEADER_SIZE];
+    let mut page = vec![0u8; page_size];
+    let mut frames = 0usize;
+
+    loop {
+        if reader.read_exact(&mut frame_header).is_err() {
+            break; // EOF 或截断的帧头
+        }
+        if let Err(e) = reader.read_exact(&mut page) {
+            // 拷贝时正在写入的不完整帧，忽略
+            let _ = e;
+            break;
+        }
+        for chunk in page.as_chunks_mut::<16>().0 {
+            cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
+        }
+        let (n0, n1) = wal_checksum(&frame_header[..8], big_endian, s0, s1);
+        let (n0, n1) = wal_checksum(&page, big_endian, n0, n1);
+        s0 = n0;
+        s1 = n1;
+        frame_header[16..20].copy_from_slice(&s0.to_be_bytes());
+        frame_header[20..24].copy_from_slice(&s1.to_be_bytes());
+        writer.write_all(&frame_header)?;
+        writer.write_all(&page)?;
+        frames += 1;
+    }
+    writer.flush()?;
+    Ok(frames)
+}
+
+fn file_signature(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("{}:{}", meta.len(), mtime)
+        }
+        Err(_) => "0:0".into(),
+    }
+}
+
+/// 钉钉源文件指纹：主库与 WAL 的大小、修改时间。
+pub fn fingerprint_source(db_path: &Path) -> String {
+    let wal = append_suffix(db_path, "-wal");
+    format!("{}|{}", file_signature(db_path), file_signature(&wal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_key_matches_reference_vector() {
+        // 用 Python hashlib 独立计算的向量
+        let key = derive_key_v3("1234567890", "6fba016574f53d898b8e5fdc9352ff15");
+        assert_eq!(std::str::from_utf8(&key).unwrap(), "2ccb0eaa9c96c8d1");
+    }
+
+    #[test]
+    fn derive_key_v2_matches_reference_vector() {
+        let key = derive_key_v2("1234567890");
+        assert_eq!(std::str::from_utf8(&key).unwrap(), "e807f1fcf82d132f");
+    }
+
+    #[test]
+    fn encrypt_decrypt_pages_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.db");
+        // 两页 + 尾部 100 字节
+        let total = PAGE_SIZE * 2 + 100;
+        let mut data: Vec<u8> = (0..total).map(|i| (i * 31 + 7) as u8).collect();
+        // 让前 16 字节是 SQLite magic，便于 check
+        data[..16].copy_from_slice(SQLITE_MAGIC);
+        fs::write(&plain, &data).unwrap();
+
+        let key = *b"0123456789abcdef";
+        let cipher = aes::Aes128::new(GenericArray::from_slice(&key));
+        let mut encrypted = data.clone();
+        for page in encrypted.chunks_mut(PAGE_SIZE) {
+            let full = (page.len() / 16) * 16;
+            for chunk in page[..full].as_chunks_mut::<16>().0 {
+                use aes::cipher::BlockEncrypt;
+                cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+            }
+        }
+        let enc_path = dir.path().join("enc.db");
+        fs::write(&enc_path, &encrypted).unwrap();
+        let out = dir.path().join("out.db");
+        decrypt_pages(&enc_path, &out, &key).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data);
+    }
+
+    #[test]
+    fn wal_checksum_is_order_sensitive() {
+        let data = [1u8, 0, 0, 0, 2, 0, 0, 0];
+        let (a0, a1) = wal_checksum(&data, false, 0, 0);
+        let (b0, b1) = wal_checksum(&data, true, 0, 0);
+        assert_ne!((a0, a1), (b0, b1));
+    }
+
+    #[test]
+    fn decrypt_wal_rejects_illegal_page_size_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_src = dir.path().join("bad-wal");
+        let out = dir.path().join("out-wal");
+        let mut header = [0u8; WAL_HEADER_SIZE];
+        header[..4].copy_from_slice(&0x377F_0682u32.to_be_bytes());
+        header[8..12].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+        fs::write(&wal_src, &header).unwrap();
+        let err = decrypt_wal(&wal_src, &out, &[0u8; 16]).unwrap_err();
+        assert!(err.to_string().contains("非法的 WAL 页大小"));
+        assert!(!out.exists(), "非法页大小不应创建输出文件");
+    }
+}

@@ -1,0 +1,658 @@
+import type {
+  Binding,
+  BindingSaveInput,
+  Bootstrap,
+  ModelInfo,
+  ModelProbe,
+  ModelSaveInput,
+  Project,
+  ProjectSaveInput,
+  RemoteModelInfo,
+  Settings,
+  Todo,
+} from '../shared/api';
+
+const now = Date.now();
+
+const state: Bootstrap = {
+  settings: {
+    theme: 'light',
+    accent: 'jade',
+    dingtalkDir: '/Users/dev/Library/Application Support/DingTalk/123456_v3',
+    uid: '10001',
+    pollIntervalSecs: 5,
+    fallbackAllProjects: true,
+    autoMergeFollowups: true,
+    filterChitchat: true,
+    minimizeToTray: true,
+    demoMode: true,
+  },
+  projects: [
+    {
+      id: 'proj_oms',
+      name: 'OMS 订单履约中台',
+      aliases: ['oms', '订单中心', 'oms-core', '履约'],
+      path: '/Users/dev/repos/oms-core',
+      notes: 'Spring Boot + MyBatis，负责下单、优惠券核销、售后单与库存预占',
+      createdAt: now - 86_400_000 * 5,
+      updatedAt: now - 86_400_000 * 2,
+    },
+    {
+      id: 'proj_wms',
+      name: 'WMS 仓储出库系统',
+      aliases: ['wms', '仓储', '出库单', '拣货'],
+      path: '/Users/dev/repos/wms-service',
+      notes: '管理出库波次、库存台账与三方物流回传',
+      createdAt: now - 86_400_000 * 4,
+      updatedAt: now - 86_400_000,
+    },
+    {
+      id: 'proj_bi',
+      name: 'BI 经营分析与对账报表',
+      aliases: ['bi', '报表', '对账', '月结SQL'],
+      path: '/Users/dev/repos/bi-reports',
+      notes: '包含 MyBatis XML 与 ClickHouse/MySQL 汇总口径 SQL',
+      createdAt: now - 86_400_000 * 3,
+      updatedAt: now - 3_600_000 * 6,
+    },
+  ],
+  bindings: [
+    {
+      id: 'bind_1',
+      kind: 'group',
+      targetId: 'cid_impl_north',
+      targetName: '华东实施交付支持群',
+      projectIds: ['proj_oms', 'proj_wms'],
+      autoProjectIds: [],
+      hint: '优先排查 release/2.8 分支，涉及大客户华东仓配置',
+      enabled: true,
+      createdAt: now - 86_400_000 * 2,
+      updatedAt: now - 3_600_000 * 5,
+    },
+    {
+      id: 'bind_2',
+      kind: 'direct',
+      targetId: '20002',
+      targetName: '周明（数据开发）',
+      projectIds: ['proj_bi', 'proj_oms'],
+      autoProjectIds: [],
+      hint: '常用对账报表与订单明细 SQL 口径',
+      enabled: true,
+      createdAt: now - 86_400_000,
+      updatedAt: now - 3_600_000 * 2,
+    },
+  ],
+  conversations: [
+    {
+      cid: 'cid_impl_north',
+      type: 'group',
+      title: '华东实施交付支持群',
+      otherUid: '',
+      memberCount: 26,
+      lastModify: now - 180_000,
+    },
+    {
+      cid: '10001:20002',
+      type: 'single',
+      title: '周明（数据开发）',
+      otherUid: '20002',
+      memberCount: 2,
+      lastModify: now - 900_000,
+    },
+    {
+      cid: 'cid_prod_pm',
+      type: 'group',
+      title: '订单产品需求评审群',
+      otherUid: '',
+      memberCount: 15,
+      lastModify: now - 2_400_000,
+    },
+  ],
+  todos: [
+    {
+      id: 'todo_1',
+      msgKey: 'mock_1',
+      msgId: 101,
+      cid: 'cid_impl_north',
+      convType: 'group',
+      convTitle: '华东实施交付支持群',
+      senderId: 30001,
+      senderName: '陈静（实施）',
+      title: '核实售后单部分退款时优惠券金额是否重复扣减',
+      intent: 'bug',
+      projectPath: '/Users/dev/repos/oms-core',
+      projectIds: ['proj_oms'],
+      routingMode: 'bound',
+      routingReason: '命中群聊「华东实施交付支持群」关联项目 OMS，并自动归并了同会话 1 条追问。',
+      content: '@我 客户反馈售后单做部分退款的时候，优惠券分摊金额被多扣了一次，麻烦看下代码是不是 bug？',
+      msgTime: now - 420_000,
+      trigger: 'mention',
+      status: 'reviewing',
+      error: null,
+      reportMd: `## 定位结论\n- **确认是 Bug**（部分退款分支未扣除已退优惠券分摊额）。\n- \`src/main/java/com/oms/refund/RefundCalcService.java:142\` 在计算 \`refundableAmount\` 时直接减去了整单 \`order.getCouponDiscount()\`，未按本次退款 SKU 占比分摊。\n- 补充检查：同文件 \`168\` 行的整单退款分支逻辑正常，因此仅部分退款会复现。\n\n## 建议回复\n确认是部分退款场景的 Bug：RefundCalcService.java:142 直接扣了整单优惠券金额，没有按本次退款商品金额做比例分摊。整单退不受影响，我这边排期修一下按子单分摊后提测。`,
+      replyDraft:
+        '确认是部分退款场景的 Bug：RefundCalcService.java:142 直接扣了整单优惠券金额，没有按本次退款商品金额做比例分摊。整单退不受影响，我这边排期修一下按子单分摊后提测。',
+      sqlSnippet: null,
+      toolTrace: [
+        {
+          tool: 'search_text',
+          project: 'OMS 订单履约中台',
+          args: 'query="couponDiscount" path="src/main/java/com/oms/refund"',
+          resultSummary: '命中 3 处引用',
+        },
+        {
+          tool: 'read_file',
+          project: 'OMS 订单履约中台',
+          args: 'path="src/main/java/com/oms/refund/RefundCalcService.java" lines=125..185',
+          resultSummary: '读取 61 行，定位到部分退款扣减逻辑',
+        },
+      ],
+      messages: [
+        {
+          id: 'm1',
+          taskId: 'todo_1',
+          msgKey: 'mock_1',
+          senderId: 30001,
+          senderName: '陈静（实施）',
+          isMine: false,
+          content: '@我 客户反馈售后单做部分退款的时候，优惠券分摊金额被多扣了一次，麻烦看下代码是不是 bug？',
+          msgTime: now - 420_000,
+          autoMerged: false,
+        },
+        {
+          id: 'm2',
+          taskId: 'todo_1',
+          msgKey: 'mock_1b',
+          senderId: 30001,
+          senderName: '陈静（实施）',
+          isMine: false,
+          content: '补充一下，整单全退的时候金额是对的，只有拆单部分退才不对。',
+          msgTime: now - 300_000,
+          autoMerged: true,
+        },
+      ],
+      durationMs: 2450,
+      createdAt: now - 420_000,
+      updatedAt: now - 290_000,
+      copiedAt: null,
+      completedAt: null,
+      customPrompt: '优先排查 release/2.8 分支，涉及大客户华东仓配置',
+      contextSummary: '',
+    },
+    {
+      id: 'todo_2',
+      msgKey: 'mock_2',
+      msgId: 102,
+      cid: '10001:20002',
+      convType: 'single',
+      convTitle: '周明（数据开发）',
+      senderId: 20002,
+      senderName: '周明（数据开发）',
+      title: '提取 BI 月结对账报表应收实收汇总 SQL',
+      intent: 'sql',
+      projectPath: '/Users/dev/repos/bi-reports',
+      projectIds: ['proj_bi'],
+      routingMode: 'bound',
+      routingReason: '命中联系人「周明（数据开发）」关联项目 BI 经营分析与对账报表。',
+      content: '能不能把月结对账报表里按门店汇总应收和实收的那个 SQL 发我一下？我要核对下口径。',
+      msgTime: now - 1_200_000,
+      trigger: 'direct',
+      status: 'reviewing',
+      error: null,
+      reportMd: `## 定位结论\n- 在 \`mapper/MonthlyReconcileMapper.xml:54-82\` 找到月结对账按门店汇总 SQL。\n- 关键口径：排除了 \`status = 'CANCELLED'\` 与 \`is_test_store = 1\` 的测试门店，实收金额为 \`paid_amount - refunded_amount\`。\n\n## SQL 语句\n\`\`\`sql\nSELECT\n  o.store_id,\n  s.store_name,\n  SUM(o.receivable_amount) AS total_receivable,\n  SUM(o.paid_amount - IFNULL(o.refunded_amount, 0)) AS total_received\nFROM oms_order_settlement o\nJOIN dim_store s ON s.id = o.store_id\nWHERE o.bill_month = #{billMonth}\n  AND o.status <> 'CANCELLED'\n  AND s.is_test_store = 0\nGROUP BY o.store_id, s.store_name\nORDER BY total_received DESC;\n\`\`\`\n\n## 建议回复\n在 MonthlyReconcileMapper.xml:54 找到月结对账汇总 SQL 了，口径排除了已取消单和测试门店（is_test_store = 0），实收是 paid_amount 减 refunded_amount，SQL 我直接贴下面。`,
+      replyDraft:
+        '在 MonthlyReconcileMapper.xml:54 找到月结对账汇总 SQL 了，口径排除了已取消单和测试门店（is_test_store = 0），实收是 paid_amount 减 refunded_amount，SQL 我直接贴下面。',
+      sqlSnippet: `SELECT
+  o.store_id,
+  s.store_name,
+  SUM(o.receivable_amount) AS total_receivable,
+  SUM(o.paid_amount - IFNULL(o.refunded_amount, 0)) AS total_received
+FROM oms_order_settlement o
+JOIN dim_store s ON s.id = o.store_id
+WHERE o.bill_month = #{billMonth}
+  AND o.status <> 'CANCELLED'
+  AND s.is_test_store = 0
+GROUP BY o.store_id, s.store_name
+ORDER BY total_received DESC;`,
+      toolTrace: [
+        {
+          tool: 'search_sql',
+          project: 'BI 经营分析与对账报表',
+          args: 'query="receivable_amount"',
+          resultSummary: '命中 mapper/MonthlyReconcileMapper.xml',
+        },
+        {
+          tool: 'read_file',
+          project: 'BI 经营分析与对账报表',
+          args: 'path="mapper/MonthlyReconcileMapper.xml" lines=45..95',
+          resultSummary: '提取完整 SELECT 汇总语句',
+        },
+      ],
+      messages: [
+        {
+          id: 'm3',
+          taskId: 'todo_2',
+          msgKey: 'mock_2',
+          senderId: 20002,
+          senderName: '周明（数据开发）',
+          isMine: false,
+          content: '能不能把月结对账报表里按门店汇总应收和实收的那个 SQL 发我一下？我要核对下口径。',
+          msgTime: now - 1_200_000,
+          autoMerged: false,
+        },
+      ],
+      durationMs: 1820,
+      createdAt: now - 1_200_000,
+      updatedAt: now - 1_180_000,
+      copiedAt: null,
+      completedAt: null,
+      customPrompt: '常用对账报表与订单明细 SQL 口径',
+      contextSummary: '',
+    },
+    {
+      id: 'todo_3',
+      msgKey: 'mock_3',
+      msgId: 103,
+      cid: 'cid_prod_pm',
+      convType: 'group',
+      convTitle: '订单产品需求评审群',
+      senderId: 40001,
+      senderName: '林峰（产品）',
+      title: '评估出库单页面新增「强制波次合单」按钮的可行性',
+      intent: 'feasibility',
+      projectPath: '/Users/dev/repos/wms-service',
+      projectIds: ['proj_wms'],
+      routingMode: 'fallback',
+      routingReason: '该群未显式绑定项目，已通过全量项目库别名「出库单 / 波次」兜底路由至 WMS 仓储出库系统。',
+      content: '@我 能不能在出库单列表页加一个“强制波次合单”按钮，允许跨货主合并拣货？先帮我看看改动大不大。',
+      msgTime: now - 2_600_000,
+      trigger: 'mention',
+      status: 'reviewing',
+      error: null,
+      reportMd: `## 定位结论\n- **可行，但属于中等改造（约 3~4 人日）**，不建议直接放开跨货主合单。\n- \`src/wave/WaveMergeValidator.java:48\` 强校验了 \`ownerId\` 一致性；下游 \`PickingTaskService.java:210\` 依赖单一 \`ownerId\` 回写账套与库存扣减。\n- 如需支持，需要给波次明细表增加 \`owner_id\` 维度并拆分回传逻辑。\n\n## 建议回复\n看了下 WMS 代码，目前波次表和拣货回传都是按单货主设计的（WaveMergeValidator.java:48 强校验 ownerId 一致），放开跨货主合单要改波次明细表结构和下游库存回写，大概 3~4 人日；如果只做同货主强制合单，半天就能上。`,
+      replyDraft:
+        '看了下 WMS 代码，目前波次表和拣货回传都是按单货主设计的（WaveMergeValidator.java:48 强校验 ownerId 一致），放开跨货主合单要改波次明细表结构和下游库存回写，大概 3~4 人日；如果只做同货主强制合单，半天就能上。',
+      sqlSnippet: null,
+      toolTrace: [
+        {
+          tool: 'search_text',
+          project: 'WMS 仓储出库系统',
+          args: 'query="WaveMerge"',
+          resultSummary: '定位到 WaveMergeValidator.java 与 PickingTaskService.java',
+        },
+      ],
+      messages: [
+        {
+          id: 'm4',
+          taskId: 'todo_3',
+          msgKey: 'mock_3',
+          senderId: 40001,
+          senderName: '林峰（产品）',
+          isMine: false,
+          content: '@我 能不能在出库单列表页加一个“强制波次合单”按钮，允许跨货主合并拣货？先帮我看看改动大不大。',
+          msgTime: now - 2_600_000,
+          autoMerged: false,
+        },
+      ],
+      durationMs: 2940,
+      createdAt: now - 2_600_000,
+      updatedAt: now - 2_580_000,
+      copiedAt: null,
+      completedAt: null,
+      customPrompt: '',
+      contextSummary: '',
+    },
+  ],
+  source: {
+    configured: true,
+    dir: '/Users/dev/Library/Application Support/DingTalk/123456_v3',
+    version: 'v3',
+    uid: '10001',
+    ok: true,
+    error: null,
+    paused: false,
+    pauseReason: null,
+    lastSyncAt: now - 4000,
+    lastSyncError: null,
+    conversationCount: 3,
+    messageCount: 1284,
+    latestMessageAt: now - 180_000,
+    cursorMs: now - 180_000,
+    fingerprint: 'demo-wal-ok',
+  },
+  model: {
+    presetId: 'deepseek',
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-flash',
+    thinking: 'default',
+    maxRounds: 48,
+    timeoutSecs: 120,
+    hasKey: true,
+  },
+  cursorMs: now - 180_000,
+  appVersion: '0.3.0-preview',
+};
+
+function clone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v));
+}
+
+function bindingTargetForTodo(todo: Todo) {
+  if (todo.convType === 'single') {
+    const sender = String(todo.senderId);
+    const matchIds = [todo.cid];
+    if (todo.senderId > 0) matchIds.push(sender);
+    const other = todo.cid.split(':').pop();
+    if (other && !matchIds.includes(other)) matchIds.push(other);
+    return {
+      kind: 'direct' as const,
+      primaryId: todo.senderId > 0 ? sender : todo.cid,
+      name: todo.senderName || todo.convTitle,
+      matchIds,
+    };
+  }
+  return {
+    kind: 'group' as const,
+    primaryId: todo.cid,
+    name: todo.convTitle,
+    matchIds: [todo.cid],
+  };
+}
+
+function findBindingForTodo(todo: Todo): Binding | undefined {
+  const target = bindingTargetForTodo(todo);
+  return state.bindings.find(
+    (b) => b.kind === target.kind && (b.targetId === target.primaryId || target.matchIds.includes(b.targetId)),
+  );
+}
+
+export async function mockRpc<T>(method: string, params: unknown = {}): Promise<T> {
+  const p = (params ?? {}) as Record<string, unknown>;
+  switch (method) {
+    case 'app.bootstrap':
+      return clone(state) as T;
+    case 'app.copy':
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(String(p.text ?? '')).catch(() => {});
+      }
+      return { ok: true } as T;
+    case 'app.pickDirectory':
+      return { path: '/Users/dev/repos/new-project' } as T;
+    case 'app.openPath':
+    case 'app.quit':
+    case 'window.minimize':
+    case 'window.toggleMaximize':
+    case 'window.close':
+    case 'window.show':
+      return { ok: true } as T;
+    case 'settings.save': {
+      state.settings = { ...state.settings, ...(p as unknown as Settings) };
+      return clone(state.settings) as T;
+    }
+    case 'project.save': {
+      const input = p as unknown as ProjectSaveInput;
+      const ts = Date.now();
+      if (input.id) {
+        const idx = state.projects.findIndex((x) => x.id === input.id);
+        if (idx >= 0) {
+          state.projects[idx] = { ...state.projects[idx], ...input, id: input.id, updatedAt: ts };
+          return clone(state.projects[idx]) as T;
+        }
+      }
+      const created: Project = {
+        id: `proj_${ts}`,
+        name: input.name,
+        aliases: input.aliases ?? [],
+        path: input.path,
+        notes: input.notes ?? '',
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      state.projects.unshift(created);
+      return clone(created) as T;
+    }
+    case 'project.delete': {
+      const id = String(p.id ?? '');
+      state.projects = state.projects.filter((x) => x.id !== id);
+      state.bindings = state.bindings.map((b) => ({
+        ...b,
+        projectIds: b.projectIds.filter((pid) => pid !== id),
+      }));
+      return { ok: true } as T;
+    }
+    case 'binding.save': {
+      const input = p as unknown as BindingSaveInput;
+      const ts = Date.now();
+      if (input.id) {
+        const idx = state.bindings.findIndex((x) => x.id === input.id);
+        if (idx >= 0) {
+          const old = state.bindings[idx];
+          const autoProjectIds = (input.projectIds ?? []).filter((pid) => (old.autoProjectIds ?? []).includes(pid));
+          state.bindings[idx] = {
+            ...old,
+            ...input,
+            id: input.id,
+            autoProjectIds,
+            updatedAt: ts,
+          };
+          return clone(state.bindings[idx]) as T;
+        }
+      }
+      const created: Binding = {
+        id: `bind_${ts}`,
+        kind: input.kind,
+        targetId: input.targetId,
+        targetName: input.targetName,
+        projectIds: input.projectIds ?? [],
+        autoProjectIds: [],
+        hint: input.hint ?? '',
+        enabled: input.enabled ?? true,
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      state.bindings.unshift(created);
+      return clone(created) as T;
+    }
+    case 'binding.delete': {
+      const id = String(p.id ?? '');
+      state.bindings = state.bindings.filter((x) => x.id !== id);
+      return { ok: true } as T;
+    }
+    case 'binding.toggle': {
+      const id = String(p.id ?? '');
+      const enabled = Boolean(p.enabled);
+      const item = state.bindings.find((x) => x.id === id);
+      if (item) {
+        item.enabled = enabled;
+        item.updatedAt = Date.now();
+      }
+      return clone(item) as T;
+    }
+    case 'todo.complete': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo) {
+        todo.status = 'done';
+        if (typeof p.reply === 'string') todo.replyDraft = p.reply;
+        todo.completedAt = Date.now();
+        todo.updatedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
+    case 'todo.void': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo) {
+        todo.status = 'voided';
+        todo.updatedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
+    case 'todo.stop': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo && (todo.status === 'pending' || todo.status === 'detecting')) {
+        todo.status = 'stopped';
+        todo.error = null;
+        todo.updatedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
+    case 'todo.setProjects': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (!todo) return clone(todo) as T;
+      const ids = Array.from(new Set((Array.isArray(p.projectIds) ? (p.projectIds as string[]) : []).filter(Boolean)));
+      const matched = ids
+        .map((pid) => state.projects.find((proj) => proj.id === pid))
+        .filter((proj): proj is NonNullable<typeof proj> => Boolean(proj));
+      if (matched.length === 0) {
+        throw new Error('请至少选择一个关联项目');
+      }
+      todo.projectIds = matched.map((proj) => proj.id);
+      todo.projectPath = matched[0].path;
+      todo.routingMode = 'manual';
+      todo.routingReason = `已手动改派关联项目：${matched.map((proj) => proj.name).join('、')}`;
+      if (!['done', 'voided', 'ignored'].includes(todo.status)) {
+        todo.status = 'stopped';
+        todo.error = null;
+        todo.reportMd = null;
+        todo.replyDraft = null;
+        todo.sqlSnippet = null;
+        todo.toolTrace = [];
+        todo.durationMs = null;
+        todo.copiedAt = null;
+        todo.completedAt = null;
+      }
+      todo.updatedAt = Date.now();
+      return clone(todo) as T;
+    }
+    case 'todo.ignore': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo) {
+        todo.status = 'ignored';
+        todo.updatedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
+    case 'todo.recheck':
+    case 'todo.reopen': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo) {
+        todo.status = 'reviewing';
+        todo.error = null;
+        todo.updatedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
+    case 'todo.delete': {
+      state.todos = state.todos.filter((t) => t.id !== p.id);
+      return { ok: true } as T;
+    }
+    case 'todo.saveDraft': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo) {
+        todo.replyDraft = String(p.reply ?? '');
+        todo.updatedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
+    case 'todo.markCopied': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo) {
+        todo.copiedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
+    case 'todo.bindingCandidates': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (!todo) return [] as T;
+      const traceProjects = new Set(
+        todo.toolTrace
+          .filter(
+            (t) =>
+              t.tool !== 'expand_projects' &&
+              !t.resultSummary.startsWith('工具执行失败') &&
+              !t.resultSummary.startsWith('工具参数不是合法 JSON'),
+          )
+          .map((t) => t.project),
+      );
+      const evidenceIds = todo.projectIds.filter((pid) =>
+        state.projects.some((proj) => proj.id === pid && traceProjects.has(proj.name)),
+      );
+      if (evidenceIds.length === 0) return [] as T;
+      const binding = findBindingForTodo(todo);
+      if (binding && !binding.enabled) return [] as T;
+      const bound = new Set(binding?.projectIds ?? []);
+      const list = evidenceIds
+        .filter((pid) => !bound.has(pid))
+        .map((pid) => state.projects.find((proj) => proj.id === pid))
+        .filter((proj): proj is Project => Boolean(proj));
+      return clone(list) as T;
+    }
+    case 'todo.rememberProjects': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (!todo) return null as T;
+      const ids = Array.isArray(p.projectIds) ? (p.projectIds as string[]) : [];
+      const target = bindingTargetForTodo(todo);
+      let binding = findBindingForTodo(todo);
+      if (binding && !binding.enabled) return null as T;
+      if (!binding) {
+        binding = {
+          id: `bind_${Date.now()}`,
+          kind: target.kind,
+          targetId: target.primaryId,
+          targetName: target.name,
+          projectIds: [],
+          autoProjectIds: [],
+          hint: '',
+          enabled: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        state.bindings.unshift(binding);
+      }
+      for (const pid of ids) {
+        if (state.projects.some((proj) => proj.id === pid) && !binding.projectIds.includes(pid)) {
+          binding.projectIds.push(pid);
+          binding.autoProjectIds.push(pid);
+        }
+      }
+      binding.updatedAt = Date.now();
+      return clone(binding) as T;
+    }
+    case 'model.save': {
+      const input = p as unknown as ModelSaveInput;
+      const next: ModelInfo = {
+        presetId: input.presetId,
+        baseUrl: input.baseUrl,
+        model: input.model,
+        thinking: input.thinking,
+        maxRounds: 48,
+        timeoutSecs: input.timeoutSecs,
+        hasKey: input.clearKey ? false : Boolean(input.apiKey) || state.model.hasKey,
+      };
+      state.model = next;
+      return clone(next) as T;
+    }
+    case 'model.probe': {
+      const probe: ModelProbe = { ok: true, message: '连接正常（预览模式）', latencyMs: 142 };
+      return probe as T;
+    }
+    case 'model.fetchModels': {
+      const list: RemoteModelInfo[] = [
+        { id: 'deepseek-flash', contextTokens: 1_000_000 },
+        { id: 'deepseek-v4-pro', contextTokens: 1_000_000 },
+      ];
+      return list as T;
+    }
+    case 'source.refresh': {
+      state.source.lastSyncAt = Date.now();
+      return clone(state.source) as T;
+    }
+    case 'source.resetCursor': {
+      state.source.cursorMs = Date.now();
+      return clone(state.source) as T;
+    }
+    case 'demo.seed':
+      return { ok: true } as T;
+    default:
+      return { ok: true } as T;
+  }
+}

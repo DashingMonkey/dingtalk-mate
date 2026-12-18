@@ -1,0 +1,740 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  Database,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  Palette,
+  Plus,
+  Power,
+  RefreshCw,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { isTauriRuntime, rpc } from '../bridge';
+import { ACCENT_THEMES, PROVIDER_PRESETS, THINKING_OPTIONS, formatRelativeTime, presetById } from '../lib';
+import { useApp } from '../state';
+import type {
+  ModelProbe,
+  PickDirectoryResult,
+  RemoteModelInfo,
+  SettingsTab,
+  ThemePref,
+  ThinkingMode,
+} from '../../shared/api';
+import { Segmented } from './Segmented';
+import { Toggle } from './Toggle';
+import { InfoTip } from './InfoTip';
+import { ScrollArea } from './ScrollArea';
+
+const TABS: { id: SettingsTab; label: string }[] = [
+  { id: 'providers', label: '模型服务' },
+  { id: 'triage', label: '分诊与路由' },
+  { id: 'source', label: '钉钉数据源' },
+  { id: 'appearance', label: '外观与托盘' },
+];
+
+function formatContextTokens(tokens: number | null | undefined): string {
+  if (!tokens || tokens <= 0) return '';
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}K`;
+  }
+  return String(tokens);
+}
+
+function chatEndpointPreview(baseUrl: string): string {
+  const trimmed = baseUrl
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/+$/, '');
+  if (!trimmed) return '';
+  return `${trimmed}/chat/completions`;
+}
+
+export function SettingsModal() {
+  const open = useApp((s) => s.settingsOpen);
+  const tab = useApp((s) => s.settingsTab);
+  const setTab = useApp((s) => s.setSettingsTab);
+  const close = useApp((s) => s.closeSettings);
+  const settings = useApp((s) => s.settings);
+  const model = useApp((s) => s.model);
+  const source = useApp((s) => s.source);
+  const appVersion = useApp((s) => s.appVersion);
+  const saveSettings = useApp((s) => s.saveSettings);
+  const saveModel = useApp((s) => s.saveModel);
+  const probeModel = useApp((s) => s.probeModel);
+  const fetchRemoteModels = useApp((s) => s.fetchRemoteModels);
+  const refreshSource = useApp((s) => s.refreshSource);
+  const resetCursor = useApp((s) => s.resetCursor);
+  const toast = useApp((s) => s.toast);
+
+  // Model draft state
+  const [presetId, setPresetId] = useState(model.presetId);
+  const [baseUrl, setBaseUrl] = useState(model.baseUrl);
+  const [modelName, setModelName] = useState(model.model);
+  const [thinking, setThinking] = useState<ThinkingMode>(model.thinking);
+  const [timeoutSecs, setTimeoutSecs] = useState(model.timeoutSecs);
+  const [apiKey, setApiKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [clearKey, setClearKey] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [probeRes, setProbeRes] = useState<ModelProbe | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
+  const [manualModel, setManualModel] = useState('');
+
+  // DingTalk draft state
+  const [dingtalkDir, setDingtalkDir] = useState(settings.dingtalkDir);
+  const [uid, setUid] = useState(settings.uid);
+  const [pollSecs, setPollSecs] = useState(settings.pollIntervalSecs);
+
+  useEffect(() => {
+    if (!open) return;
+    setPresetId(model.presetId);
+    setBaseUrl(model.baseUrl);
+    setModelName(model.model);
+    setThinking(model.thinking);
+    setTimeoutSecs(model.timeoutSecs);
+    setApiKey('');
+    setShowKey(false);
+    setClearKey(false);
+    setProbeRes(null);
+    setRemoteModels([]);
+    setManualModel('');
+  }, [open, model.presetId, model.baseUrl, model.model, model.thinking, model.timeoutSecs, model.hasKey]);
+
+  useEffect(() => {
+    if (!open) return;
+    setDingtalkDir(settings.dingtalkDir);
+    setUid(settings.uid);
+    setPollSecs(settings.pollIntervalSecs);
+  }, [open, settings.dingtalkDir, settings.uid, settings.pollIntervalSecs]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, close]);
+
+  const activePreset = presetById(presetId);
+  const endpointPreview = chatEndpointPreview(baseUrl);
+  const keyReady = Boolean(model.hasKey) || !activePreset.needsKey;
+
+  const remoteCtxMap = useMemo(() => new Map(remoteModels.map((m) => [m.id, m.contextTokens])), [remoteModels]);
+
+  const modelChoices = useMemo(
+    () =>
+      Array.from(
+        new Set([...remoteModels.map((m) => m.id), ...activePreset.models, ...(modelName ? [modelName] : [])]),
+      ),
+    [remoteModels, activePreset.models, modelName],
+  );
+
+  if (!open) return null;
+
+  const selectPreset = (id: string) => {
+    const p = presetById(id);
+    setPresetId(p.id);
+    setBaseUrl(p.baseUrl);
+    setModelName(p.defaultModel || '');
+    setRemoteModels([]);
+    setProbeRes(null);
+    setManualModel('');
+  };
+
+  const addManualModel = () => {
+    const id = manualModel.trim();
+    if (!id) return;
+    setModelName(id);
+    setManualModel('');
+  };
+
+  const handleSaveModel = async () => {
+    setSavingModel(true);
+    try {
+      await saveModel({
+        presetId,
+        baseUrl: baseUrl.trim(),
+        model: modelName.trim(),
+        thinking,
+        timeoutSecs: Number(timeoutSecs) || 120,
+        apiKey: apiKey.trim() || undefined,
+        clearKey,
+      });
+      setApiKey('');
+      setClearKey(false);
+      setShowKey(false);
+    } catch (e) {
+      toast(String(e), 'error');
+    } finally {
+      setSavingModel(false);
+    }
+  };
+
+  const handleProbe = async () => {
+    setProbing(true);
+    setProbeRes(null);
+    try {
+      const res = await probeModel({
+        presetId,
+        baseUrl: baseUrl.trim(),
+        model: modelName.trim(),
+        timeoutSecs: Number(timeoutSecs) || 30,
+        apiKey: apiKey.trim() || undefined,
+      });
+      setProbeRes(res);
+    } catch (e) {
+      setProbeRes({ ok: false, message: String(e), latencyMs: null });
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleFetchModels = async () => {
+    setFetchingModels(true);
+    try {
+      const list = await fetchRemoteModels({
+        presetId,
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim() || undefined,
+      });
+      setRemoteModels(list);
+      toast(`已拉取 ${list.length} 个可用模型`, 'success');
+    } catch (e) {
+      toast(`拉取模型列表失败：${String(e)}`, 'error');
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const pickDingtalkDir = async () => {
+    try {
+      const res = await rpc<PickDirectoryResult>('app.pickDirectory', {
+        initial: dingtalkDir || undefined,
+      });
+      if (res.path) setDingtalkDir(res.path);
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  };
+
+  return (
+    <div className="modal-backdrop settings-backdrop" onMouseDown={close}>
+      <div
+        className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="AI 引擎与设置"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <header className="settings-modal-head">
+          <div className="settings-modal-title">
+            <span className="settings-modal-mark">
+              <Settings2 size={15} />
+            </span>
+            <h2>AI 引擎与设置</h2>
+            <span className="readonly-tag">
+              <ShieldCheck size={11} style={{ verticalAlign: -1, marginRight: 3 }} />
+              只读工具沙箱
+            </span>
+          </div>
+          <button type="button" className="icon-btn" aria-label="关闭设置" title="关闭（Esc）" onClick={close}>
+            <X size={15} />
+          </button>
+        </header>
+
+        <nav className="settings-tabs" role="tablist" aria-label="设置分类">
+          {TABS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.id}
+              className={tab === item.id ? 'active' : ''}
+              onClick={() => setTab(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="settings-modal-body">
+          {tab === 'providers' && (
+            <div className="provider-layout">
+              <ScrollArea layout="fill" visibility="subtle" viewportClassName="provider-list">
+                <div className="provider-section-label">当前模型服务</div>
+                <button type="button" className="selected">
+                  <span className="provider-item-head">
+                    <span className={`provider-dot ${settings.demoMode ? 'accent' : keyReady ? 'ok' : 'warn'}`} />
+                    <strong>{activePreset.name}</strong>
+                  </span>
+                  <small>
+                    {settings.demoMode ? `演示模式 · ${model.model || '未选择模型'}` : model.model || '未选择模型'}
+                  </small>
+                </button>
+
+                <div className="preset-buttons">
+                  <div className="preset-label">新增 / 切换服务商</div>
+                  {PROVIDER_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={presetId === p.id ? 'selected' : ''}
+                      onClick={() => selectPreset(p.id)}
+                      title={p.hint}
+                    >
+                      <Plus size={12} />
+                      <span>{p.name}</span>
+                      <span className="preset-tag">{p.tag}</span>
+                    </button>
+                  ))}
+                </div>
+              </ScrollArea>
+
+              <ScrollArea layout="fill" viewportClassName="provider-form">
+                <div className="field-pair">
+                  <label>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                      服务商
+                      <InfoTip text={activePreset.hint} />
+                    </span>
+                    <input className="mono" value={activePreset.name} readOnly />
+                  </label>
+                  <label>
+                    思考强度
+                    <select
+                      className="select"
+                      value={thinking}
+                      onChange={(e) => setThinking(e.target.value as ThinkingMode)}
+                    >
+                      {THINKING_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="secret-field">
+                  <div className="secret-field-head">
+                    <span className="secret-field-label">
+                      API Key
+                      <span className="field-hint">
+                        ·{' '}
+                        {clearKey
+                          ? '保存后清除'
+                          : model.hasKey
+                            ? '已保存'
+                            : activePreset.needsKey
+                              ? '未保存'
+                              : '可留空'}
+                      </span>
+                      <InfoTip text="API Key 使用 AES-256-GCM 加密保存在本机，不会回显，也不写入设置文件。" />
+                    </span>
+                  </div>
+                  <div className="secret-input-wrap">
+                    <input
+                      type={showKey ? 'text' : 'password'}
+                      className="mono"
+                      autoComplete="off"
+                      value={apiKey}
+                      onChange={(e) => {
+                        setApiKey(e.target.value);
+                        if (e.target.value) setClearKey(false);
+                      }}
+                      placeholder={
+                        clearKey
+                          ? '保存后清除'
+                          : model.hasKey
+                            ? '留空则保持不变'
+                            : activePreset.needsKey
+                              ? 'sk-...'
+                              : '可留空'
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn secret-toggle-btn"
+                      title={showKey ? '隐藏 API Key' : '显示 API Key'}
+                      aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
+                      onClick={() => setShowKey((v) => !v)}
+                    >
+                      {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                    {model.hasKey && !clearKey && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setApiKey('');
+                          setClearKey(true);
+                        }}
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                  {clearKey && (
+                    <div className="secret-meta warn">
+                      <span>保存后将清除本机已保存的 API Key</span>
+                      <button type="button" className="text-button" onClick={() => setClearKey(false)}>
+                        撤销
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <label>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    Base URL
+                    {endpointPreview && <InfoTip text={`OpenAI 兼容接口地址，实际请求：${endpointPreview}`} />}
+                  </span>
+                  <input
+                    className="input mono"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder="https://api.deepseek.com"
+                  />
+                </label>
+
+                <section className="models-section">
+                  <div className="models-section-head">
+                    <span className="models-section-title">
+                      可用模型
+                      <span className="count-tag">{modelChoices.length}</span>
+                    </span>
+                    <span className="spacer" />
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={fetchingModels || !baseUrl.trim()}
+                      onClick={() => void handleFetchModels()}
+                    >
+                      <RefreshCw size={12} className={fetchingModels ? 'spin' : ''} />
+                      {fetchingModels ? '拉取中...' : '拉取模型列表'}
+                    </button>
+                  </div>
+                  <div className="enabled-models">
+                    {modelChoices.length === 0 && <div className="models-empty">暂无可用模型</div>}
+                    {modelChoices.map((id) => {
+                      const selected = modelName === id;
+                      const ctxLabel = formatContextTokens(remoteCtxMap.get(id));
+                      return (
+                        <div key={id} className={`model-card${selected ? ' is-default' : ''}`}>
+                          <div className="model-row">
+                            <button
+                              type="button"
+                              className="model-pick"
+                              title={selected ? '当前默认模型' : '设为默认模型'}
+                              onClick={() => setModelName(id)}
+                            >
+                              <span className={`model-radio${selected ? ' on' : ''}`}>
+                                {selected && <Check size={10} />}
+                              </span>
+                              <span className="model-id mono">{id}</span>
+                              {ctxLabel && <span className="model-cap-tag remote">{ctxLabel}</span>}
+                              {activePreset.supportsThinking && <span className="model-cap-tag accent">思考</span>}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div className="manual-model-row">
+                      <input
+                        className="input mono"
+                        value={manualModel}
+                        onChange={(e) => setManualModel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addManualModel();
+                          }
+                        }}
+                        placeholder={`手动添加模型，如 ${activePreset.placeholderModel || 'model-id'}`}
+                      />
+                      <button type="button" className="btn sm" onClick={addManualModel}>
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                <div className="field-pair">
+                  <label>
+                    单轮超时（秒）
+                    <input
+                      type="number"
+                      min={15}
+                      max={600}
+                      className="input"
+                      value={timeoutSecs}
+                      onChange={(e) => setTimeoutSecs(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+
+                <div className="form-actions">
+                  {probeRes && (
+                    <span className={`probe-result ${probeRes.ok ? 'ok' : 'fail'}`} title={probeRes.message}>
+                      {probeRes.ok && <CheckCircle2 size={13} />}
+                      {probeRes.message}
+                      {probeRes.latencyMs ? `（${probeRes.latencyMs}ms）` : ''}
+                    </span>
+                  )}
+                  <span className="spacer" />
+                  <button type="button" className="btn" disabled={probing} onClick={() => void handleProbe()}>
+                    {probing ? '测试中...' : '测试连通性'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={savingModel}
+                    onClick={() => void handleSaveModel()}
+                  >
+                    {savingModel ? '保存中...' : '保存模型配置'}
+                  </button>
+                </div>
+              </ScrollArea>
+            </div>
+          )}
+
+          {tab === 'triage' && (
+            <ScrollArea layout="fill" viewportClassName="tab-pane">
+              <section className="settings-section">
+                <div className="section-head">
+                  <h2 className="section-title">
+                    <Sparkles size={16} style={{ color: 'var(--accent)' }} />
+                    AI 分诊、兜底路由与讨论归并
+                  </h2>
+                </div>
+
+                <div className="setting-toggle-row">
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>允许全量项目库兜底路由</span>
+                    <InfoTip text="当会话未绑定项目或关联项目里找不到相关资料时，让 AI 查看所有项目名、别名和备注进行跨库定位。" />
+                  </div>
+                  <Toggle
+                    checked={settings.fallbackAllProjects}
+                    onChange={(v) => void saveSettings({ fallbackAllProjects: v })}
+                  />
+                </div>
+
+                <div className="setting-toggle-row">
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>自动归并同一会话的后续讨论</span>
+                    <InfoTip text="将未完成任务上下文提供给 AI，把对方后续补充或你自己的跟进回复自动归并到原任务时间线。" />
+                  </div>
+                  <Toggle
+                    checked={settings.autoMergeFollowups}
+                    onChange={(v) => void saveSettings({ autoMergeFollowups: v })}
+                  />
+                </div>
+
+                <div className="setting-toggle-row">
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>自动过滤寒暄与纯确认消息</span>
+                    <InfoTip text="如「收到」「谢谢」「好的」等非待办消息不进入进行中队列。" />
+                  </div>
+                  <Toggle
+                    checked={settings.filterChitchat}
+                    onChange={(v) => void saveSettings({ filterChitchat: v })}
+                  />
+                </div>
+
+                <div className="setting-toggle-row">
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>本地演示模式</span>
+                    <InfoTip text="不消耗 API Token，使用本地规则模拟分诊与分析，便于调试界面与流程。" />
+                  </div>
+                  <Toggle checked={settings.demoMode} onChange={(v) => void saveSettings({ demoMode: v })} />
+                </div>
+              </section>
+            </ScrollArea>
+          )}
+
+          {tab === 'source' && (
+            <ScrollArea layout="fill" viewportClassName="tab-pane">
+              <section className="settings-section">
+                <div className="section-head">
+                  <h2 className="section-title">
+                    <Database size={16} style={{ color: 'var(--accent)' }} />
+                    钉钉本地 SQLite 只读监听
+                  </h2>
+                  <div className="section-actions">
+                    <button type="button" className="btn sm" onClick={() => void refreshSource()}>
+                      <RefreshCw size={12} />
+                      立即同步
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => {
+                        if (window.confirm('确定将同步游标推进到当前最新时间吗？此时间之前的历史消息将不再被扫描。')) {
+                          void resetCursor();
+                        }
+                      }}
+                    >
+                      游标推进到最新
+                    </button>
+                  </div>
+                </div>
+
+                <div className="routing-banner">
+                  <span style={{ flex: 1 }}>
+                    状态：
+                    <strong>
+                      {source.paused
+                        ? source.pauseReason || '监听已暂停'
+                        : source.ok
+                          ? '已连接'
+                          : source.error || '未连接'}
+                    </strong>{' '}
+                    · 版本 {source.version || '—'} · 会话 {source.conversationCount} · 消息 {source.messageCount} ·
+                    上次同步 {formatRelativeTime(source.lastSyncAt)}
+                  </span>
+                </div>
+
+                <div className="form-grid">
+                  <div className="form-field full">
+                    <label className="field-label">钉钉账号数据目录</label>
+                    <div className="input-row">
+                      <input
+                        className="input mono"
+                        value={dingtalkDir}
+                        onChange={(e) => setDingtalkDir(e.target.value)}
+                        placeholder="留空自动扫描本地钉钉账号目录"
+                      />
+                      <button type="button" className="btn" onClick={() => void pickDingtalkDir()}>
+                        <FolderOpen size={14} />
+                        选择
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="form-field">
+                    <label className="field-label">我的钉钉 UID</label>
+                    <input
+                      className="input mono"
+                      value={uid}
+                      onChange={(e) => setUid(e.target.value)}
+                      placeholder="自动解析"
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label className="field-label">轮询间隔（秒）</label>
+                    <input
+                      type="number"
+                      min={3}
+                      max={120}
+                      placeholder="3~120"
+                      className="input"
+                      value={pollSecs}
+                      onChange={(e) => setPollSecs(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+
+                <div className="form-actions end">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() =>
+                      void saveSettings({
+                        dingtalkDir: dingtalkDir.trim(),
+                        uid: uid.trim(),
+                        pollIntervalSecs: Number(pollSecs) || 5,
+                      }).then((ok) => {
+                        if (ok) toast('已保存钉钉监听设置', 'success');
+                      })
+                    }
+                  >
+                    保存监听设置
+                  </button>
+                </div>
+              </section>
+            </ScrollArea>
+          )}
+
+          {tab === 'appearance' && (
+            <ScrollArea layout="fill" viewportClassName="tab-pane">
+              <section className="settings-section">
+                <div className="section-head">
+                  <h2 className="section-title">
+                    <Palette size={16} style={{ color: 'var(--accent)' }} />
+                    外观与系统托盘
+                  </h2>
+                  <Segmented<ThemePref>
+                    value={settings.theme}
+                    onChange={(theme) => void saveSettings({ theme })}
+                    options={[
+                      { value: 'system', label: '跟随系统' },
+                      { value: 'light', label: '浅色' },
+                      { value: 'dark', label: '深色' },
+                    ]}
+                  />
+                </div>
+
+                <div className="theme-swatch-grid">
+                  {ACCENT_THEMES.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`swatch-card${settings.accent === t.id ? ' active' : ''}`}
+                      onClick={() => void saveSettings({ accent: t.id })}
+                    >
+                      <div
+                        className="swatch-bar"
+                        style={{
+                          background: `linear-gradient(90deg, ${t.swatch}, ${t.secondary})`,
+                        }}
+                      />
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>{t.name}</div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="setting-toggle-row">
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>关闭窗口时最小化到系统托盘</span>
+                    <InfoTip text="点击关闭按钮仅隐藏窗口，软件在系统托盘持续运行并监听钉钉；可在托盘右键菜单随时彻底退出。" />
+                  </div>
+                  <Toggle
+                    checked={settings.minimizeToTray}
+                    onChange={(v) => void saveSettings({ minimizeToTray: v })}
+                  />
+                </div>
+
+                <div className="form-actions end">
+                  <span className="settings-version">DingTalkMate v{appVersion || '0.3.0'}</span>
+                  {isTauriRuntime() && (
+                    <button type="button" className="btn danger" onClick={() => void rpc('app.quit')}>
+                      <Power size={14} />
+                      彻底退出 DingTalkMate
+                    </button>
+                  )}
+                </div>
+              </section>
+            </ScrollArea>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

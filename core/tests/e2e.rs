@@ -1,0 +1,967 @@
+//! 端到端：构造一个迷你加密钉钉库 → 解密快照 → 扫描消息 → 项目与多对多关联匹配 → 两阶段 AI 分诊/分析 → 完成或作废。
+
+use std::{fs, path::Path};
+
+use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use base64::Engine as _;
+use dingtalk_mate_core::{
+    Service,
+    dingtalk::{
+        crypto,
+        snapshot::{Snapshot, build_snapshot},
+    },
+    model::{BindingInput, ModelSaveInput, ProjectInput, Settings, now_ms},
+};
+use rusqlite::{Connection, params};
+
+const MY_UID: i64 = 1000;
+const SALT: &str = "test-salt-123";
+
+fn encrypt_pages(plain: &[u8], key: &[u8; 16]) -> Vec<u8> {
+    let cipher = aes::Aes128::new(GenericArray::from_slice(key));
+    let mut out = plain.to_vec();
+    for page in out.as_chunks_mut::<4096>().0 {
+        for chunk in page.as_chunks_mut::<16>().0 {
+            cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+        }
+    }
+    out
+}
+
+fn create_account(root: &Path) -> std::path::PathBuf {
+    let account_dir = root.join("abcdef123456_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let plain_path = root.join("plain.db");
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0), (3000, 'bot', '机器人', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_group_nick VALUES ('g1', 2000, '张三（后端）')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('g1', 0, '电商中台研发群', 12, 0, 5000, 0, 0, 0, 0, '', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 0, 0, 4000, 0, 0, 0, 0, '', 1)",
+            [],
+        )
+        .unwrap();
+
+        let text_content = |text: &str| format!("{{\"text\":\"{text}\"}}");
+        // 使用近期时间戳，确保落在「最近 1 小时回补窗口」内
+        let base = now_ms() - 10 * 60 * 1000;
+        let insert = |mid: i64,
+                      cid: &str,
+                      sender: i64,
+                      at: i64,
+                      ct: i64,
+                      content: &str,
+                      recall: i64,
+                      at_ids: &str,
+                      creator: i64| {
+            conn.execute(
+                "INSERT INTO tbmsg_000 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]', ?9)",
+                params![
+                    mid,
+                    cid,
+                    sender,
+                    base + at,
+                    ct,
+                    content,
+                    recall,
+                    at_ids,
+                    creator
+                ],
+            )
+            .unwrap();
+        };
+        // 1) 群里 @我 → 应命中群关联项目并新建待办
+        insert(
+            1,
+            "g1",
+            2000,
+            10_000,
+            1,
+            &text_content("@1000 下单接口报 500 了，是不是 bug？"),
+            0,
+            "{\"1000\":\"我自己\"}",
+            0,
+        );
+        // 2) 群里没 @我 → 忽略
+        insert(
+            2,
+            "g1",
+            2000,
+            10_100,
+            1,
+            &text_content("今天下午开会"),
+            0,
+            "{}",
+            0,
+        );
+        // 9) 单聊里我先主动发起的提问（早于对方回复）→ 应并入对方回复触发的任务时间线
+        insert(
+            9,
+            "1000:2000",
+            1000,
+            10_150,
+            1,
+            &text_content("首页推荐那块的数据口径帮我看下"),
+            0,
+            "{}",
+            0,
+        );
+        // 3) 单聊 → 应命中联系人关联项目
+        insert(
+            3,
+            "1000:2000",
+            2000,
+            10_200,
+            1,
+            &text_content("能不能把首页推荐相关的 sql 发我一下"),
+            0,
+            "{}",
+            0,
+        );
+        // 4) 机器人 @我 → 过滤
+        insert(
+            4,
+            "g1",
+            3000,
+            10_300,
+            1,
+            &text_content("@1000 机器人提醒"),
+            0,
+            "{\"1000\":\"我自己\"}",
+            0,
+        );
+        // 5) 系统消息 → 过滤
+        insert(
+            5,
+            "g1",
+            2000,
+            10_400,
+            1,
+            &text_content("@1000 系统提示"),
+            0,
+            "{\"1000\":\"我自己\"}",
+            2,
+        );
+        // 6) 我自己发的 → 记录到已有未完成任务的时间线，不单独建新任务
+        insert(
+            6,
+            "g1",
+            1000,
+            10_500,
+            1,
+            &text_content("我先看一下 OrderService"),
+            0,
+            "{}",
+            0,
+        );
+        // 7) 富文本 @我 → 应命中或自动归并
+        insert(
+            7,
+            "g1",
+            2000,
+            10_600,
+            1200,
+            "{\"text\":\"\",\"attachments\":[{\"extension\":{\"markdown\":\"> ###### 引用\\n补充一下：优惠券计算好像有空指针\\n---\\n帮我看下 OrderService\"}}]}",
+            0,
+            "{\"1000\":\"我自己\"}",
+            0,
+        );
+        // 8) 已撤回 → SQL 过滤
+        insert(
+            8,
+            "g1",
+            2000,
+            10_700,
+            1,
+            &text_content("@1000 撤回了"),
+            1,
+            "{\"1000\":\"我自己\"}",
+            0,
+        );
+    }
+
+    let plain = fs::read(&plain_path).unwrap();
+    let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+    let encrypted = encrypt_pages(&plain, &key);
+    fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    account_dir
+}
+
+#[test]
+fn snapshot_decrypts_and_reads_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = create_account(root.path());
+
+    assert!(crypto::check_key(&account_dir, &MY_UID.to_string()));
+
+    let out_dir = root.path().join("snapshots");
+    let info = build_snapshot(&account_dir, &MY_UID.to_string(), &out_dir).unwrap();
+    assert!(info.size > 0);
+    assert_eq!(info.wal_frames, 0);
+
+    let snap = Snapshot::open(&info.path, MY_UID).unwrap();
+    assert_eq!(snap.conversations.len(), 2);
+    assert_eq!(snap.conversation("g1").unwrap().title, "电商中台研发群");
+    assert_eq!(snap.conversation("1000:2000").unwrap().conv_type, "single");
+    assert_eq!(snap.conversation("1000:2000").unwrap().title, "张三");
+    assert_eq!(snap.conversation("1000:2000").unwrap().other_uid, "2000");
+
+    let msgs = snap.fetch_messages(0).unwrap();
+    assert_eq!(msgs.len(), 8);
+
+    let m1 = msgs.iter().find(|m| m.mid == 1).unwrap();
+    assert!(m1.mentions_me);
+    assert_eq!(m1.sender_name, "张三（后端）");
+    assert_eq!(m1.text, "@我自己 下单接口报 500 了，是不是 bug？");
+
+    let m4 = msgs.iter().find(|m| m.mid == 4).unwrap();
+    assert!(m4.sender_is_bot);
+    let m5 = msgs.iter().find(|m| m.mid == 5).unwrap();
+    assert!(m5.is_system);
+    let m6 = msgs.iter().find(|m| m.mid == 6).unwrap();
+    assert!(m6.is_mine);
+
+    let m7 = msgs.iter().find(|m| m.mid == 7).unwrap();
+    assert!(m7.mentions_me);
+    assert!(!m7.text.contains("> ######"));
+    assert!(m7.text.contains("优惠券计算好像有空指针"));
+
+    // 按会话取历史：只返回该会话、未撤回的消息，limit 取最近 N 条
+    let g1_history = snap.conversation_history("g1", 0, i64::MAX, 20).unwrap();
+    assert_eq!(g1_history.len(), 6);
+    assert!(g1_history.iter().all(|m| m.cid == "g1"));
+    let latest_two = snap.conversation_history("g1", 0, i64::MAX, 2).unwrap();
+    assert_eq!(latest_two.len(), 2);
+    assert_eq!(latest_two.last().unwrap().mid, 7);
+}
+
+#[test]
+fn service_ingests_projects_bindings_and_runs_demo_detection() {
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = create_account(root.path());
+    let data_dir = root.path().join("app-data");
+
+    let service = Service::new(&data_dir, "test").unwrap();
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            demo_mode: true,
+            ..Settings::default()
+        })
+        .unwrap();
+
+    let shop = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "电商订单服务".into(),
+            aliases: vec!["shop".into(), "OrderService".into()],
+            path: "D:/repo/shop".into(),
+            notes: "订单与优惠券核心".into(),
+        })
+        .unwrap();
+    let rec = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "首页推荐服务".into(),
+            aliases: vec!["rec".into(), "推荐".into()],
+            path: "D:/repo/rec".into(),
+            notes: "推荐召回与 SQL 报表".into(),
+        })
+        .unwrap();
+
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "group".into(),
+            target_id: "g1".into(),
+            target_name: "电商中台研发群".into(),
+            project_ids: vec![shop.id.clone()],
+            hint: "本群看 release/1.2 分支".into(),
+            enabled: true,
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2000".into(),
+            target_name: "张三".into(),
+            project_ids: vec![rec.id.clone(), shop.id.clone()],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    // 游标从 0 开始回放
+    {
+        let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('cursor_ms', '0')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+    }
+
+    let changed = service.poll_source(true).unwrap();
+    assert!(changed);
+    // 明文快照在成功返回后必须被清理，不留在应用数据目录
+    let snapshot_files = std::fs::read_dir(data_dir.join("snapshots"))
+        .map(|it| it.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(snapshot_files, 0, "轮询结束后不应残留明文快照");
+
+    let bootstrap = service.bootstrap().unwrap();
+    // g1 的第 1 条新建任务，第 6 条（我自己）和第 7 条（补充一下）自动归并到 g1 任务；单聊第 3 条新建任务
+    assert_eq!(bootstrap.todos.len(), 2);
+    assert_eq!(bootstrap.source.conversation_count, 2);
+    assert_eq!(bootstrap.source.message_count, 9);
+
+    let shop_todo = bootstrap.todos.iter().find(|t| t.cid == "g1").unwrap();
+    assert_eq!(shop_todo.project_path, "D:/repo/shop");
+    assert_eq!(shop_todo.intent, "bug");
+    assert_eq!(shop_todo.custom_prompt, "本群看 release/1.2 分支");
+    assert!(
+        shop_todo.messages.len() >= 2,
+        "后续讨论应自动归并到同一任务时间线"
+    );
+
+    let direct_todo = bootstrap
+        .todos
+        .iter()
+        .find(|t| t.cid == "1000:2000")
+        .unwrap();
+    assert_eq!(direct_todo.intent, "sql");
+    assert_eq!(direct_todo.trigger, "direct");
+    // 我主动发起、对方回复的对话：时间线应包含我先前发出的提问
+    assert_eq!(direct_todo.messages.len(), 2);
+    assert!(direct_todo.messages[0].is_mine);
+    assert!(direct_todo.messages[0].content.contains("首页推荐"));
+    assert!(!direct_todo.messages[1].is_mine);
+    assert!(direct_todo.messages[1].content.contains("sql"));
+
+    // 再次同步不重复生成
+    let changed_again = service.poll_source(true).unwrap();
+    assert!(!changed_again);
+    assert_eq!(service.list_todos().unwrap().len(), 2);
+
+    // 演示模式检测
+    let processed = service.run_one_detection().unwrap();
+    assert!(processed);
+    let after = service.bootstrap().unwrap();
+    let reviewing_todo = after
+        .todos
+        .iter()
+        .find(|t| t.status == "reviewing")
+        .unwrap();
+    let report_md = reviewing_todo.report_md.as_deref().unwrap_or("");
+    assert!(!report_md.is_empty());
+    assert!(report_md.contains("根因定位") || report_md.contains("来源位置"));
+    assert!(
+        !reviewing_todo
+            .reply_draft
+            .as_deref()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    // 完成与作废
+    let completed = service
+        .complete_todo(&reviewing_todo.id, Some("已改好的回复".into()))
+        .unwrap();
+    assert_eq!(completed.status, "done");
+    assert_eq!(completed.reply_draft.as_deref(), Some("已改好的回复"));
+
+    let other_todo = after
+        .todos
+        .iter()
+        .find(|t| t.id != reviewing_todo.id)
+        .unwrap();
+    let voided = service.void_todo(&other_todo.id).unwrap();
+    assert_eq!(voided.status, "voided");
+
+    // 手动改派项目：终态任务保留原状态，仅更新关联项目与路由
+    let reassigned_voided = service
+        .set_todo_projects(&other_todo.id, &[shop.id.clone()])
+        .unwrap();
+    assert_eq!(reassigned_voided.status, "voided");
+    assert_eq!(reassigned_voided.project_ids, vec![shop.id.clone()]);
+    assert_eq!(reassigned_voided.project_path, "D:/repo/shop");
+    assert_eq!(reassigned_voided.routing_mode, "manual");
+    assert!(service.set_todo_projects(&other_todo.id, &[]).is_err());
+
+    // 停止：pending → stopped 后不会被自动分析
+    let requeued = service.recheck_todo(&reviewing_todo.id).unwrap();
+    assert_eq!(requeued.status, "pending");
+    let stopped = service.stop_todo(&requeued.id).unwrap();
+    assert_eq!(stopped.status, "stopped");
+    assert!(
+        !service.run_one_detection().unwrap(),
+        "已停止的任务不应被自动分析"
+    );
+
+    // 改派项目：清空旧结果并等待手动重跑
+    let reassigned = service
+        .set_todo_projects(&stopped.id, &[rec.id.clone()])
+        .unwrap();
+    assert_eq!(reassigned.status, "stopped");
+    assert_eq!(reassigned.project_ids, vec![rec.id.clone()]);
+    assert_eq!(reassigned.project_path, "D:/repo/rec");
+    assert_eq!(reassigned.routing_mode, "manual");
+    assert!(reassigned.report_md.is_none());
+    assert!(reassigned.reply_draft.is_none());
+
+    // 按新项目重新分析
+    let rerun = service.recheck_todo(&reassigned.id).unwrap();
+    assert_eq!(rerun.status, "pending");
+    assert!(service.run_one_detection().unwrap());
+    let rerun_done = service
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == reassigned.id)
+        .unwrap();
+    assert_eq!(rerun_done.status, "reviewing");
+    assert_eq!(rerun_done.project_ids, vec![rec.id.clone()]);
+    assert!(rerun_done.report_md.is_some());
+
+    // 复制答案时提示加入关联：命中新项目且未绑定 → 返回候选；确认后写入自动关联
+    let billing = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "计费对账服务".into(),
+            aliases: vec!["billing".into()],
+            path: "D:/repo/billing".into(),
+            notes: "计费与账单".into(),
+        })
+        .unwrap();
+    let reassigned_billing = service
+        .set_todo_projects(&rerun_done.id, &[billing.id.clone()])
+        .unwrap();
+    assert_eq!(reassigned_billing.status, "stopped");
+    assert!(reassigned_billing.report_md.is_none());
+    service.recheck_todo(&rerun_done.id).unwrap();
+    assert!(service.run_one_detection().unwrap());
+
+    let candidates = service.todo_binding_candidates(&rerun_done.id).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, billing.id);
+    assert!(
+        service
+            .remember_todo_projects(&rerun_done.id, &["not-exist".into()])
+            .is_err()
+    );
+    let binding = service
+        .remember_todo_projects(&rerun_done.id, &[billing.id.clone()])
+        .unwrap()
+        .unwrap();
+    assert!(binding.project_ids.contains(&billing.id));
+    assert!(binding.auto_project_ids.contains(&billing.id));
+    assert!(
+        service
+            .todo_binding_candidates(&rerun_done.id)
+            .unwrap()
+            .is_empty(),
+        "已加入关联后不应再次提示"
+    );
+}
+
+#[test]
+fn service_saves_model_settings_and_keeps_key_out_of_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let service = Service::new(&data_dir, "test").unwrap();
+    let info = service.model_info();
+    assert!(!info.has_key);
+    assert_eq!(info.preset_id, "deepseek");
+    assert_eq!(info.base_url, "https://api.deepseek.com");
+    assert_eq!(info.model, "deepseek-flash");
+
+    let saved = service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("deepseek".into()),
+            base_url: "https://api.deepseek.com/".into(),
+            model: "deepseek-flash".into(),
+            thinking: Some("medium".into()),
+            timeout_secs: Some(5),
+            api_key: Some("sk-secret-123".into()),
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(saved.has_key);
+    assert_eq!(saved.base_url, "https://api.deepseek.com");
+    assert_eq!(saved.thinking, "medium");
+    assert_eq!(saved.max_rounds, 48);
+    assert_eq!(saved.timeout_secs, 15);
+
+    // 不传 apiKey 时保留已有 Key
+    let saved2 = service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("glm".into()),
+            base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+            model: "glm-5.3-flash".into(),
+            thinking: Some("disabled".into()),
+            timeout_secs: Some(90),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(saved2.has_key);
+    assert_eq!(saved2.preset_id, "glm");
+    assert_eq!(saved2.model, "glm-5.3-flash");
+
+    // 设置表里不应出现 Key 明文
+    let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'model'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!raw.contains("sk-secret-123"));
+    assert!(raw.contains("glm-5.3-flash"));
+    drop(conn);
+
+    // 新实例仍能读到 Key
+    let service2 = Service::new(&data_dir, "test").unwrap();
+    assert!(service2.model_info().has_key);
+
+    // 清除 Key
+    let cleared = service2
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("glm".into()),
+            base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+            model: "glm-5.3-flash".into(),
+            thinking: None,
+            timeout_secs: None,
+            api_key: None,
+            clear_key: true,
+        })
+        .unwrap();
+    assert!(!cleared.has_key);
+}
+
+#[test]
+fn service_pauses_until_projects_and_ai_are_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = create_account(root.path());
+    let data_dir = root.path().join("app-data");
+    let service = Service::new(&data_dir, "test").unwrap();
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            demo_mode: false,
+            ..Settings::default()
+        })
+        .unwrap();
+
+    // 既没有项目也没有 AI：暂停监听，不读取聊天记录、不建任务、不推进游标
+    let _ = service.poll_source(true).unwrap();
+    let boot = service.bootstrap().unwrap();
+    assert!(boot.source.paused);
+    assert!(boot.todos.is_empty());
+    assert!(boot.cursor_ms.is_none());
+    assert!(boot.source.pause_reason.unwrap().contains("项目资产"));
+
+    // 只添加项目但未配置 AI：仍暂停
+    service
+        .save_project(ProjectInput {
+            id: None,
+            name: "电商订单服务".into(),
+            aliases: vec!["shop".into()],
+            path: "D:/repo/shop".into(),
+            notes: String::new(),
+        })
+        .unwrap();
+    let _ = service.poll_source(true).unwrap();
+    let boot = service.bootstrap().unwrap();
+    assert!(boot.source.paused);
+    assert!(boot.todos.is_empty());
+    assert!(boot.cursor_ms.is_none());
+
+    // 配置好 AI（演示模式）后自动恢复监听并回补最近 1 小时消息
+    service
+        .save_settings(Settings {
+            demo_mode: true,
+            ..service.current_settings()
+        })
+        .unwrap();
+    service.poll_source(true).unwrap();
+    let boot = service.bootstrap().unwrap();
+    assert!(!boot.source.paused);
+    assert!(!boot.todos.is_empty());
+}
+
+#[test]
+fn service_coalesces_bursts_filters_outbound_replies_and_respects_closed_cooldown() {
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("burst_test_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let plain_path = root.path().join("plain.db");
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+
+    let now = now_ms();
+    // 构造距当前 5 分钟前的消息，确保超过 10s 静默期可立即合批落库
+    let t0 = now - 5 * 60 * 1000;
+
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0), (2001, 'ls', '李四', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 0, 0, ?1, 0, 0, 0, 0, '', 1)",
+            params![t0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2001', 1, '', 0, 0, ?1, 0, 0, 0, 0, '', 1)",
+            params![t0],
+        )
+        .unwrap();
+
+        // 场景 1：张三在单聊里 6 秒内连发 3 条碎片消息 → 应合批为 1 个任务
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (101, '1000:2000', 2000, ?1, 1, '{\"text\":\"在吗\"}', 0, '{}', '[]', 0)",
+            params![t0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (102, '1000:2000', 2000, ?1, 1, '{\"text\":\"华东 2.4 下单接口报 500 了\"}', 0, '{}', '[]', 0)",
+            params![t0 + 3_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (103, '1000:2000', 2000, ?1, 1, '{\"text\":\"帮看下是不是空指针 bug\"}', 0, '{}', '[]', 0)",
+            params![t0 + 6_000],
+        )
+        .unwrap();
+
+        // 场景 2：我方主动向李四发起单聊，李四普通回复 → 不应创建任务
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (201, '1000:2001', 1000, ?1, 1, '{\"text\":\"2.4 发版了吗？\"}', 0, '{}', '[]', 0)",
+            params![t0 + 10_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (202, '1000:2001', 2001, ?1, 1, '{\"text\":\"发完了，刚上生产\"}', 0, '{}', '[]', 0)",
+            params![t0 + 25_000],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let service = Service::new(&data_dir, "test").unwrap();
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            demo_mode: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    let shop = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "电商订单服务".into(),
+            aliases: vec!["oms".into()],
+            path: "D:/repo/shop".into(),
+            notes: String::new(),
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2000".into(),
+            target_name: "张三".into(),
+            project_ids: vec![shop.id.clone()],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    {
+        let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('cursor_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![(t0 - 1000).to_string()],
+        )
+        .unwrap();
+    }
+
+    assert!(service.poll_source(true).unwrap());
+    let todos = service.list_todos().unwrap();
+    // 张三 3 条连发合并为 1 个任务；李四对我方提问的普通回复被过滤
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].cid, "1000:2000");
+    assert!(todos[0].content.contains("下单接口报 500"));
+    assert!(todos[0].content.contains("空指针"));
+    // 校验 task_messages 首条仅保存原始首条文本，不重复拼接整批内容
+    assert_eq!(todos[0].messages.len(), 3);
+    assert_eq!(todos[0].messages[0].content, "在吗");
+    assert_eq!(todos[0].messages[1].content, "华东 2.4 下单接口报 500 了");
+    assert_eq!(todos[0].messages[2].content, "帮看下是不是空指针 bug");
+
+    // 场景 3：将张三的任务标记完成后，对方发收尾确认「好的我试下」→ 静默挂入已完成任务，不新建任务
+    let done_todo = service
+        .complete_todo(&todos[0].id, Some("已定位".into()))
+        .unwrap();
+    assert_eq!(done_todo.status, "done");
+
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (104, '1000:2000', 2000, ?1, 1, '{\"text\":\"好的我试下\"}', 0, '{}', '[]', 0)",
+            params![done_todo.updated_at + 1_000],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let changed = service.poll_source(true).unwrap();
+    assert!(!changed);
+    let todos_after = service.list_todos().unwrap();
+    assert_eq!(todos_after.len(), 1);
+    assert_eq!(todos_after[0].status, "done");
+    assert_eq!(todos_after[0].messages.len(), 4);
+}
+
+#[test]
+fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("debounce_quote_void_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let plain_path = root.path().join("plain.db");
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+
+    let fresh_ts = now_ms();
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 0, 0, ?1, 0, 0, 0, 0, '', 1)",
+            params![fresh_ts],
+        )
+        .unwrap();
+        // 刚发出的新消息（落在 10s 静默期内）
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (301, '1000:2000', 2000, ?1, 1, '{\"text\":\"华东下单接口报 500，帮忙排查下 bug\"}', 0, '{}', '[]', 0)",
+            params![fresh_ts],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let service = Service::new(&data_dir, "test").unwrap();
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            demo_mode: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    let shop = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "电商订单服务".into(),
+            aliases: vec!["oms".into()],
+            path: "D:/repo/shop".into(),
+            notes: String::new(),
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2000".into(),
+            target_name: "张三".into(),
+            project_ids: vec![shop.id.clone()],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    {
+        let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('cursor_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![(fresh_ts - 1_000).to_string()],
+        )
+        .unwrap();
+    }
+
+    // 1) 非强制轮询：落在 10s 静默期内应延迟处理，且不持久化 source_fingerprint
+    assert!(!service.poll_source(false).unwrap());
+    assert!(service.list_todos().unwrap().is_empty());
+    {
+        let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+        let fp_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key = 'source_fingerprint'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fp_count, 0, "存在延迟批次时不应持久化 source_fingerprint");
+    }
+
+    // 模拟重启后强制同步刷出该批次，并正常落库指纹
+    let service2 = Service::new(&data_dir, "test").unwrap();
+    assert!(service2.poll_source(true).unwrap());
+    let todos = service2.list_todos().unwrap();
+    assert_eq!(todos.len(), 1);
+    {
+        let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+        let fp_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key = 'source_fingerprint'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fp_count, 1);
+    }
+
+    // 2) 引用回复强绑定（quoteMsgId 位于非首个 attachment 中）→ 直接归并到原任务
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (302, '1000:2000', 2000, ?1, 3100, ?2, 0, '{}', '[]', 0)",
+            params![
+                fresh_ts + 2_000,
+                "{\"text\":\"补充日志：空指针发生在第 84 行\",\"attachments\":[{\"extension\":{\"foo\":\"bar\"}},{\"extension\":{\"quoteMsgId\":\"301\"}}]}"
+            ],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    assert!(service2.poll_source(true).unwrap());
+    let todos_quoted = service2.list_todos().unwrap();
+    assert_eq!(todos_quoted.len(), 1);
+    assert_eq!(todos_quoted[0].messages.len(), 2);
+    assert!(todos_quoted[0].messages[1].content.contains("第 84 行"));
+
+    // 3) 作废任务后，同人 15 分钟内继续发言 → 命中 voided 冷却窗，不新建任务
+    let voided = service2.void_todo(&todos_quoted[0].id).unwrap();
+    assert_eq!(voided.status, "voided");
+
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (303, '1000:2000', 2000, ?1, 1, '{\"text\":\"那我先不改了，回头再看\"}', 0, '{}', '[]', 0)",
+            params![voided.updated_at + 1_000],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    assert!(!service2.poll_source(true).unwrap());
+    let todos_voided = service2.list_todos().unwrap();
+    assert_eq!(todos_voided.len(), 1);
+    assert_eq!(todos_voided[0].status, "voided");
+}

@@ -1,0 +1,231 @@
+import type { Accent, TaskIntent, ThinkingMode, Todo, TodoStatus, Trigger } from '../shared/api';
+
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  tag: string;
+  baseUrl: string;
+  defaultModel: string;
+  placeholderModel: string;
+  models: string[];
+  needsKey: boolean;
+  supportsThinking: boolean;
+  hint: string;
+}
+
+export const PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    tag: '推荐',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-flash',
+    placeholderModel: 'deepseek-flash',
+    models: ['deepseek-flash', 'deepseek-v4-pro'],
+    needsKey: true,
+    supportsThinking: true,
+    hint: '性价比高、工具调用稳定，适合高频代码定位与 SQL 提取。',
+  },
+  {
+    id: 'glm',
+    name: '智谱 GLM',
+    tag: '国内直连',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    defaultModel: 'glm-5.4',
+    placeholderModel: 'glm-5.3-flash',
+    models: ['glm-5.4', 'glm-5.3-flash', 'glm-5.3'],
+    needsKey: true,
+    supportsThinking: true,
+    hint: '支持思考强度开关，中文业务理解与代码检索均衡。',
+  },
+  {
+    id: 'dashscope',
+    name: '阿里云百炼 (Qwen)',
+    tag: '国内直连',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    defaultModel: 'qwen4-max',
+    placeholderModel: 'qwen4-max',
+    models: ['qwen4-max', 'qwen3.8-max', 'qwen3.7-plus'],
+    needsKey: true,
+    supportsThinking: true,
+    hint: 'Qwen4 Max / Qwen3.8 Max 系列对 Java / TypeScript / SQL 源码解析准确。',
+  },
+  {
+    id: 'volcengine',
+    name: '火山方舟 (豆包)',
+    tag: '国内直连',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    defaultModel: 'doubao-seed-evolving',
+    placeholderModel: 'doubao-seed-evolving',
+    models: ['doubao-seed-evolving'],
+    needsKey: true,
+    supportsThinking: true,
+    hint: '可直接填写推理接入点 ID（ep-...）或官方模型名。',
+  },
+  {
+    id: 'gemini',
+    name: 'Google Gemini',
+    tag: '长上下文',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultModel: 'gemini-4-neon',
+    placeholderModel: 'gemini-4-neon',
+    models: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen'],
+    needsKey: true,
+    supportsThinking: true,
+    hint: '兼容 OpenAI 接口，大上下文窗口适合跨多仓库联合分析。',
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    tag: '国际',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-6.2-sol',
+    placeholderModel: 'gpt-6.2-sol',
+    models: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra'],
+    needsKey: true,
+    supportsThinking: true,
+    hint: '自动适配 reasoning_effort 与 max_completion_tokens。',
+  },
+  {
+    id: 'ollama',
+    name: 'Ollama (本机)',
+    tag: '离线隐私',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: '',
+    placeholderModel: 'qwen3-coder',
+    models: [],
+    needsKey: false,
+    supportsThinking: false,
+    hint: '完全本地运行，无需 API Key，内网离线环境可用。',
+  },
+  {
+    id: 'compatible',
+    name: '自定义兼容网关',
+    tag: '企业内网',
+    baseUrl: '',
+    defaultModel: '',
+    placeholderModel: 'model-id',
+    models: [],
+    needsKey: true,
+    supportsThinking: true,
+    hint: '适配 OneAPI、LiteLLM、vLLM 或公司内部 OpenAI 兼容网关。',
+  },
+];
+
+export const THINKING_OPTIONS: { value: ThinkingMode; label: string }[] = [
+  { value: 'default', label: '模型默认' },
+  { value: 'disabled', label: '关闭思考' },
+  { value: 'low', label: '轻度' },
+  { value: 'medium', label: '适中' },
+  { value: 'high', label: '深度' },
+];
+
+export const ACCENT_THEMES: {
+  id: Accent;
+  name: string;
+  desc: string;
+  swatch: string;
+  secondary: string;
+}[] = [
+  { id: 'jade', name: '松石青', desc: '冷静克制的研发默认色', swatch: '#0d9488', secondary: '#14b8a6' },
+  { id: 'amber', name: '琥珀金', desc: '温暖高亮的纸感工作台', swatch: '#d97706', secondary: '#f59e0b' },
+  { id: 'slate', name: '石墨灰', desc: '极简高对比度终端风', swatch: '#334155', secondary: '#475569' },
+  { id: 'rose', name: '绯红', desc: '醒目聚焦的高优警报风', swatch: '#e11d48', secondary: '#f43f5e' },
+];
+
+// 注：field 为历史键名，现覆盖字段/口径/流程等业务答疑类问题
+export const INTENT_META: Record<TaskIntent, { label: string; short: string; cls: string }> = {
+  bug: { label: 'Bug 排查', short: 'Bug', cls: 'intent-bug' },
+  field: { label: '业务答疑', short: '答疑', cls: 'intent-field' },
+  feasibility: { label: '需求评估', short: '评估', cls: 'intent-feasibility' },
+  sql: { label: 'SQL 查询', short: 'SQL', cls: 'intent-sql' },
+  general: { label: '其他', short: '其他', cls: 'intent-general' },
+  chitchat: { label: '闲聊过滤', short: '闲聊', cls: 'intent-chitchat' },
+};
+
+export const STATUS_META: Record<TodoStatus, { label: string; tone: string }> = {
+  pending: { label: '待分析', tone: 'neutral' },
+  detecting: { label: '分析中', tone: 'accent' },
+  reviewing: { label: '待回复', tone: 'warn' },
+  failed: { label: '分析失败', tone: 'danger' },
+  stopped: { label: '已终止', tone: 'neutral' },
+  done: { label: '已完成', tone: 'ok' },
+  voided: { label: '已作废', tone: 'muted' },
+  ignored: { label: '已过滤', tone: 'muted' },
+};
+
+export function formatRelativeTime(ms: number | null | undefined): string {
+  if (!ms) return '—';
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  const d = new Date(ms);
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${m}-${day} ${hh}:${mm}`;
+}
+
+export function formatTime(ms: number | null | undefined): string {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (!ms) return '';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/**
+ * 任务来源展示：群聊为「群名 · 发送人」；私聊的会话名本身就是对方姓名，
+ * 再拼一次发送人会出现「张三 · 张三」，因此只显示一次。
+ */
+export function sourceLabel(todo: Pick<Todo, 'convType' | 'convTitle' | 'senderName'>): string {
+  const conv = (todo.convTitle ?? '').trim();
+  const sender = (todo.senderName ?? '').trim();
+  if (todo.convType === 'single') return sender || conv;
+  if (!conv) return sender;
+  if (!sender || conv === sender) return conv;
+  return `${conv} · ${sender}`;
+}
+
+export function triggerLabel(trigger: Trigger): string {
+  switch (trigger) {
+    case 'mention':
+      return '@我';
+    case 'mention_all':
+      return '@所有人';
+    case 'direct':
+      return '私聊';
+    case 'followup':
+      return '后续追问';
+    default:
+      return trigger;
+  }
+}
+
+export function isActiveStatus(status: TodoStatus): boolean {
+  return (
+    status === 'pending' ||
+    status === 'detecting' ||
+    status === 'reviewing' ||
+    status === 'failed' ||
+    status === 'stopped'
+  );
+}
+
+/** 任务是否正在排队或分析中（可被「停止分析」打断）。 */
+export function isRunningStatus(status: TodoStatus): boolean {
+  return status === 'pending' || status === 'detecting';
+}
+
+export function presetById(id: string): ProviderPreset {
+  return PROVIDER_PRESETS.find((p) => p.id === id) ?? PROVIDER_PRESETS[0];
+}

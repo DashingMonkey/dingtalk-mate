@@ -1,0 +1,41 @@
+{
+  "name": "dingtalk-mate",
+  "version": "0.3.0",
+  "private": true,
+  "description": "钉钉本地只读监听与 AI 代码取证应答台：SQLite 监听 → 多项目路由 → 只读代码/SQL 取证 → 一键复制回复",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "dev:web": "vite",
+    "build:renderer": "vite build",
+    "build": "npm run typecheck && tauri build",
+    "build:exe": "npm run typecheck && tauri build --no-bundle",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck",
+    "format": "prettier --write src shared vite.config.ts tsconfig.json package.json",
+    "format:check": "prettier --check src shared vite.config.ts tsconfig.json package.json"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "^0.468.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zustand": "^5.0.8"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "prettier": "3.8.3",
+    "typescript": "~5.9.3",
+    "vite": "8.3.5"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

@@ -1,0 +1,1078 @@
+//! 解密快照的构建与只读查询。
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use rusqlite::{Connection, OpenFlags, params, types::ValueRef};
+use serde_json::Value;
+
+use crate::{
+    dingtalk::crypto::{self, append_suffix},
+    error::{CoreError, Result},
+    model::ConversationInfo,
+};
+
+pub const MAX_MESSAGES_PER_SCAN: usize = 1000;
+
+pub struct SnapshotInfo {
+    pub path: PathBuf,
+    pub size: u64,
+    pub wal_frames: usize,
+    pub duration_ms: u128,
+}
+
+fn cleanup_snapshot(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(append_suffix(path, suffix));
+    }
+}
+
+fn finalize_snapshot(path: &Path) -> Result<()> {
+    let conn = Connection::open(path)?;
+    let _checkpoint: (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| CoreError::msg(format!("解密后的文件不是有效的数据库（密钥错误？）：{e}")))?;
+    let _mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='tbconversation'",
+        [],
+        |row| row.get(0),
+    )?;
+    if n == 0 {
+        return Err(CoreError::msg(
+            "解密后的数据库缺少 tbconversation 表（结构不受支持）",
+        ));
+    }
+    let _count: i64 = conn
+        .query_row("SELECT count(*) FROM tbconversation", [], |row| row.get(0))
+        .map_err(|e| CoreError::msg(format!("解密后的数据库无法读取（密钥错误？）：{e}")))?;
+    Ok(())
+}
+
+/// 解密账号的消息数据库（+ WAL）为一份新的不可变快照；失败重试 3 次。
+pub fn build_snapshot(account_dir: &Path, uid: &str, out_dir: &Path) -> Result<SnapshotInfo> {
+    let started = Instant::now();
+    fs::create_dir_all(out_dir)?;
+    let key = crypto::key_for(account_dir, uid)?;
+    let src = account_dir.join("DBFiles").join("dingtalk.db");
+    if !src.exists() {
+        return Err(CoreError::msg(format!(
+            "未找到钉钉数据库：{}",
+            src.display()
+        )));
+    }
+    let out = out_dir.join(format!("dingtalk_{}.db", crate::model::now_ms()));
+    let mut last_err: Option<CoreError> = None;
+
+    for attempt in 1..=3u64 {
+        let result = (|| -> Result<usize> {
+            crypto::decrypt_pages(&src, &out, &key)?;
+            let wal_src = append_suffix(&src, "-wal");
+            let mut frames = 0usize;
+            if let Ok(meta) = fs::metadata(&wal_src) {
+                if meta.len() > 32 {
+                    frames = crypto::decrypt_wal(&wal_src, &append_suffix(&out, "-wal"), &key)?;
+                }
+            }
+            finalize_snapshot(&out)?;
+            Ok(frames)
+        })();
+
+        match result {
+            Ok(frames) => {
+                // WAL 已 checkpoint 合并，清理空的边车文件
+                let _ = fs::remove_file(append_suffix(&out, "-wal"));
+                let _ = fs::remove_file(append_suffix(&out, "-shm"));
+                let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                return Ok(SnapshotInfo {
+                    path: out,
+                    size,
+                    wal_frames: frames,
+                    duration_ms: started.elapsed().as_millis(),
+                });
+            }
+            Err(err) => {
+                cleanup_snapshot(&out);
+                last_err = Some(err);
+                if attempt < 3 {
+                    thread::sleep(Duration::from_secs(attempt));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::msg("解密快照失败")))
+}
+
+#[derive(Debug, Clone)]
+pub struct User {
+    pub uid: i64,
+    pub nick: String,
+    pub real_name: String,
+    pub user_type: i64,
+}
+
+impl User {
+    pub fn display_name(&self) -> String {
+        if !self.real_name.is_empty() {
+            self.real_name.clone()
+        } else {
+            self.nick.clone()
+        }
+    }
+    pub fn is_bot(&self) -> bool {
+        self.user_type != 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Conversation {
+    pub cid: String,
+    /// group | single
+    pub conv_type: String,
+    pub title: String,
+    pub other_uid: String,
+    pub member_count: i64,
+    pub last_modify: i64,
+    pub is_bot: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedMessage {
+    pub mid: i64,
+    pub cid: String,
+    pub sender_id: i64,
+    pub sender_name: String,
+    pub sender_is_bot: bool,
+    pub created_at: i64,
+    pub content_type: i64,
+    pub text: String,
+    /// 该消息在钉钉本机缓存中已就绪的图片绝对路径（用于多模态发给模型）
+    pub images: Vec<String>,
+    pub mentions_me: bool,
+    pub mentions_all: bool,
+    pub is_mine: bool,
+    pub is_system: bool,
+    pub creator_type: i64,
+    pub quote_mid: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedImage {
+    /// 从图片 CDN URL 提取的媒体标识（如 iwEcAq...），用于与消息内容中的 authMediaId/url 对应
+    media_key: String,
+    local_path: String,
+    size: i64,
+    #[allow(dead_code)]
+    image_type: i64,
+}
+
+pub struct Snapshot {
+    pub path: PathBuf,
+    conn: Connection,
+    pub my_uid: i64,
+    users: HashMap<i64, User>,
+    group_nicks: HashMap<(String, i64), String>,
+    pub conversations: Vec<Conversation>,
+    conv_by_id: HashMap<String, Conversation>,
+    tables: Vec<String>,
+    images_by_mid: HashMap<i64, Vec<CachedImage>>,
+}
+
+fn media_key_from_url(url: &str) -> Option<String> {
+    let after = url.split("/ddmedia/").nth(1)?;
+    let key = after
+        .split('.')
+        .next()?
+        .trim_start_matches(['$', '@']);
+    if key.len() >= 8 {
+        Some(key.to_string())
+    } else {
+        None
+    }
+}
+
+fn load_cached_images(conn: &Connection) -> HashMap<i64, Vec<CachedImage>> {
+    let mut map: HashMap<i64, Vec<CachedImage>> = HashMap::new();
+    let Ok(mut stmt) =
+        conn.prepare("SELECT mid, url, local_path, image_type, size FROM im_image_info")
+    else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            val_i64(&row.get_ref(0)?),
+            val_string(&row.get_ref(1)?),
+            val_string(&row.get_ref(2)?),
+            val_i64(&row.get_ref(3)?),
+            val_i64(&row.get_ref(4)?),
+        ))
+    }) else {
+        return map;
+    };
+    for (mid, url, local_path, image_type, size) in rows.flatten() {
+        let local_path = local_path.trim().to_string();
+        if local_path.is_empty() {
+            continue;
+        }
+        // 同一张图可能有多份缓存（720p 缩略版与更高清版本），按 media_key 归组后择优。
+        let media_key = media_key_from_url(&url).unwrap_or_else(|| url.trim().to_string());
+        map.entry(mid).or_default().push(CachedImage {
+            media_key,
+            local_path,
+            size,
+            image_type,
+        });
+    }
+    map
+}
+
+fn select_image_paths(rows: &[CachedImage], content_type: i64, content: &Value) -> Vec<String> {
+    let content_str = content.to_string();
+    let choose = |require_match: bool| {
+        let mut best: HashMap<&str, (usize, &str, u64)> = HashMap::new();
+        for row in rows {
+            let pos = content_str.find(&row.media_key);
+            if require_match && pos.is_none() {
+                continue;
+            }
+            let meta = match fs::metadata(&row.local_path) {
+                Ok(m) if m.is_file() && m.len() > 0 => m,
+                _ => continue,
+            };
+            // 同一张图优先取文件字节数更大的缓存版本。
+            let bytes = meta.len().max((row.size.max(0) as u64).saturating_mul(1024));
+            let entry = (pos.unwrap_or(usize::MAX), row.local_path.as_str(), bytes);
+            match best.get(row.media_key.as_str()) {
+                Some(existing) if existing.2 >= entry.2 => {}
+                _ => {
+                    best.insert(row.media_key.as_str(), entry);
+                }
+            }
+        }
+        let mut picked: Vec<(usize, String)> = best
+            .into_values()
+            .map(|(pos, path, _)| (pos, path.to_string()))
+            .collect();
+        picked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        picked
+    };
+
+    let mut matched = choose(true);
+    if matched.is_empty() && content_type == 2 {
+        matched = choose(false);
+    }
+    if matched.is_empty() && content_type == 2 {
+        if let Some(blurred) = content.get("blurredPath").and_then(|v| v.as_str()) {
+            let path = blurred.trim();
+            if !path.is_empty() && fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
+                matched.push((0, path.to_string()));
+            }
+        }
+    }
+    matched.into_iter().map(|(_, p)| p).collect()
+}
+
+fn val_i64(v: &ValueRef<'_>) -> i64 {
+    match v {
+        ValueRef::Integer(i) => *i,
+        ValueRef::Real(f) => *f as i64,
+        ValueRef::Text(b) | ValueRef::Blob(b) => {
+            String::from_utf8_lossy(b).trim().parse().unwrap_or(0)
+        }
+        ValueRef::Null => 0,
+    }
+}
+
+fn val_string(v: &ValueRef<'_>) -> String {
+    match v {
+        ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b).to_string(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Null => String::new(),
+    }
+}
+
+fn json_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn first_extension(content: &Value) -> Option<&Value> {
+    content
+        .get("attachments")?
+        .as_array()?
+        .first()?
+        .get("extension")
+}
+
+/// 钉钉库里 `attachments[].extension` 往往是**JSON 字符串**（而非嵌套对象），
+/// 统一解码为对象，否则富文本（1200/3100 等）的 desc/markdown 永远取不到。
+fn normalize_content(mut content: Value) -> Value {
+    if let Some(attachments) = content.get_mut("attachments").and_then(|v| v.as_array_mut()) {
+        for item in attachments {
+            let parsed = item
+                .get("extension")
+                .and_then(|v| v.as_str())
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            if let (Some(map), Some(obj)) = (item.as_object_mut(), parsed) {
+                if obj.is_object() {
+                    map.insert("extension".into(), obj);
+                }
+            }
+        }
+    }
+    content
+}
+
+fn extension_text(ext: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(s) = ext.get(*key).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn markdown_text(ext: &Value) -> String {
+    let Some(md) = ext.get("markdown").and_then(|v| v.as_str()) else {
+        return String::new();
+    };
+    let kept: Vec<&str> = md
+        .lines()
+        .filter(|line| !line.starts_with("> ###### ") && !line.starts_with("---"))
+        .collect();
+    kept.join("\n").trim().to_string()
+}
+
+fn rich_text(content: &Value) -> String {
+    if let Some(ext) = first_extension(content) {
+        let md = markdown_text(ext);
+        if !md.is_empty() {
+            return md;
+        }
+        let t = extension_text(ext, &["title", "desc"]);
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    content_text(content)
+}
+
+fn quote_text(content: &Value) -> String {
+    if let Some(ext) = first_extension(content) {
+        let t = extension_text(ext, &["desc", "title"]);
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    content_text(content)
+}
+
+fn approval_text(content: &Value) -> String {
+    if let Some(ext) = first_extension(content) {
+        let md = markdown_text(ext);
+        if !md.is_empty() {
+            return md;
+        }
+        return extension_text(ext, &["title"]);
+    }
+    String::new()
+}
+
+fn work_card_text(content: &Value) -> String {
+    if let Some(ext) = first_extension(content) {
+        let t = extension_text(ext, &["markdown", "title", "desc", "searchDesc"]);
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    "[工作通知]".into()
+}
+
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => json_string(content.get("text").unwrap_or(&Value::Null)),
+        _ => String::new(),
+    }
+}
+
+fn extract_text(content_type: i64, content: &Value) -> String {
+    match content_type {
+        1 => content_text(content),
+        2 => "[图片]".into(),
+        300 => work_card_text(content),
+        501 => "[文件]".into(),
+        1200..=1202 => rich_text(content),
+        3100 => quote_text(content),
+        1400 => approval_text(content),
+        1101 => "[通话记录]".into(),
+        _ => content_text(content),
+    }
+}
+
+fn attachment_names(att_raw: &str, content: &Value) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(att_raw) {
+        for item in items {
+            if let Some(name) = item
+                .get("extension")
+                .and_then(|e| e.get("f_name"))
+                .and_then(|v| v.as_str())
+            {
+                push(name.to_string());
+            }
+        }
+    }
+    if let Some(items) = content.get("attachments").and_then(|v| v.as_array()) {
+        for item in items {
+            let ext_name = item
+                .get("extension")
+                .and_then(|e| e.get("f_name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let top_name = item
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if let Some(name) = ext_name.or(top_name) {
+                push(name);
+            }
+        }
+    }
+    names
+}
+
+fn json_positive_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().filter(|&id| id > 0),
+        Value::String(s) => s.trim().parse::<i64>().ok().filter(|&id| id > 0),
+        _ => None,
+    }
+}
+
+fn find_mid_in_object(obj: &Value) -> Option<i64> {
+    const KEYS: &[&str] = &[
+        "quoteMsgId",
+        "replyMsgId",
+        "originMid",
+        "originMsgId",
+        "quoteMid",
+        "referenceMsgId",
+        "mid",
+        "msgId",
+        "messageId",
+    ];
+    for key in KEYS {
+        if let Some(id) = obj.get(*key).and_then(json_positive_i64) {
+            return Some(id);
+        }
+    }
+    for nested in ["quote", "reply", "origin", "extension"] {
+        if let Some(sub) = obj.get(nested) {
+            if sub.is_object() {
+                for key in KEYS {
+                    if let Some(id) = sub.get(*key).and_then(json_positive_i64) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_quote_mid(content_type: i64, content: &Value, att_raw: &str) -> Option<i64> {
+    const EXPLICIT_KEYS: &[&str] = &[
+        "quoteMsgId",
+        "replyMsgId",
+        "originMid",
+        "originMsgId",
+        "quoteMid",
+        "referenceMsgId",
+    ];
+    for key in EXPLICIT_KEYS {
+        if let Some(id) = content.get(*key).and_then(json_positive_i64) {
+            return Some(id);
+        }
+    }
+    if let Some(items) = content.get("attachments").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Some(ext) = item.get("extension") {
+                if content_type == 3100 {
+                    if let Some(id) = find_mid_in_object(ext) {
+                        return Some(id);
+                    }
+                } else {
+                    for key in EXPLICIT_KEYS {
+                        if let Some(id) = ext.get(*key).and_then(json_positive_i64) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !att_raw.trim().is_empty() {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(att_raw) {
+            for item in items {
+                if let Some(ext) = item.get("extension") {
+                    if content_type == 3100 {
+                        if let Some(id) = find_mid_in_object(ext) {
+                            return Some(id);
+                        }
+                    } else {
+                        for key in EXPLICIT_KEYS {
+                            if let Some(id) = ext.get(*key).and_then(json_positive_i64) {
+                                return Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+impl Snapshot {
+    pub fn open(path: &Path, my_uid: i64) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+
+        let tables: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbmsg_%'",
+            )?;
+            let mut list: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .filter(|n| n.len() == 9 && n.as_bytes()[6..].iter().all(|b| b.is_ascii_digit()))
+                .collect();
+            list.sort();
+            list
+        };
+        if tables.is_empty() {
+            return Err(CoreError::msg(
+                "解密后的数据库中没有 tbmsg_* 消息表（结构不受支持）",
+            ));
+        }
+
+        let users: HashMap<i64, User> = {
+            let mut map = HashMap::new();
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT uid, nick, realName, userType FROM tbuser_profile_v2")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    let uid = val_i64(&row.get_ref(0)?);
+                    let nick = val_string(&row.get_ref(1)?);
+                    let real_name = val_string(&row.get_ref(2)?);
+                    let user_type = val_i64(&row.get_ref(3)?);
+                    Ok(User {
+                        uid,
+                        nick,
+                        real_name,
+                        user_type,
+                    })
+                }) {
+                    for (uid, user) in rows.flatten().map(|u| (u.uid, u)) {
+                        map.insert(uid, user);
+                    }
+                }
+            }
+            map
+        };
+
+        let group_nicks: HashMap<(String, i64), String> = {
+            let mut map = HashMap::new();
+            if let Ok(mut stmt) = conn.prepare("SELECT cid, uid, groupNick FROM tbuser_group_nick")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        val_string(&row.get_ref(0)?),
+                        val_i64(&row.get_ref(1)?),
+                        val_string(&row.get_ref(2)?),
+                    ))
+                }) {
+                    for (cid, uid, nick) in rows.flatten() {
+                        if !nick.is_empty() {
+                            map.insert((cid, uid), nick);
+                        }
+                    }
+                }
+            }
+            map
+        };
+
+        let mut conversations: Vec<Conversation> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT cid, type, title, memberCount, createAt, lastModify, unreadCount, top, ownerId, isNotification, extension \
+                 FROM tbconversation WHERE status = 1",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    val_string(&row.get_ref(0)?),
+                    val_i64(&row.get_ref(1)?),
+                    val_string(&row.get_ref(2)?),
+                    val_i64(&row.get_ref(3)?),
+                    val_i64(&row.get_ref(5)?),
+                ))
+            })?;
+            let my_uid_str = my_uid.to_string();
+            for (cid, kind, title, member_count, last_modify) in rows.flatten() {
+                let mut conv = Conversation {
+                    cid: cid.clone(),
+                    conv_type: "group".into(),
+                    title,
+                    other_uid: String::new(),
+                    member_count,
+                    last_modify,
+                    is_bot: false,
+                };
+                if kind == 1 {
+                    conv.conv_type = "single".into();
+                    if let Some((a, b)) = cid.split_once(':') {
+                        let other = if b == my_uid_str { a } else { b };
+                        conv.other_uid = other.to_string();
+                        if let Ok(uid) = other.parse::<i64>() {
+                            if let Some(user) = users.get(&uid) {
+                                let name = user.display_name();
+                                if !name.is_empty() {
+                                    conv.title = name;
+                                }
+                                conv.is_bot = user.is_bot();
+                            }
+                        }
+                    }
+                }
+                if conv.title.is_empty() {
+                    conv.title = conv.cid.clone();
+                }
+                conversations.push(conv);
+            }
+        }
+        conversations.sort_by_key(|c| std::cmp::Reverse(c.last_modify));
+
+        let conv_by_id = conversations
+            .iter()
+            .map(|c| (c.cid.clone(), c.clone()))
+            .collect();
+        let images_by_mid = load_cached_images(&conn);
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn,
+            my_uid,
+            users,
+            group_nicks,
+            conversations,
+            conv_by_id,
+            tables,
+            images_by_mid,
+        })
+    }
+
+    pub fn conversation(&self, cid: &str) -> Option<&Conversation> {
+        self.conv_by_id.get(cid)
+    }
+
+    pub fn user_name(&self, cid: &str, uid: i64) -> String {
+        if let Some(nick) = self.group_nicks.get(&(cid.to_string(), uid)) {
+            if !nick.is_empty() {
+                return nick.clone();
+            }
+        }
+        if let Some(user) = self.users.get(&uid) {
+            let name = user.display_name();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        if uid == 0 {
+            String::new()
+        } else {
+            uid.to_string()
+        }
+    }
+
+    /// 供规则选择器使用的会话列表（跳过与机器人的单聊、以及和自己的单聊）。
+    pub fn conversations_info(&self) -> Vec<ConversationInfo> {
+        self.conversations
+            .iter()
+            .filter(|c| {
+                if c.conv_type != "single" {
+                    return true;
+                }
+                if c.is_bot {
+                    return false;
+                }
+                // 自己跟自己的单聊不会触发「别人私聊我」，也没法 @我，不放进选择器
+                c.other_uid.parse::<i64>().ok() != Some(self.my_uid)
+            })
+            .map(|c| ConversationInfo {
+                cid: c.cid.clone(),
+                conv_type: c.conv_type.clone(),
+                title: c.title.clone(),
+                other_uid: c.other_uid.clone(),
+                member_count: c.member_count,
+                last_modify: c.last_modify,
+            })
+            .collect()
+    }
+
+    /// 扫描 `createdAt >= since_ms` 的所有消息（按时间升序）。
+    pub fn fetch_messages(&self, since_ms: i64) -> Result<Vec<ParsedMessage>> {
+        let mut out: Vec<ParsedMessage> = Vec::new();
+        for table in &self.tables {
+            // 表名已在 open() 中校验为 tbmsg_ + 3 位数字
+            let sql = format!(
+                "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
+                 FROM \"{table}\" WHERE createdAt >= ?1 AND recallStatus = 0 ORDER BY createdAt ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([since_ms], |row| {
+                Ok((
+                    val_i64(&row.get_ref(0)?),
+                    val_string(&row.get_ref(1)?),
+                    val_i64(&row.get_ref(2)?),
+                    val_i64(&row.get_ref(3)?),
+                    val_i64(&row.get_ref(4)?),
+                    val_string(&row.get_ref(5)?),
+                    val_string(&row.get_ref(6)?),
+                    val_string(&row.get_ref(7)?),
+                    val_i64(&row.get_ref(8)?),
+                ))
+            })?;
+            for row in rows.flatten() {
+                out.push(self.parse_message(
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.mid.cmp(&b.mid)));
+        out.truncate(MAX_MESSAGES_PER_SCAN);
+        Ok(out)
+    }
+
+    /// 按会话取 `[since_ms, until_ms]` 内的最近 `limit` 条消息（时间升序），用于给分诊提供上下文。
+    pub fn conversation_history(
+        &self,
+        cid: &str,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ParsedMessage>> {
+        let mut out: Vec<ParsedMessage> = Vec::new();
+        for table in &self.tables {
+            let sql = format!(
+                "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
+                 FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
+                 ORDER BY createdAt ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![cid, since_ms, until_ms], |row| {
+                Ok((
+                    val_i64(&row.get_ref(0)?),
+                    val_string(&row.get_ref(1)?),
+                    val_i64(&row.get_ref(2)?),
+                    val_i64(&row.get_ref(3)?),
+                    val_i64(&row.get_ref(4)?),
+                    val_string(&row.get_ref(5)?),
+                    val_string(&row.get_ref(6)?),
+                    val_string(&row.get_ref(7)?),
+                    val_i64(&row.get_ref(8)?),
+                ))
+            })?;
+            for row in rows.flatten() {
+                out.push(self.parse_message(
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.mid.cmp(&b.mid)));
+        if limit > 0 && out.len() > limit {
+            let skip = out.len() - limit;
+            out.drain(0..skip);
+        }
+        Ok(out)
+    }
+
+    /// 查询某个会话在 `[before_or_at_ms - window_ms, before_or_at_ms]` 内的最近 `limit` 条非系统消息（按时间升序）。
+    pub fn recent_messages_in_conv(
+        &self,
+        cid: &str,
+        before_or_at_ms: i64,
+        window_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ParsedMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let since_ms = before_or_at_ms.saturating_sub(window_ms);
+        let per_table_limit = (limit.saturating_mul(2)).max(16) as i64;
+        let mut out: Vec<ParsedMessage> = Vec::new();
+        for table in &self.tables {
+            let sql = format!(
+                "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
+                 FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
+                 ORDER BY createdAt DESC LIMIT ?4"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![cid, since_ms, before_or_at_ms, per_table_limit],
+                |row| {
+                    Ok((
+                        val_i64(&row.get_ref(0)?),
+                        val_string(&row.get_ref(1)?),
+                        val_i64(&row.get_ref(2)?),
+                        val_i64(&row.get_ref(3)?),
+                        val_i64(&row.get_ref(4)?),
+                        val_string(&row.get_ref(5)?),
+                        val_string(&row.get_ref(6)?),
+                        val_string(&row.get_ref(7)?),
+                        val_i64(&row.get_ref(8)?),
+                    ))
+                },
+            )?;
+            for row in rows.flatten() {
+                let parsed = self.parse_message(
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+                );
+                if !parsed.is_system && (!parsed.text.is_empty() || !parsed.images.is_empty()) {
+                    out.push(parsed);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.mid.cmp(&b.mid)));
+        if out.len() > limit {
+            let start = out.len() - limit;
+            out.drain(0..start);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_message(
+        &self,
+        mid: i64,
+        cid: String,
+        sender_id: i64,
+        created_at: i64,
+        content_type: i64,
+        content_raw: String,
+        at_raw: String,
+        att_raw: String,
+        creator_type: i64,
+    ) -> ParsedMessage {
+        let content: Value = if content_raw.trim().is_empty() {
+            Value::Object(Default::default())
+        } else {
+            normalize_content(
+                serde_json::from_str(&content_raw).unwrap_or(Value::String(content_raw.clone())),
+            )
+        };
+
+        let mut text = extract_text(content_type, &content);
+
+        let mut mentions_me = false;
+        let mut mentions_all = false;
+        let mut at_pairs: Vec<(String, String)> = Vec::new();
+        if !at_raw.trim().is_empty() {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&at_raw) {
+                let me = self.my_uid.to_string();
+                for (k, v) in map {
+                    let name = json_string(&v);
+                    if self.my_uid != 0 && k == me {
+                        mentions_me = true;
+                    }
+                    if k == "-1" || name == "所有人" || name.eq_ignore_ascii_case("all") {
+                        mentions_all = true;
+                    }
+                    at_pairs.push((k, name));
+                }
+            }
+        }
+        let at_pairs_for_text = at_pairs.clone();
+        for (uid, name) in &at_pairs_for_text {
+            if !name.is_empty() {
+                text = text.replace(&format!("@{uid}"), &format!("@{name}"));
+            }
+        }
+        if text.contains("@所有人") {
+            mentions_all = true;
+        }
+
+        let names = attachment_names(&att_raw, &content);
+        if !names.is_empty() {
+            if let Some(pos) = text.find("[文件]") {
+                text.replace_range(pos..pos + "[文件]".len(), "");
+            }
+            text = format!("{} [文件: {}]", text.trim(), names.join(", "));
+        }
+        let text = text.trim().to_string();
+
+        let quote_mid = extract_quote_mid(content_type, &content, &att_raw).filter(|&q| q != mid);
+
+        let is_system = creator_type == 2 || matches!(content_type, 102 | 104 | 1202);
+        let is_mine = self.my_uid != 0 && sender_id == self.my_uid;
+        let sender_is_bot = self
+            .users
+            .get(&sender_id)
+            .map(|u| u.is_bot())
+            .unwrap_or(false);
+        let images = self
+            .images_by_mid
+            .get(&mid)
+            .map(|rows| select_image_paths(rows, content_type, &content))
+            .unwrap_or_default();
+
+        ParsedMessage {
+            mid,
+            cid: cid.clone(),
+            sender_id,
+            sender_name: self.user_name(&cid, sender_id),
+            sender_is_bot,
+            created_at,
+            content_type,
+            text,
+            images,
+            mentions_me,
+            mentions_all,
+            is_mine,
+            is_system,
+            creator_type,
+            quote_mid,
+        }
+    }
+
+    /// 返回 (消息总数, 最新消息时间 ms)。
+    pub fn stats(&self) -> (i64, i64) {
+        let mut total = 0i64;
+        let mut latest = 0i64;
+        for table in &self.tables {
+            let sql = format!("SELECT COUNT(*), COALESCE(MAX(createdAt), 0) FROM \"{table}\"");
+            if let Ok((count, max)) = self.conn.query_row(&sql, [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                total += count;
+                latest = latest.max(max);
+            }
+        }
+        (total, latest)
+    }
+}
+
+/// 供测试与诊断使用：把一段 JSON 文本中的附件名等交给解析逻辑。
+#[allow(dead_code)]
+fn _dedupe(names: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names
+        .into_iter()
+        .filter(|n| seen.insert(n.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_text_from_json_string_extension() {
+        // contentType 3100：extension 是 JSON 字符串，内含 desc
+        let raw = r#"{"attachments":[{"extension":"{\"desc\":\"这个下拉框的来源是什么\\n[图片]\"}"}],"contentType":3100}"#;
+        let content = normalize_content(serde_json::from_str::<Value>(raw).unwrap());
+        assert_eq!(extract_text(3100, &content), "这个下拉框的来源是什么\n[图片]");
+
+        // contentType 1200：extension 是 JSON 字符串，内含 markdown
+        let raw = r#"{"attachments":[{"extension":"{\"markdown\":\"> ###### 张三\\n> 这个接口报错了\\n---\\n#### 帮忙看下\"}"}],"contentType":1200}"#;
+        let content = normalize_content(serde_json::from_str::<Value>(raw).unwrap());
+        assert_eq!(extract_text(1200, &content), "> 这个接口报错了\n#### 帮忙看下");
+    }
+
+    #[test]
+    fn keeps_object_extension_working() {
+        let raw = r#"{"attachments":[{"extension":{"desc":"富文本"}}],"contentType":3100}"#;
+        let content = normalize_content(serde_json::from_str::<Value>(raw).unwrap());
+        assert_eq!(extract_text(3100, &content), "富文本");
+    }
+
+    #[test]
+    fn media_key_extracts_from_cdn_url() {
+        assert_eq!(
+            media_key_from_url(
+                "https://down.dingtalk.com/ddmedia/iwEcAqNwbm.png_720x720q90.jpg_.webp"
+            )
+            .as_deref(),
+            Some("iwEcAqNwbm")
+        );
+        assert_eq!(media_key_from_url("https://example.com/a.png"), None);
+    }
+
+    #[test]
+    fn select_image_paths_picks_best_variant_matching_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.webp");
+        let large = dir.path().join("large.webp");
+        fs::write(&small, b"123").unwrap();
+        fs::write(&large, b"1234567890").unwrap();
+        let rows = vec![
+            CachedImage {
+                media_key: "iwKey123456".into(),
+                local_path: small.to_string_lossy().to_string(),
+                size: 1,
+                image_type: 1,
+            },
+            CachedImage {
+                media_key: "iwKey123456".into(),
+                local_path: large.to_string_lossy().to_string(),
+                size: 6,
+                image_type: 2,
+            },
+            CachedImage {
+                media_key: "iwOther99999".into(),
+                local_path: small.to_string_lossy().to_string(),
+                size: 1,
+                image_type: 1,
+            },
+        ];
+        let content = serde_json::json!({
+            "attachments": [{
+                "extension": "{\"desc\":\"截图\\n[图片]\",\"payloadV2\":\"{\\\"data\\\":{\\\"authMediaId\\\":\\\"$iwKey123456\\\"}}\"}"
+            }],
+            "contentType": 3100
+        });
+        let picked = select_image_paths(&rows, 3100, &content);
+        assert_eq!(picked, vec![large.to_string_lossy().to_string()]);
+    }
+
+    #[test]
+    fn select_image_paths_falls_back_to_blurred_path_for_image_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let blurred = dir.path().join("blurred.webp");
+        fs::write(&blurred, b"123").unwrap();
+        let content = serde_json::json!({ "blurredPath": blurred.to_string_lossy(), "contentType": 2 });
+        let picked = select_image_paths(&[], 2, &content);
+        assert_eq!(picked, vec![blurred.to_string_lossy().to_string()]);
+    }
+}
