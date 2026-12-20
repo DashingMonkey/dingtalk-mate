@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { ThemePref } from '../shared/api';
+import type { RpcMethod } from '../shared/methods';
 import { mockRpc } from './mock';
 
 export type DesktopPlatform = 'darwin' | 'win32' | 'linux' | string;
@@ -21,7 +22,7 @@ export function detectPlatform(): DesktopPlatform {
 }
 
 /** 统一的 RPC 入口：Tauri 内走原生 IPC；纯浏览器预览时用内存 mock。 */
-export async function rpc<T>(method: string, params?: unknown): Promise<T> {
+export async function rpc<T>(method: RpcMethod, params?: unknown): Promise<T> {
   if (!isTauriRuntime()) {
     return mockRpc<T>(method, params);
   }
@@ -52,9 +53,7 @@ export async function getWindowState(): Promise<WindowState> {
 }
 
 /** 订阅窗口状态变更事件（最大化 / 全屏切换，用于 macOS 红绿灯左侧留白动态收起）。 */
-export async function onWindowState(
-  handler: (state: WindowState) => void,
-): Promise<() => void> {
+export async function onWindowState(handler: (state: WindowState) => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   let active = true;
   let unlisten: (() => void) | undefined;
@@ -73,10 +72,7 @@ export async function onWindowState(
 }
 
 /** 同步原生窗口外观（暗亮偏好、窗口底色与 Windows DWM 边框色）。 */
-export async function syncNativeAppearance(
-  theme: ThemePref,
-  dark: boolean,
-): Promise<void> {
+export async function syncNativeAppearance(theme: ThemePref, dark: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
     await rpc('window.setAppearance', { theme, dark });

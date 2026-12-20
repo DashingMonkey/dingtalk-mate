@@ -40,10 +40,37 @@ impl SecretVault {
         self.dir.join("entries.json")
     }
 
-    fn load_or_create_key(&self) -> Result<[u8; 32]> {
-        if let Ok(wrapped) = fs::read(self.key_path()) {
-            if let Some(key) = unwrap_master_key(&wrapped)? {
-                return Ok(key);
+    fn load_existing_key(&self) -> Result<Option<[u8; 32]>> {
+        let wrapped = match fs::read(self.key_path()) {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::msg(format!("读取凭据主密钥失败：{err}"))),
+        };
+        match unwrap_master_key(&wrapped)? {
+            Some(key) => Ok(Some(key)),
+            None => Err(CoreError::msg(
+                "解封凭据主密钥失败（可能切换了系统用户或密钥文件异常）；已保留原密钥文件未覆写，请重新保存 API Key",
+            )),
+        }
+    }
+
+    fn backup_corrupted_key(&self) {
+        let key_path = self.key_path();
+        if !key_path.exists() {
+            return;
+        }
+        let stamp = chrono::Utc::now().timestamp_millis();
+        let backup = self.dir.join(format!("vault.key.bak.{stamp}"));
+        let _ = fs::rename(&key_path, backup);
+    }
+
+    fn load_or_create_key_for_write(&self) -> Result<[u8; 32]> {
+        match self.load_existing_key() {
+            Ok(Some(key)) => return Ok(key),
+            Ok(None) => {}
+            Err(_) => {
+                // 明确写入新凭据且旧主密钥不可解封时，先备份旧密钥文件再重建，避免静默销毁
+                self.backup_corrupted_key();
             }
         }
         let mut key = [0u8; 32];
@@ -78,7 +105,7 @@ impl SecretVault {
 
     /// 保存（或覆盖）一条凭据。
     pub fn set(&self, name: &str, value: &str) -> Result<()> {
-        let mut key = self.load_or_create_key()?;
+        let mut key = self.load_or_create_key_for_write()?;
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|_| CoreError::msg("初始化加密器失败"))?;
         let mut nonce_bytes = [0u8; 12];
@@ -109,7 +136,9 @@ impl SecretVault {
         if blob.len() < 12 + 16 {
             return Err(CoreError::msg("凭据数据损坏（长度不足）"));
         }
-        let mut key = self.load_or_create_key()?;
+        let mut key = self
+            .load_existing_key()?
+            .ok_or_else(|| CoreError::msg("缺少凭据主密钥，无法解密已保存的凭据"))?;
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|_| CoreError::msg("初始化加密器失败"))?;
         let plain = cipher
@@ -293,5 +322,35 @@ mod tests {
         }
         let vault = SecretVault::new(dir.path()).unwrap();
         assert_eq!(vault.get("k").unwrap().as_deref(), Some("value"));
+    }
+
+    #[test]
+    fn corrupted_master_key_is_not_overwritten_on_read_and_is_backed_up_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::new(dir.path()).unwrap();
+        vault.set(MODEL_API_KEY, "sk-original").unwrap();
+
+        let key_path = dir.path().join("secrets").join("vault.key");
+        let corrupted = b"corrupted-key-payload";
+        fs::write(&key_path, corrupted).unwrap();
+
+        // 只读查询绝不能覆写现有 vault.key
+        assert!(vault.get(MODEL_API_KEY).is_err());
+        assert!(!vault.has(MODEL_API_KEY));
+        assert_eq!(fs::read(&key_path).unwrap(), corrupted);
+
+        // 显式写入新凭据时先备份旧密钥文件，再重建并成功加密
+        vault.set(MODEL_API_KEY, "sk-new").unwrap();
+        assert_eq!(
+            vault.get(MODEL_API_KEY).unwrap().as_deref(),
+            Some("sk-new")
+        );
+        let backups: Vec<_> = fs::read_dir(dir.path().join("secrets"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("vault.key.bak."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(backups[0].path()).unwrap(), corrupted);
     }
 }

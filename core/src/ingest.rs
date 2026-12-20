@@ -358,25 +358,46 @@ fn contains_request_or_problem_signal(text: &str) -> bool {
     const SIGNALS: &[&str] = &[
         "帮看", "帮忙", "帮我", "看下", "看一下", "查下", "查一下", "排查", "报错", "异常",
         "bug", "sql", "为什么", "啥原因", "怎么", "能不能", "可以加", "好加", "可行", "麻烦",
-        "字段", "从哪来", "有什么用", "500", "npe", "空指针", "失败", "超时", "不对", "有问题",
-        "顺便", "另外问", "复现", "挂了", "发我", "给我",
+        "字段", "从哪来", "有什么用", "401", "403", "404", "500", "502", "503", "504", "npe",
+        "空指针", "失败", "超时", "不对", "有问题", "顺便", "另外问", "复现", "挂了", "发我",
+        "给我", "打不开", "进不去", "连不上", "登不上", "查不到", "看不到", "导不出", "提交不了",
+        "用不了", "不好用", "不行", "没用", "不生效", "没生效", "白屏", "卡死", "卡住", "没反应",
+        "闪退", "崩溃", "乱码", "出错", "错了", "有错", "没数据", "为空", "缺字段", "丢数据",
+        "不通", "无权限",
     ];
     SIGNALS.iter().any(|k| lower.contains(k))
 }
 
 /// 我方发起对话后，对方回复是否明显只是普通回答/进度同步（无需调 AI 也不建单）。
+/// 仅拦截较短且不含问题/请求信号的常规回复，拿不准的较长回复交给 AI 分诊判断。
 pub fn is_likely_outbound_answer_only(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.chars().count() >= 50 {
+    if trimmed.chars().count() > 24 {
         return false;
     }
     !contains_request_or_problem_signal(trimmed)
 }
 
-/// 已完成任务后的收尾确认/致谢短句（比通用寒暄略宽，但不含问题信号）。
+fn contains_ascii_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(word) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = abs + wlen >= bytes.len() || !bytes[abs + wlen].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + wlen;
+    }
+    false
+}
+
+/// 已完成任务后的收尾确认/致谢短句（严格排除否定、故障与单字子串误伤）。
 pub fn is_closing_remark(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 28 {
@@ -387,17 +408,37 @@ pub fn is_closing_remark(text: &str) -> bool {
     }
     let lower = trimmed.to_lowercase();
     const REOPEN_SIGNALS: &[&str] = &[
-        "还是", "不行", "没用", "但是", "不过", "依然", "还是报", "又", "另外",
+        "还是", "不行", "没用", "但是", "不过", "依然", "还是报", "又", "另外", "不好", "不能",
+        "不对", "不是", "不知", "不懂", "没解决", "未解决", "不生效", "没生效", "但",
     ];
     if REOPEN_SIGNALS.iter().any(|k| lower.contains(k)) {
         return false;
     }
-    const CLOSING_PHRASES: &[&str] = &[
-        "好的", "好滴", "好嘞", "好", "收到", "谢谢", "多谢", "感谢", "辛苦", "明白", "了解",
-        "知道", "行", "可以了", "没问题", "解决了", "已解决", "搞定", "我试", "试试", "验证",
-        "先这样", "关单", "ok", "okay", "thx", "thanks", "嗯", "👍", "👌",
+
+    let stripped = lower.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '!' | '！' | '.' | '。' | ',' | '，' | '~' | '～' | '、' | ';' | '；' | ':' | '：'
+            )
+    });
+    const EXACT_SHORT: &[&str] = &[
+        "好", "行", "嗯", "嗯嗯", "1", "ok", "okay", "thx", "thanks", "知道", "👍", "👌", "🤝",
     ];
-    CLOSING_PHRASES.iter().any(|p| lower.contains(p))
+    if EXACT_SHORT.contains(&stripped) {
+        return true;
+    }
+
+    const CLOSING_PHRASES: &[&str] = &[
+        "好的", "好滴", "好嘞", "收到", "谢谢", "多谢", "感谢", "辛苦", "明白", "了解",
+        "知道了", "可以了", "没问题", "解决了", "已解决", "搞定", "我试", "试下", "试试",
+        "先这样", "关单", "👍", "👌",
+    ];
+    if CLOSING_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const ASCII_CLOSING: &[&str] = &["ok", "okay", "thx", "thanks"];
+    ASCII_CLOSING.iter().any(|w| contains_ascii_word(&lower, w))
 }
 
 fn mentions_other_project(text: &str, existing_project_ids: &[String], projects: &[Project]) -> bool {
@@ -738,6 +779,7 @@ mod tests {
         ));
 
         assert!(is_likely_outbound_answer_only("发完了，刚上生产"));
+        assert!(!is_likely_outbound_answer_only("发了，有个页面打不开"));
         assert!(!is_likely_outbound_answer_only("发完了，顺便帮我看下订单导出为什么超时"));
         assert!(!is_likely_outbound_answer_only("发完了，但登录接口报错 500"));
     }
@@ -747,6 +789,13 @@ mod tests {
         assert!(is_closing_remark("好的我试下"));
         assert!(is_closing_remark("明白了，辛苦了"));
         assert!(is_closing_remark("客户确认没问题了"));
+        assert!(is_closing_remark("好"));
+        assert!(is_closing_remark("行！"));
+        assert!(is_closing_remark("ok"));
+        assert!(!is_closing_remark("这个方案不好用"));
+        assert!(!is_closing_remark("第一行数据少了"));
+        assert!(!is_closing_remark("我不知道哪里配"));
+        assert!(!is_closing_remark("okhttp 请求超时"));
         assert!(!is_closing_remark("我试了下还是报 500"));
         assert!(!is_closing_remark("好的，顺便帮看下另一个报错？"));
 

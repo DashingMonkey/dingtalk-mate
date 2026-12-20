@@ -5,9 +5,22 @@ use std::path::PathBuf;
 
 use chrono::{Local, TimeZone};
 use dingtalk_mate_core::dingtalk::{
-    account,
+    account, crypto,
     snapshot::{Snapshot, build_snapshot},
 };
+
+struct TempSnapshotGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempSnapshotGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(crypto::append_suffix(&self.path, suffix));
+        }
+    }
+}
 
 fn fmt_ms(ms: i64) -> String {
     Local
@@ -39,37 +52,35 @@ fn main() {
     println!("解析到 UID：{uid}");
 
     let out_dir = std::env::temp_dir().join("dingtalkmate-scan");
-    match build_snapshot(&dir, &uid, &out_dir) {
-        Ok(info) => println!(
-            "解密成功：{}（{} 字节，WAL 帧 {}，耗时 {} ms）",
-            info.path.display(),
-            info.size,
-            info.wal_frames,
-            info.duration_ms
-        ),
+    // 先清理历史可能残留的明文快照文件
+    if let Ok(entries) = std::fs::read_dir(&out_dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("dingtalk_") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let info = match build_snapshot(&dir, &uid, &out_dir) {
+        Ok(info) => {
+            println!(
+                "解密成功：{}（{} 字节，WAL 帧 {}，耗时 {} ms）",
+                info.path.display(),
+                info.size,
+                info.wal_frames,
+                info.duration_ms
+            );
+            info
+        }
         Err(err) => {
             eprintln!("解密失败：{err}");
             return;
         }
-    }
-
-    let snap_path = out_dir.join(
-        std::fs::read_dir(&out_dir)
-            .unwrap()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("dingtalk_") && name.ends_with(".db") {
-                    e.metadata().ok().map(|m| (name, m.modified().ok()))
-                } else {
-                    None
-                }
-            })
-            .max_by_key(|(_, t)| *t)
-            .map(|(n, _)| n)
-            .unwrap_or_default(),
-    );
-    let snap = match Snapshot::open(&snap_path, uid.parse().unwrap_or(0)) {
+    };
+    // RAII 守卫在 Snapshot 释放后自动删除明文快照及 WAL/SHM 边车文件
+    let _guard = TempSnapshotGuard {
+        path: info.path.clone(),
+    };
+    let snap = match Snapshot::open(&info.path, uid.parse().unwrap_or(0)) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("打开快照失败：{err}");
@@ -115,17 +126,16 @@ fn main() {
         singles_msgs
     );
     for m in messages.iter().rev().take(5) {
-        let conv = snap
+        let conv_type = snap
             .conversation(&m.cid)
-            .map(|c| c.title.clone())
-            .unwrap_or_default();
-        let text: String = m.text.chars().take(36).collect();
+            .map(|c| c.conv_type.as_str())
+            .unwrap_or("unknown");
         println!(
-            "  [{}] {} {}：{}",
-            conv,
-            m.sender_name,
+            "  [{}] {} | mention={} | len={} chars",
+            conv_type,
             fmt_ms(m.created_at),
-            text.replace('\n', " ")
+            m.mentions_me,
+            m.text.chars().count()
         );
     }
 }

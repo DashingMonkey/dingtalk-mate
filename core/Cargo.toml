@@ -1,6 +1,6 @@
 [package]
 name = "dingtalk-mate-core"
-version = "0.2.0"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 description = "DingTalkMate（钉钉搭子）领域核心：钉钉本地数据解密、消息识别、规则匹配、待办存储与只读 AI 分析"

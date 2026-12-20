@@ -592,6 +592,13 @@ export function SettingsModal() {
                   </div>
                   <Toggle checked={settings.demoMode} onChange={(v) => void saveSettings({ demoMode: v })} />
                 </div>
+
+                <div className="routing-banner" style={{ marginTop: 12 }}>
+                  <span>
+                    数据外传提示：非演示模式下，AI 分诊会附带当前会话近 1 小时内最多 60 条非机器人聊天记录（含未
+                    @你的成员发言）作为上下文；代码分析阶段仅读取已授权项目目录内的非隐藏文件。
+                  </span>
+                </div>
               </section>
             </ScrollArea>
           )}
@@ -750,7 +757,9 @@ export function SettingsModal() {
                 </div>
 
                 <div className="form-actions end">
-                  <span className="settings-version">DingTalkMate v{appVersion || '0.3.0'}</span>
+                  <span className="settings-version">
+                    {appVersion ? `DingTalkMate v${appVersion}` : 'DingTalkMate'}
+                  </span>
                   <button
                     type="button"
                     className="btn"

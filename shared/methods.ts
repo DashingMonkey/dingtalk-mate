@@ -10,6 +10,8 @@ export const IPC_METHODS = [
   'window.toggleMaximize',
   'window.close',
   'window.show',
+  'window.state',
+  'window.setAppearance',
   'todo.complete',
   'todo.void',
   'todo.stop',

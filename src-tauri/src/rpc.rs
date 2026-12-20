@@ -106,12 +106,19 @@ fn open_path(path: &str) -> Result<(), String> {
     if !p.exists() {
         return Err(format!("路径不存在：{path}"));
     }
+    if !p.is_dir() {
+        return Err(format!("只允许打开文件夹目录：{path}"));
+    }
+    let canon = p.canonicalize().map_err(|e| format!("路径无效：{e}"))?;
+    if !canon.is_dir() {
+        return Err(format!("只允许打开文件夹目录：{path}"));
+    }
     #[cfg(target_os = "windows")]
-    let spawned = std::process::Command::new("explorer").arg(p).spawn();
+    let spawned = std::process::Command::new("explorer").arg(&canon).spawn();
     #[cfg(target_os = "macos")]
-    let spawned = std::process::Command::new("open").arg(p).spawn();
+    let spawned = std::process::Command::new("open").arg(&canon).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = std::process::Command::new("xdg-open").arg(p).spawn();
+    let spawned = std::process::Command::new("xdg-open").arg(&canon).spawn();
     spawned.map_err(|e| format!("无法打开：{e}"))?;
     Ok(())
 }

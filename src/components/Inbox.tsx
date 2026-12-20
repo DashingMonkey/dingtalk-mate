@@ -182,6 +182,14 @@ export function Inbox() {
 
   const runBulkAction = async (ids: string[], action: 'complete' | 'void' | 'delete' | 'restore') => {
     if (ids.length === 0 || acting) return;
+    if (action === 'delete') {
+      const prompt =
+        ids.length > 1
+          ? `确定要永久删除所选的 ${ids.length} 条任务记录吗？此操作不可恢复。`
+          : '确定要永久删除这条任务记录吗？此操作不可恢复。';
+      setCtxMenu(null);
+      if (!window.confirm(prompt)) return;
+    }
     setActing(true);
     setCtxMenu(null);
     const ok =

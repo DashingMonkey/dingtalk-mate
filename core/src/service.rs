@@ -103,6 +103,22 @@ impl Drop for SnapshotGuard {
     }
 }
 
+fn cleanup_snapshots_in_dir(snapshots_dir: &Path, keep: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(snapshots_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if Some(path.as_path()) == keep {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("dingtalk_") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 pub struct Service {
     #[allow(dead_code)]
     data_dir: PathBuf,
@@ -120,6 +136,8 @@ impl Service {
         fs::create_dir_all(data_dir)?;
         let snapshots_dir = data_dir.join("snapshots");
         fs::create_dir_all(&snapshots_dir)?;
+        // 启动时无条件清理异常退出/强杀可能残留的历史明文快照（即使当前处于暂停监听状态）
+        cleanup_snapshots_in_dir(&snapshots_dir, None);
         let store = AppStore::open(&data_dir.join("dingtalkmate.db"))?;
         let _ = store.conn().execute(
             "UPDATE todos SET status = 'pending' WHERE status = 'detecting'",
@@ -213,9 +231,18 @@ impl Service {
             Some(PathBuf::from(&settings.dingtalk_dir))
         };
 
+        // 自动发现模式下每次重新扫描账号目录并比对最新活跃目录，避免切换钉钉账号后缓存永不失效
+        let discovered_dir = if configured_dir.is_none() {
+            account::discover_accounts()
+                .first()
+                .map(|a| PathBuf::from(&a.dir))
+        } else {
+            None
+        };
+        let target_dir = configured_dir.as_ref().or(discovered_dir.as_ref());
+
         if let Some(existing) = &inner.resolved {
-            let same_dir = configured_dir
-                .as_ref()
+            let same_dir = target_dir
                 .map(|d| Self::same_path(d, &existing.dir))
                 .unwrap_or(true);
             let uid_ok = settings.uid.is_empty() || settings.uid == existing.uid;
@@ -236,17 +263,11 @@ impl Service {
                 }
                 dir
             }
-            None => {
-                let accounts = account::discover_accounts();
-                accounts
-                    .first()
-                    .map(|a| PathBuf::from(&a.dir))
-                    .ok_or_else(|| {
-                        CoreError::msg(
-                            "未找到本机钉钉账号目录（请先登录钉钉桌面端，或在设置中指定数据目录）",
-                        )
-                    })?
-            }
+            None => discovered_dir.ok_or_else(|| {
+                CoreError::msg(
+                    "未找到本机钉钉账号目录（请先登录钉钉桌面端，或在设置中指定数据目录）",
+                )
+            })?,
         };
 
         let uid = account::resolve_uid(&dir, &settings.uid).ok_or_else(|| {
@@ -263,6 +284,7 @@ impl Service {
         inner
             .store
             .set_meta("resolved_account", &serde_json::to_string(&resolved)?)?;
+        inner.resolved = Some(resolved.clone());
         Ok(resolved)
     }
 
@@ -1371,19 +1393,7 @@ impl Service {
     }
 
     fn cleanup_snapshots(&self, keep: Option<&Path>) {
-        let Ok(entries) = fs::read_dir(&self.snapshots_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if Some(path.as_path()) == keep {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("dingtalk_") {
-                let _ = fs::remove_file(&path);
-            }
-        }
+        cleanup_snapshots_in_dir(&self.snapshots_dir, keep);
     }
 
     // ------------------------------------------------------------------ projects
@@ -1648,6 +1658,7 @@ impl Service {
                         &todo,
                         &target_projects,
                         &all_projects,
+                        settings.fallback_all_projects,
                         &cancel,
                     )
                 }
@@ -2246,5 +2257,23 @@ mod tests {
             match_projects_by_alias("仓储调度那边报错了", &projects),
             vec!["p2".to_string()]
         );
+    }
+
+    #[test]
+    fn service_new_cleans_stale_plaintext_snapshots_even_before_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snapshots");
+        fs::create_dir_all(&snap_dir).unwrap();
+        let stale_db = snap_dir.join("dingtalk_stale.db");
+        let stale_wal = snap_dir.join("dingtalk_stale.db-wal");
+        let unrelated = snap_dir.join("keep.txt");
+        fs::write(&stale_db, b"plaintext").unwrap();
+        fs::write(&stale_wal, b"wal").unwrap();
+        fs::write(&unrelated, b"ok").unwrap();
+
+        let _svc = Service::new(dir.path(), "0.3.0").unwrap();
+        assert!(!stale_db.exists());
+        assert!(!stale_wal.exists());
+        assert!(unrelated.exists());
     }
 }

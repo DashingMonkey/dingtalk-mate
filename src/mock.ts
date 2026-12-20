@@ -11,6 +11,7 @@ import type {
   Settings,
   Todo,
 } from '../shared/api';
+import type { RpcMethod } from '../shared/methods';
 
 const now = Date.now();
 
@@ -366,7 +367,7 @@ function findBindingForTodo(todo: Todo): Binding | undefined {
   );
 }
 
-export async function mockRpc<T>(method: string, params: unknown = {}): Promise<T> {
+export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promise<T> {
   const p = (params ?? {}) as Record<string, unknown>;
   switch (method) {
     case 'app.bootstrap':
@@ -385,7 +386,10 @@ export async function mockRpc<T>(method: string, params: unknown = {}): Promise<
     case 'window.toggleMaximize':
     case 'window.close':
     case 'window.show':
+    case 'window.setAppearance':
       return { ok: true } as T;
+    case 'window.state':
+      return { platform: 'darwin', maximized: false, fullScreen: false } as T;
     case 'app.checkUpdates':
       return { state: 'current' } as T;
     case 'settings.save': {
