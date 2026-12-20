@@ -5,6 +5,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  FileDown,
   FolderOpen,
   Palette,
   Plus,
@@ -12,13 +13,16 @@ import {
   RefreshCw,
   Settings2,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import { isTauriRuntime, rpc } from '../bridge';
 import { ACCENT_THEMES, PROVIDER_PRESETS, THINKING_OPTIONS, formatRelativeTime, presetById } from '../lib';
 import { useApp } from '../state';
 import type {
+  AuditStats,
   ModelProbe,
   PickDirectoryResult,
   RemoteModelInfo,
@@ -75,7 +79,11 @@ export function SettingsModal() {
   const fetchRemoteModels = useApp((s) => s.fetchRemoteModels);
   const refreshSource = useApp((s) => s.refreshSource);
   const resetCursor = useApp((s) => s.resetCursor);
+  const openAuditExport = useApp((s) => s.openAuditExport);
   const toast = useApp((s) => s.toast);
+
+  const [auditStats, setAuditStats] = useState<AuditStats | null>(null);
+  const [clearingAudit, setClearingAudit] = useState(false);
 
   // Model draft state
   const [presetId, setPresetId] = useState(model.presetId);
@@ -120,6 +128,19 @@ export function SettingsModal() {
     setUid(settings.uid);
     setPollSecs(settings.pollIntervalSecs);
   }, [open, settings.dingtalkDir, settings.uid, settings.pollIntervalSecs]);
+
+  useEffect(() => {
+    if (!open || tab !== 'triage' || !settings.auditEnabled) return;
+    let active = true;
+    void rpc<AuditStats>('audit.stats')
+      .then((st) => {
+        if (active) setAuditStats(st);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open, tab, settings.auditEnabled]);
 
   useEffect(() => {
     if (!open) return;
@@ -589,6 +610,69 @@ export function SettingsModal() {
                     @你的成员发言）作为上下文；代码分析阶段仅读取已授权项目目录内的非隐藏文件。
                   </span>
                 </div>
+              </section>
+
+              <section className="settings-section" style={{ marginTop: 16 }}>
+                <div className="section-head">
+                  <h2 className="section-title">
+                    <SlidersHorizontal size={16} style={{ color: 'var(--accent)' }} />
+                    高级选项
+                  </h2>
+                </div>
+
+                <div className="setting-toggle-row">
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>开启诊断审计</span>
+                    <InfoTip text="默认关闭。开启后会在本机记录规则拦截、AI 分诊与原版回复快照（自动保留近 30 天），并在界面中显示复盘导出按钮，便于排查漏触发与优化提示词。" />
+                  </div>
+                  <Toggle checked={settings.auditEnabled} onChange={(v) => void saveSettings({ auditEnabled: v })} />
+                </div>
+
+                {settings.auditEnabled && (
+                  <div className="audit-settings-panel">
+                    <div className="audit-settings-meta">
+                      {auditStats
+                        ? `本机已记录 ${auditStats.triageLogCount} 条分诊/规则流水 · ${auditStats.detectionRunCount} 次分析快照（自动清理 30 天前）`
+                        : '已开启本地审计：自动记录分诊流水与 AI 原版回复快照（保留近 30 天）'}
+                    </div>
+                    <div className="audit-settings-actions">
+                      <button
+                        type="button"
+                        className="btn primary sm"
+                        onClick={() => {
+                          close();
+                          openAuditExport();
+                        }}
+                      >
+                        <FileDown size={13} />
+                        批量导出复盘 (.md)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={clearingAudit}
+                        onClick={() => {
+                          if (
+                            !window.confirm('确定清空本机保存的分诊与分析审计日志吗？不会影响任务列表和钉钉原消息。')
+                          ) {
+                            return;
+                          }
+                          setClearingAudit(true);
+                          void rpc('audit.clear')
+                            .then(() => {
+                              setAuditStats({ triageLogCount: 0, detectionRunCount: 0 });
+                              toast('已清空本机审计日志', 'info');
+                            })
+                            .catch((e) => toast(`清空失败：${String(e)}`, 'error'))
+                            .finally(() => setClearingAudit(false));
+                        }}
+                      >
+                        <Trash2 size={12} />
+                        {clearingAudit ? '清空中...' : '清空审计日志'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </section>
             </ScrollArea>
           )}

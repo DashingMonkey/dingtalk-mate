@@ -8,8 +8,9 @@ use uuid::Uuid;
 use crate::{
     error::{CoreError, Result},
     model::{
-        Binding, BindingInput, ConversationInfo, ModelSettings, NewTodo, Project, ProjectInput,
-        Settings, TaskMessage, Todo, ToolTraceEntry, now_ms,
+        AuditStats, Binding, BindingInput, ConversationInfo, DetectionRunEntry, ModelSettings,
+        NewTodo, Project, ProjectInput, Settings, TaskMessage, Todo, ToolTraceEntry,
+        TriageLogEntry, now_ms,
     },
 };
 
@@ -109,10 +110,66 @@ CREATE TABLE IF NOT EXISTS task_messages (
   images_json TEXT NOT NULL DEFAULT '[]'
 );
 
+CREATE TABLE IF NOT EXISTS triage_logs (
+  id                TEXT PRIMARY KEY,
+  cid               TEXT NOT NULL,
+  conv_type         TEXT NOT NULL DEFAULT '',
+  conv_title        TEXT NOT NULL DEFAULT '',
+  sender_id         INTEGER NOT NULL DEFAULT 0,
+  sender_name       TEXT NOT NULL DEFAULT '',
+  msg_keys_json     TEXT NOT NULL DEFAULT '[]',
+  first_msg_time    INTEGER NOT NULL,
+  last_msg_time     INTEGER NOT NULL,
+  content           TEXT NOT NULL DEFAULT '',
+  image_count       INTEGER NOT NULL DEFAULT 0,
+  mentions_me       INTEGER NOT NULL DEFAULT 0,
+  mentions_all      INTEGER NOT NULL DEFAULT 0,
+  quote_mid         INTEGER,
+  trigger           TEXT NOT NULL DEFAULT '',
+  is_outbound_reply INTEGER NOT NULL DEFAULT 0,
+  stage             TEXT NOT NULL DEFAULT '',
+  outcome           TEXT NOT NULL DEFAULT '',
+  matched_rule      TEXT NOT NULL DEFAULT '',
+  target_todo_id    TEXT,
+  model             TEXT NOT NULL DEFAULT '',
+  raw_response      TEXT NOT NULL DEFAULT '',
+  decision_json     TEXT NOT NULL DEFAULT '',
+  duration_ms       INTEGER NOT NULL DEFAULT 0,
+  created_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS detection_runs (
+  id                TEXT PRIMARY KEY,
+  todo_id           TEXT NOT NULL,
+  run_seq           INTEGER NOT NULL DEFAULT 1,
+  model             TEXT NOT NULL DEFAULT '',
+  thinking          TEXT NOT NULL DEFAULT '',
+  project_ids_json  TEXT NOT NULL DEFAULT '[]',
+  project_names_json TEXT NOT NULL DEFAULT '[]',
+  allow_expand      INTEGER NOT NULL DEFAULT 0,
+  expanded          INTEGER NOT NULL DEFAULT 0,
+  rounds            INTEGER NOT NULL DEFAULT 0,
+  finish_reason     TEXT,
+  status            TEXT NOT NULL DEFAULT 'ok',
+  duration_ms       INTEGER NOT NULL DEFAULT 0,
+  tool_trace_json   TEXT NOT NULL DEFAULT '[]',
+  raw_output        TEXT NOT NULL DEFAULT '',
+  report_md         TEXT,
+  ai_reply_draft    TEXT,
+  sql_snippet       TEXT,
+  error             TEXT,
+  created_at        INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_todos_status ON todos(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_todos_created ON todos(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_todos_cid ON todos(cid, status);
 CREATE INDEX IF NOT EXISTS idx_task_messages_task ON task_messages(task_id, msg_time ASC);
+CREATE INDEX IF NOT EXISTS idx_triage_logs_cid_time ON triage_logs(cid, first_msg_time ASC);
+CREATE INDEX IF NOT EXISTS idx_triage_logs_todo ON triage_logs(target_todo_id);
+CREATE INDEX IF NOT EXISTS idx_triage_logs_created ON triage_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_detection_runs_todo ON detection_runs(todo_id, run_seq ASC);
+CREATE INDEX IF NOT EXISTS idx_detection_runs_created ON detection_runs(created_at);
 "#;
 
 const TODO_COLS: &str = "id, msg_key, msg_id, cid, conv_type, conv_title, sender_id, sender_name, project_path, \
@@ -1798,6 +1855,10 @@ impl AppStore {
     }
 
     pub fn delete_todo(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM detection_runs WHERE todo_id = ?1",
+            params![id],
+        )?;
         self.conn
             .execute("DELETE FROM todos WHERE id = ?1", params![id])?;
         Ok(())
@@ -1808,6 +1869,341 @@ impl AppStore {
             .conn
             .query_row("SELECT COUNT(*) FROM todos", [], |row| row.get(0))?)
     }
+
+    // ------------------------------------------------------------------ 诊断审计日志与导出查询
+
+    /// 列出指定会话列表在 `since_ms` 之后有活动（消息时间或更新时间 >= since_ms）的全部任务（不受列表 500 条限制）。
+    pub fn list_todos_for_cids_since(&self, cids: &[String], since_ms: i64) -> Result<Vec<Todo>> {
+        if cids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 400;
+        let mut raw: Vec<Todo> = Vec::new();
+        for chunk in cids.chunks(CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT {TODO_COLS} FROM todos \
+                 WHERE cid IN ({placeholders}) AND (msg_time >= ?1 OR updated_at >= ?1) \
+                 ORDER BY msg_time ASC, created_at ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bind_vals.push(&since_ms);
+            for cid in chunk {
+                bind_vals.push(cid);
+            }
+            raw.extend(stmt.query_map(bind_vals.as_slice(), row_to_todo)?.flatten());
+        }
+        raw.sort_by(|a, b| a.msg_time.cmp(&b.msg_time).then(a.created_at.cmp(&b.created_at)));
+        self.hydrate_todos(raw)
+    }
+
+    /// 统计近 `since_ms` 以来各会话涉及的任务数。
+    pub fn count_todos_by_cid(&self, since_ms: i64) -> Result<HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cid, COUNT(*) FROM todos WHERE msg_time >= ?1 OR updated_at >= ?1 GROUP BY cid",
+        )?;
+        let mut map = HashMap::new();
+        let rows = stmt.query_map(params![since_ms], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for (cid, cnt) in rows.flatten() {
+            map.insert(cid, cnt);
+        }
+        Ok(map)
+    }
+
+    /// 写入一条规则判定 / AI 分诊审计流水。
+    pub fn insert_triage_log(&self, entry: &TriageLogEntry) -> Result<()> {
+        let id = if entry.id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            entry.id.clone()
+        };
+        let msg_keys_json = serde_json::to_string(&entry.msg_keys)?;
+        self.conn.execute(
+            "INSERT INTO triage_logs \
+             (id, cid, conv_type, conv_title, sender_id, sender_name, msg_keys_json, \
+              first_msg_time, last_msg_time, content, image_count, mentions_me, mentions_all, \
+              quote_mid, trigger, is_outbound_reply, stage, outcome, matched_rule, \
+              target_todo_id, model, raw_response, decision_json, duration_ms, created_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+            params![
+                id,
+                entry.cid,
+                entry.conv_type,
+                entry.conv_title,
+                entry.sender_id,
+                entry.sender_name,
+                msg_keys_json,
+                entry.first_msg_time,
+                entry.last_msg_time,
+                entry.content,
+                entry.image_count,
+                if entry.mentions_me { 1 } else { 0 },
+                if entry.mentions_all { 1 } else { 0 },
+                entry.quote_mid,
+                entry.trigger,
+                if entry.is_outbound_reply { 1 } else { 0 },
+                entry.stage,
+                entry.outcome,
+                entry.matched_rule,
+                entry.target_todo_id,
+                entry.model,
+                entry.raw_response,
+                entry.decision_json,
+                entry.duration_ms,
+                entry.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 写入一次 AI 只读分析运行快照（自动递增 run_seq）。
+    pub fn insert_detection_run(&self, entry: &DetectionRunEntry) -> Result<()> {
+        let id = if entry.id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            entry.id.clone()
+        };
+        let next_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM detection_runs WHERE todo_id = ?1",
+            params![entry.todo_id],
+            |row| row.get(0),
+        )?;
+        let project_ids_json = serde_json::to_string(&entry.project_ids)?;
+        let project_names_json = serde_json::to_string(&entry.project_names)?;
+        let tool_trace_json = serde_json::to_string(&entry.tool_trace)?;
+        self.conn.execute(
+            "INSERT INTO detection_runs \
+             (id, todo_id, run_seq, model, thinking, project_ids_json, project_names_json, \
+              allow_expand, expanded, rounds, finish_reason, status, duration_ms, \
+              tool_trace_json, raw_output, report_md, ai_reply_draft, sql_snippet, error, created_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            params![
+                id,
+                entry.todo_id,
+                next_seq,
+                entry.model,
+                entry.thinking,
+                project_ids_json,
+                project_names_json,
+                if entry.allow_expand { 1 } else { 0 },
+                if entry.expanded { 1 } else { 0 },
+                entry.rounds,
+                entry.finish_reason,
+                entry.status,
+                entry.duration_ms,
+                tool_trace_json,
+                entry.raw_output,
+                entry.report_md,
+                entry.ai_reply_draft,
+                entry.sql_snippet,
+                entry.error,
+                entry.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_triage_logs_for_cids(
+        &self,
+        cids: &[String],
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<TriageLogEntry>> {
+        if cids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 400;
+        let mut rows: Vec<TriageLogEntry> = Vec::new();
+        for chunk in cids.chunks(CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, cid, conv_type, conv_title, sender_id, sender_name, msg_keys_json, \
+                        first_msg_time, last_msg_time, content, image_count, mentions_me, mentions_all, \
+                        quote_mid, trigger, is_outbound_reply, stage, outcome, matched_rule, \
+                        target_todo_id, model, raw_response, decision_json, duration_ms, created_at \
+                 FROM triage_logs \
+                 WHERE cid IN ({placeholders}) AND last_msg_time >= ?1 AND first_msg_time <= ?2 \
+                 ORDER BY first_msg_time ASC, created_at ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+            bind_vals.push(&since_ms);
+            bind_vals.push(&until_ms);
+            for cid in chunk {
+                bind_vals.push(cid);
+            }
+            rows.extend(
+                stmt.query_map(bind_vals.as_slice(), row_to_triage_log)?
+                    .flatten(),
+            );
+        }
+        rows.sort_by(|a, b| {
+            a.first_msg_time
+                .cmp(&b.first_msg_time)
+                .then(a.created_at.cmp(&b.created_at))
+        });
+        Ok(rows)
+    }
+
+    pub fn list_triage_logs_for_todo(&self, todo_id: &str) -> Result<Vec<TriageLogEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, cid, conv_type, conv_title, sender_id, sender_name, msg_keys_json, \
+                    first_msg_time, last_msg_time, content, image_count, mentions_me, mentions_all, \
+                    quote_mid, trigger, is_outbound_reply, stage, outcome, matched_rule, \
+                    target_todo_id, model, raw_response, decision_json, duration_ms, created_at \
+             FROM triage_logs WHERE target_todo_id = ?1 ORDER BY first_msg_time ASC, created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![todo_id], row_to_triage_log)?
+            .flatten()
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn count_triage_logs_by_cid(&self, since_ms: i64) -> Result<HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cid, COUNT(*) FROM triage_logs WHERE last_msg_time >= ?1 GROUP BY cid",
+        )?;
+        let mut map = HashMap::new();
+        let rows = stmt.query_map(params![since_ms], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for (cid, cnt) in rows.flatten() {
+            map.insert(cid, cnt);
+        }
+        Ok(map)
+    }
+
+    pub fn list_detection_runs_for_todo_ids(
+        &self,
+        todo_ids: &[String],
+    ) -> Result<Vec<DetectionRunEntry>> {
+        if todo_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK: usize = 400;
+        let mut rows: Vec<DetectionRunEntry> = Vec::new();
+        for chunk in todo_ids.chunks(CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, todo_id, run_seq, model, thinking, project_ids_json, project_names_json, \
+                        allow_expand, expanded, rounds, finish_reason, status, duration_ms, \
+                        tool_trace_json, raw_output, report_md, ai_reply_draft, sql_snippet, error, created_at \
+                 FROM detection_runs WHERE todo_id IN ({placeholders}) ORDER BY todo_id ASC, run_seq ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let bind_vals: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            rows.extend(
+                stmt.query_map(bind_vals.as_slice(), row_to_detection_run)?
+                    .flatten(),
+            );
+        }
+        rows.sort_by(|a, b| a.todo_id.cmp(&b.todo_id).then(a.run_seq.cmp(&b.run_seq)));
+        Ok(rows)
+    }
+
+    pub fn prune_audit_logs(&self, older_than_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM triage_logs WHERE created_at < ?1",
+            params![older_than_ms],
+        )?;
+        self.conn.execute(
+            "DELETE FROM detection_runs WHERE created_at < ?1",
+            params![older_than_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_audit_logs(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM triage_logs", [])?;
+        self.conn.execute("DELETE FROM detection_runs", [])?;
+        Ok(())
+    }
+
+    pub fn audit_stats(&self) -> Result<AuditStats> {
+        let triage_log_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM triage_logs", [], |row| row.get(0))?;
+        let detection_run_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM detection_runs", [], |row| row.get(0))?;
+        Ok(AuditStats {
+            triage_log_count,
+            detection_run_count,
+        })
+    }
+}
+
+fn row_to_triage_log(row: &Row<'_>) -> rusqlite::Result<TriageLogEntry> {
+    let msg_keys_json: String = row.get(6)?;
+    Ok(TriageLogEntry {
+        id: row.get(0)?,
+        cid: row.get(1)?,
+        conv_type: row.get(2)?,
+        conv_title: row.get(3)?,
+        sender_id: row.get(4)?,
+        sender_name: row.get(5)?,
+        msg_keys: serde_json::from_str(&msg_keys_json).unwrap_or_default(),
+        first_msg_time: row.get(7)?,
+        last_msg_time: row.get(8)?,
+        content: row.get(9)?,
+        image_count: row.get(10)?,
+        mentions_me: row.get::<_, i64>(11)? != 0,
+        mentions_all: row.get::<_, i64>(12)? != 0,
+        quote_mid: row.get(13)?,
+        trigger: row.get(14)?,
+        is_outbound_reply: row.get::<_, i64>(15)? != 0,
+        stage: row.get(16)?,
+        outcome: row.get(17)?,
+        matched_rule: row.get(18)?,
+        target_todo_id: row.get(19)?,
+        model: row.get(20)?,
+        raw_response: row.get(21)?,
+        decision_json: row.get(22)?,
+        duration_ms: row.get(23)?,
+        created_at: row.get(24)?,
+    })
+}
+
+fn row_to_detection_run(row: &Row<'_>) -> rusqlite::Result<DetectionRunEntry> {
+    let project_ids_json: String = row.get(5)?;
+    let project_names_json: String = row.get(6)?;
+    let tool_trace_json: String = row.get(13)?;
+    Ok(DetectionRunEntry {
+        id: row.get(0)?,
+        todo_id: row.get(1)?,
+        run_seq: row.get(2)?,
+        model: row.get(3)?,
+        thinking: row.get(4)?,
+        project_ids: serde_json::from_str(&project_ids_json).unwrap_or_default(),
+        project_names: serde_json::from_str(&project_names_json).unwrap_or_default(),
+        allow_expand: row.get::<_, i64>(7)? != 0,
+        expanded: row.get::<_, i64>(8)? != 0,
+        rounds: row.get(9)?,
+        finish_reason: row.get(10)?,
+        status: row.get(11)?,
+        duration_ms: row.get(12)?,
+        tool_trace: serde_json::from_str(&tool_trace_json).unwrap_or_default(),
+        raw_output: row.get(14)?,
+        report_md: row.get(15)?,
+        ai_reply_draft: row.get(16)?,
+        sql_snippet: row.get(17)?,
+        error: row.get(18)?,
+        created_at: row.get(19)?,
+    })
 }
 
 #[cfg(test)]
@@ -2410,5 +2806,115 @@ mod tests {
         assert!(!updated.messages[2].is_mine);
         assert!(store.has_self_message_before(&todo.id, 2000).unwrap());
         assert!(!store.has_self_message_before(&todo.id, 1000).unwrap());
+    }
+
+    #[test]
+    fn audit_chunked_queries_handle_over_1000_ids_and_delete_todo_cleans_detection_runs() {
+        let (_dir, store) = open_temp();
+        let todo = store
+            .insert_todo_with_first_message(
+                &NewTodo {
+                    msg_key: "cid_500:1".into(),
+                    msg_id: 1,
+                    cid: "cid_500".into(),
+                    conv_type: "group".into(),
+                    conv_title: "大批量测试群".into(),
+                    sender_id: 42,
+                    sender_name: "用户".into(),
+                    title: "分块查询校验".into(),
+                    intent: "bug".into(),
+                    project_path: String::new(),
+                    project_ids: vec![],
+                    routing_mode: "bound".into(),
+                    routing_reason: String::new(),
+                    content: "测试".into(),
+                    images: vec![],
+                    msg_time: 10_000,
+                    trigger: "mention".into(),
+                    created_at: 10_000,
+                    custom_prompt: String::new(),
+                    context_summary: String::new(),
+                },
+                "测试",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .insert_triage_log(&TriageLogEntry {
+                id: String::new(),
+                cid: "cid_500".into(),
+                conv_type: "group".into(),
+                conv_title: "大批量测试群".into(),
+                sender_id: 42,
+                sender_name: "用户".into(),
+                msg_keys: vec!["cid_500:1".into()],
+                first_msg_time: 10_000,
+                last_msg_time: 10_000,
+                content: "测试".into(),
+                image_count: 0,
+                mentions_me: true,
+                mentions_all: false,
+                quote_mid: None,
+                trigger: "mention".into(),
+                is_outbound_reply: false,
+                stage: "ai_triage".into(),
+                outcome: "create".into(),
+                matched_rule: "ai_bound".into(),
+                target_todo_id: Some(todo.id.clone()),
+                model: "m".into(),
+                raw_response: String::new(),
+                decision_json: String::new(),
+                duration_ms: 10,
+                created_at: 10_000,
+            })
+            .unwrap();
+        store
+            .insert_detection_run(&DetectionRunEntry {
+                id: String::new(),
+                todo_id: todo.id.clone(),
+                run_seq: 0,
+                model: "m".into(),
+                thinking: "default".into(),
+                project_ids: vec![],
+                project_names: vec![],
+                allow_expand: false,
+                expanded: false,
+                rounds: 1,
+                finish_reason: Some("stop".into()),
+                status: "ok".into(),
+                duration_ms: 20,
+                tool_trace: vec![],
+                raw_output: String::new(),
+                report_md: Some("r".into()),
+                ai_reply_draft: Some("d".into()),
+                sql_snippet: None,
+                error: None,
+                created_at: 10_000,
+            })
+            .unwrap();
+
+        let many_cids: Vec<String> = (0..1050).map(|i| format!("cid_{i}")).collect();
+        let todos = store.list_todos_for_cids_since(&many_cids, 0).unwrap();
+        assert_eq!(todos.len(), 1);
+        let logs = store
+            .list_triage_logs_for_cids(&many_cids, 0, 20_000)
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+
+        let mut many_todo_ids: Vec<String> = (0..1050).map(|i| format!("tid_{i}")).collect();
+        many_todo_ids[999] = todo.id.clone();
+        let runs = store
+            .list_detection_runs_for_todo_ids(&many_todo_ids)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+
+        assert_eq!(store.audit_stats().unwrap().detection_run_count, 1);
+        store.delete_todo(&todo.id).unwrap();
+        assert_eq!(
+            store.audit_stats().unwrap().detection_run_count,
+            0,
+            "删除任务时应同步清理对应 detection_runs，避免残留孤儿计数"
+        );
     }
 }

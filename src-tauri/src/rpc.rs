@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use dingtalk_mate_core::{
     Service,
-    model::{BindingInput, ModelProbeInput, ModelSaveInput, ProjectInput, Settings},
+    model::{
+        AuditExportInput, AuditTodoExportInput, BindingInput, ModelProbeInput, ModelSaveInput,
+        ProjectInput, Settings,
+    },
     updates,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -53,6 +56,11 @@ const ALLOWED_METHODS: &[&str] = &[
     "model.save",
     "model.probe",
     "model.fetchModels",
+    "audit.stats",
+    "audit.clear",
+    "audit.listConversations",
+    "audit.exportMarkdown",
+    "audit.exportTodo",
 ];
 
 #[tauri::command]
@@ -390,6 +398,73 @@ fn dispatch(
             };
             to_value(service.fetch_remote_models(input).map_err(err)?)
         }
+        "audit.stats" => to_value(service.audit_stats().map_err(err)?),
+        "audit.clear" => {
+            service.clear_audit_logs().map_err(err)?;
+            ok()
+        }
+        "audit.listConversations" => {
+            if !service.current_settings().audit_enabled {
+                return Err("请先在设置的高级选项中开启「诊断审计」".into());
+            }
+            let days: u32 = opt_field(&params, "days")?.unwrap_or(30);
+            let include_bots: bool = opt_field(&params, "includeBots")?.unwrap_or(false);
+            to_value(
+                service
+                    .list_audit_conversations(days, include_bots)
+                    .map_err(err)?,
+            )
+        }
+        "audit.exportMarkdown" => {
+            if !service.current_settings().audit_enabled {
+                return Err("请先在设置的高级选项中开启「诊断审计」".into());
+            }
+            let mode: String = opt_field(&params, "mode")?.unwrap_or_else(|| "save".into());
+            let input: AuditExportInput =
+                serde_json::from_value(params).map_err(|e| format!("导出参数错误：{e}"))?;
+            let res = service.export_audit_markdown(&input).map_err(err)?;
+            finalize_audit_export(res, &mode)
+        }
+        "audit.exportTodo" => {
+            if !service.current_settings().audit_enabled {
+                return Err("请先在设置的高级选项中开启「诊断审计」".into());
+            }
+            let mode: String = opt_field(&params, "mode")?.unwrap_or_else(|| "save".into());
+            let input: AuditTodoExportInput =
+                serde_json::from_value(params).map_err(|e| format!("任务导出参数错误：{e}"))?;
+            let res = service.export_todo_audit_markdown(&input).map_err(err)?;
+            finalize_audit_export(res, &mode)
+        }
         _ => Err(format!("未知的方法：{method}")),
     }
+}
+
+fn finalize_audit_export(
+    mut res: dingtalk_mate_core::AuditExportResult,
+    mode: &str,
+) -> Result<Value, String> {
+    if mode == "copy" {
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败：{e}"))?;
+        clipboard
+            .set_text(res.markdown)
+            .map_err(|e| format!("写入剪贴板失败：{e}"))?;
+        res.markdown = String::new();
+        return to_value(res);
+    }
+
+    let picked = rfd::FileDialog::new()
+        .set_file_name(&res.suggested_filename)
+        .add_filter("Markdown", &["md"])
+        .save_file();
+    let Some(path) = picked else {
+        res.markdown = String::new();
+        res.cancelled = true;
+        return to_value(res);
+    };
+    std::fs::write(&path, res.markdown.as_bytes()).map_err(|e| format!("保存导出文件失败：{e}"))?;
+    res.saved_path = Some(path.to_string_lossy().to_string());
+    res.saved_dir = path.parent().map(|p| p.to_string_lossy().to_string());
+    res.markdown = String::new();
+    to_value(res)
 }

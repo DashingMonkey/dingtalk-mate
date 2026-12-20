@@ -8,6 +8,7 @@ import {
   syncNativeAppearance,
   type WindowState,
 } from './bridge';
+import { AuditExportModal } from './components/AuditExportModal';
 import { BindingPromptModal } from './components/BindingPromptModal';
 import { BindingsPage } from './components/BindingsPage';
 import { Inbox } from './components/Inbox';
@@ -40,9 +41,7 @@ export default function App() {
     const applyWindowState = (next: WindowState) => {
       if (!active) return;
       setWindowState((prev) =>
-        prev.platform === next.platform &&
-        prev.maximized === next.maximized &&
-        prev.fullScreen === next.fullScreen
+        prev.platform === next.platform && prev.maximized === next.maximized && prev.fullScreen === next.fullScreen
           ? prev
           : next,
       );
@@ -86,10 +85,7 @@ export default function App() {
 
   return (
     <div className={shellClass}>
-      <TitleBar
-        platform={windowState.platform}
-        maximized={windowState.maximized}
-      />
+      <TitleBar platform={windowState.platform} maximized={windowState.maximized} />
       <div className="workspace">
         <Sidebar />
         <main className="main-content">
@@ -99,11 +95,7 @@ export default function App() {
                 <>
                   <h3>DingTalkMate 初始化失败</h3>
                   <p style={{ maxWidth: 460 }}>{loadError}</p>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    onClick={() => void load()}
-                  >
+                  <button type="button" className="btn primary" onClick={() => void load()}>
                     重新加载
                   </button>
                 </>
@@ -121,6 +113,7 @@ export default function App() {
         </main>
       </div>
       <SettingsModal />
+      <AuditExportModal />
       <BindingPromptModal />
       <Toasts />
     </div>

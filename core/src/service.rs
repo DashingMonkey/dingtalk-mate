@@ -6,14 +6,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    builtin::{self, DetectionResult},
+    audit,
+    builtin::{self, DetectionOutcome, DetectionResult},
     dingtalk::{
         account, crypto,
         snapshot::{MAX_MESSAGES_PER_SCAN, ParsedMessage, Snapshot, build_snapshot},
@@ -21,13 +22,77 @@ use crate::{
     error::{CoreError, Result},
     ingest,
     model::{
-        Binding, BindingInput, Bootstrap, ConversationInfo, FIXED_MAX_ROUNDS, ModelInfo,
-        ModelProbe, ModelProbeInput, ModelSaveInput, ModelSettings, NewTodo, Project, ProjectInput,
-        RemoteModelInfo, Settings, SourceStatus, Todo, ToolTraceEntry, now_ms,
+        AUDIT_RETENTION_MS, AuditConversationSummary, AuditExportInput, AuditExportResult,
+        AuditStats, AuditTodoExportInput, Binding, BindingInput, Bootstrap, ConversationInfo,
+        DetectionRunEntry, FIXED_MAX_ROUNDS, ModelInfo, ModelProbe, ModelProbeInput,
+        ModelSaveInput, ModelSettings, NewTodo, Project, ProjectInput, RemoteModelInfo, Settings,
+        SourceStatus, Todo, ToolTraceEntry, TriageLogEntry, now_ms,
     },
     secrets::{MODEL_API_KEY, SecretVault},
     store::{AppStore, PrecedingMessage},
 };
+
+struct AppliedTriage {
+    changed: bool,
+    outcome: &'static str,
+    target_todo_id: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_triage_audit(
+    store: &AppStore,
+    audit_enabled: bool,
+    batch: &ingest::MessageBatch,
+    conv_type: &str,
+    conv_title: &str,
+    trigger: &str,
+    is_outbound_reply: bool,
+    stage: &str,
+    outcome: &str,
+    matched_rule: &str,
+    target_todo_id: Option<String>,
+    model: &str,
+    raw_response: &str,
+    decision_json: &str,
+    duration_ms: i64,
+) {
+    if !audit_enabled {
+        return;
+    }
+    let msg_keys: Vec<String> = batch
+        .messages
+        .iter()
+        .map(|m| format!("{}:{}", m.cid, m.mid))
+        .collect();
+    let entry = TriageLogEntry {
+        id: String::new(),
+        cid: batch.cid.clone(),
+        conv_type: conv_type.to_string(),
+        conv_title: conv_title.to_string(),
+        sender_id: batch.sender_id,
+        sender_name: batch.sender_name.clone(),
+        msg_keys,
+        first_msg_time: batch.first_time,
+        last_msg_time: batch.last_time,
+        content: batch.combined_text.clone(),
+        image_count: batch.images.len() as i64,
+        mentions_me: batch.mentions_me,
+        mentions_all: batch.messages.iter().any(|m| m.mentions_all),
+        quote_mid: batch.quote_mid,
+        trigger: trigger.to_string(),
+        is_outbound_reply,
+        stage: stage.to_string(),
+        outcome: outcome.to_string(),
+        matched_rule: matched_rule.to_string(),
+        target_todo_id,
+        model: model.to_string(),
+        raw_response: raw_response.to_string(),
+        decision_json: decision_json.to_string(),
+        duration_ms,
+        created_at: now_ms(),
+    };
+    let _ = store.insert_triage_log(&entry);
+}
 
 /// 把「我主动发起」的上下文消息转换为待写入时间线的结构。
 fn preceding_for_store(rows: Vec<&ParsedMessage>) -> Vec<PrecedingMessage> {
@@ -125,6 +190,7 @@ pub struct Service {
     app_version: String,
     vault: SecretVault,
     minimize_to_tray: AtomicBool,
+    last_audit_prune_ms: AtomicI64,
     poll_lock: Mutex<()>,
     active_detection: Mutex<Option<ActiveDetection>>,
     inner: Mutex<Inner>,
@@ -137,7 +203,11 @@ impl Service {
         fs::create_dir_all(&snapshots_dir)?;
         // 启动时无条件清理异常退出/强杀可能残留的历史明文快照（即使当前处于暂停监听状态）
         cleanup_snapshots_in_dir(&snapshots_dir, None);
+        cleanup_snapshots_in_dir(&snapshots_dir.join("audit"), None);
         let store = AppStore::open(&data_dir.join("dingtalkmate.db"))?;
+        let init_now = now_ms();
+        // 启动时自动清理超过 30 天的过期审计日志（即使已关闭审计开关也不让旧日志长期滞留）
+        let _ = store.prune_audit_logs(init_now.saturating_sub(AUDIT_RETENTION_MS));
         let _ = store.conn().execute(
             "UPDATE todos SET status = 'pending' WHERE status = 'detecting'",
             [],
@@ -187,6 +257,7 @@ impl Service {
             app_version: app_version.to_string(),
             vault,
             minimize_to_tray,
+            last_audit_prune_ms: AtomicI64::new(init_now),
             poll_lock: Mutex::new(()),
             active_detection: Mutex::new(None),
             inner: Mutex::new(Inner {
@@ -812,6 +883,23 @@ impl Service {
                                             &batch,
                                             true,
                                         )?;
+                                        record_triage_audit(
+                                            &inner.store,
+                                            settings.audit_enabled,
+                                            &batch,
+                                            &conv.conv_type,
+                                            &conv.title,
+                                            "quote",
+                                            false,
+                                            "fast_path",
+                                            "append",
+                                            "quote_active_todo",
+                                            Some(quoted_todo.id.clone()),
+                                            "",
+                                            "",
+                                            "",
+                                            0,
+                                        );
                                         settle_batch(&mut inner, &batch);
                                         Some(true)
                                     } else if quoted_todo.status == "done"
@@ -823,9 +911,43 @@ impl Service {
                                             &quoted_todo.id,
                                             &batch,
                                         )?;
+                                        record_triage_audit(
+                                            &inner.store,
+                                            settings.audit_enabled,
+                                            &batch,
+                                            &conv.conv_type,
+                                            &conv.title,
+                                            "quote",
+                                            false,
+                                            "fast_path",
+                                            "append_closed",
+                                            "quote_done_closing_remark",
+                                            Some(quoted_todo.id.clone()),
+                                            "",
+                                            "",
+                                            "",
+                                            0,
+                                        );
                                         settle_batch(&mut inner, &batch);
                                         Some(false)
                                     } else if quoted_todo.status == "voided" && !batch.mentions_me {
+                                        record_triage_audit(
+                                            &inner.store,
+                                            settings.audit_enabled,
+                                            &batch,
+                                            &conv.conv_type,
+                                            &conv.title,
+                                            "quote",
+                                            false,
+                                            "fast_path",
+                                            "skip",
+                                            "quote_voided_no_mention",
+                                            Some(quoted_todo.id.clone()),
+                                            "",
+                                            "",
+                                            "",
+                                            0,
+                                        );
                                         settle_batch(&mut inner, &batch);
                                         Some(false)
                                     } else {
@@ -854,6 +976,29 @@ impl Service {
                                     active_in_conv.as_ref(),
                                 ) {
                                     None => {
+                                        if conv.conv_type == "single"
+                                            || batch.mentions_me
+                                            || batch.messages.iter().any(|m| m.mentions_all)
+                                            || active_in_conv.is_some()
+                                        {
+                                            record_triage_audit(
+                                                &inner.store,
+                                                settings.audit_enabled,
+                                                &batch,
+                                                &conv.conv_type,
+                                                &conv.title,
+                                                "none",
+                                                false,
+                                                "rule_filter",
+                                                "skip",
+                                                "not_matched_trigger",
+                                                None,
+                                                "",
+                                                "",
+                                                "",
+                                                0,
+                                            );
+                                        }
                                         settle_batch(&mut inner, &batch);
                                         FastPath::Handled(false)
                                     }
@@ -874,6 +1019,23 @@ impl Service {
                                                 &batch,
                                                 true,
                                             )?;
+                                            record_triage_audit(
+                                                &inner.store,
+                                                settings.audit_enabled,
+                                                &batch,
+                                                &conv.conv_type,
+                                                &conv.title,
+                                                &cand.trigger,
+                                                false,
+                                                "fast_path",
+                                                "append",
+                                                "direct_fast_merge",
+                                                Some(active_id),
+                                                "",
+                                                "",
+                                                "",
+                                                0,
+                                            );
                                             settle_batch(&mut inner, &batch);
                                             FastPath::Handled(true)
                                         } else {
@@ -946,6 +1108,23 @@ impl Service {
                             && ingest::is_likely_outbound_answer_only(&batch.combined_text)
                         {
                             let mut inner = self.lock();
+                            record_triage_audit(
+                                &inner.store,
+                                settings.audit_enabled,
+                                &batch,
+                                &conv.conv_type,
+                                &conv.title,
+                                &cand.trigger,
+                                true,
+                                "rule_filter",
+                                "skip",
+                                "outbound_answer_only",
+                                None,
+                                "",
+                                "",
+                                "",
+                                0,
+                            );
                             settle_batch(&mut inner, &batch);
                             max_settled_ms = max_settled_ms.max(batch.last_time);
                             continue;
@@ -970,6 +1149,23 @@ impl Service {
                                     &latest_closed.id,
                                     &batch,
                                 );
+                                record_triage_audit(
+                                    &inner.store,
+                                    settings.audit_enabled,
+                                    &batch,
+                                    &conv.conv_type,
+                                    &conv.title,
+                                    &cand.trigger,
+                                    is_outbound_reply,
+                                    "rule_filter",
+                                    "append_closed",
+                                    "done_cooldown_closing_remark",
+                                    Some(latest_closed.id.clone()),
+                                    "",
+                                    "",
+                                    "",
+                                    0,
+                                );
                                 settle_batch(&mut inner, &batch);
                                 max_settled_ms = max_settled_ms.max(batch.last_time);
                                 continue;
@@ -984,6 +1180,23 @@ impl Service {
                                 )
                             {
                                 let mut inner = self.lock();
+                                record_triage_audit(
+                                    &inner.store,
+                                    settings.audit_enabled,
+                                    &batch,
+                                    &conv.conv_type,
+                                    &conv.title,
+                                    &cand.trigger,
+                                    is_outbound_reply,
+                                    "rule_filter",
+                                    "skip",
+                                    "voided_cooldown",
+                                    Some(latest_closed.id.clone()),
+                                    "",
+                                    "",
+                                    "",
+                                    0,
+                                );
                                 settle_batch(&mut inner, &batch);
                                 max_settled_ms = max_settled_ms.max(batch.last_time);
                                 continue;
@@ -1061,8 +1274,16 @@ impl Service {
                         };
 
                         // 阶段 3：完全在互斥锁外执行远程分诊 HTTP 请求，绝不阻塞主线程和 UI
-                        let decision =
-                            builtin::triage_message(&model_settings, &api_key, &triage_ctx);
+                        let triage_outcome = builtin::triage_message_with_trace(
+                            &model_settings,
+                            &api_key,
+                            &triage_ctx,
+                        );
+                        let decision_json = if settings.audit_enabled {
+                            serde_json::to_string(&triage_outcome.decision).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
 
                         // 阶段 4：短持锁落库分诊结果
                         let applied = {
@@ -1078,11 +1299,32 @@ impl Service {
                                 &cand.hint,
                                 is_outbound_reply,
                                 &recent_closed,
-                                decision,
+                                triage_outcome.decision,
                                 &preceding,
                             )?;
+                            record_triage_audit(
+                                &inner.store,
+                                settings.audit_enabled,
+                                &batch,
+                                &conv.conv_type,
+                                &conv.title,
+                                &cand.trigger,
+                                is_outbound_reply,
+                                &triage_outcome.stage,
+                                res.outcome,
+                                &triage_outcome.matched_rule,
+                                res.target_todo_id,
+                                if triage_outcome.stage == "ai_triage" {
+                                    &model_settings.model
+                                } else {
+                                    ""
+                                },
+                                &triage_outcome.raw_response,
+                                &decision_json,
+                                triage_outcome.duration_ms,
+                            );
                             settle_batch(&mut inner, &batch);
-                            res
+                            res.changed
                         };
                         if applied {
                             new_count += 1;
@@ -1119,6 +1361,15 @@ impl Service {
         // 阶段 5：短持锁更新会话列表、指纹和同步状态（存在延迟批次或截断积压时不落库新指纹，确保进程重启后仍能重新扫描）
         {
             let mut inner = self.lock();
+            const AUDIT_PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1000;
+            let now_prune = now_ms();
+            let last_prune = self.last_audit_prune_ms.load(Ordering::Relaxed);
+            if now_prune.saturating_sub(last_prune) >= AUDIT_PRUNE_INTERVAL_MS {
+                let _ = inner
+                    .store
+                    .prune_audit_logs(now_prune.saturating_sub(AUDIT_RETENTION_MS));
+                self.last_audit_prune_ms.store(now_prune, Ordering::Relaxed);
+            }
             inner.store.replace_conversations(&conversations)?;
             if !truncated_batch && !has_deferred {
                 inner.store.set_meta("source_fingerprint", &fingerprint)?;
@@ -1215,7 +1466,7 @@ impl Service {
         recent_closed: &[Todo],
         decision: builtin::TriageDecision,
         preceding: &[PrecedingMessage],
-    ) -> Result<bool> {
+    ) -> Result<AppliedTriage> {
         if decision.action == "append" {
             if let Some(target_id) = decision.target_task_id.as_deref() {
                 if let Some(target) = store.get_todo(target_id)? {
@@ -1235,27 +1486,45 @@ impl Service {
                         )
                     {
                         Self::append_batch_to_todo(store, target_id, batch, true)?;
-                        return Ok(true);
+                        return Ok(AppliedTriage {
+                            changed: true,
+                            outcome: "append",
+                            target_todo_id: Some(target_id.to_string()),
+                        });
                     }
                 }
             }
         }
 
         if decision.action == "ignore_closed" {
+            let mut closed_id = None;
             if let Some(closed) = recent_closed.first().filter(|t| t.status == "done") {
                 let _ = Self::append_batch_to_closed_todo(store, &closed.id, batch);
+                closed_id = Some(closed.id.clone());
             }
-            return Ok(false);
+            return Ok(AppliedTriage {
+                changed: false,
+                outcome: "ignore_closed",
+                target_todo_id: closed_id,
+            });
         }
 
         // 我方发起对话后的对方普通回复，直接静默忽略，不在「已过滤」列表产生噪音
         if decision.action == "ignore" && is_outbound_reply {
-            return Ok(false);
+            return Ok(AppliedTriage {
+                changed: false,
+                outcome: "ignore",
+                target_todo_id: None,
+            });
         }
 
         // 群内未 @我 的后续讨论（trigger == "followup"）只允许归并，绝不允许反向新建任务
         if trigger == "followup" {
-            return Ok(false);
+            return Ok(AppliedTriage {
+                changed: false,
+                outcome: "skip",
+                target_todo_id: None,
+            });
         }
 
         // 校验并归一化模型返回的 project_ids（支持精确 ID 或名称/别名容错映射）
@@ -1339,7 +1608,11 @@ impl Service {
             &first_msg.text,
             &first_msg.images,
         )? else {
-            return Ok(false);
+            return Ok(AppliedTriage {
+                changed: false,
+                outcome: "skip",
+                target_todo_id: None,
+            });
         };
         // 把触发消息之前「我主动发起」的消息并入时间线，让对话完整、分析与分诊也能看到我方问题
         if !preceding.is_empty() {
@@ -1359,13 +1632,21 @@ impl Service {
                 &m.images,
             );
         }
-        if decision.action == "ignore" {
+        let outcome = if decision.action == "ignore" {
             store.ignore_todo(&inserted.id, Some(&decision.routing_reason))?;
-        } else if inserted.project_ids.is_empty() {
-            // 没有匹配到任何项目：先置为 stopped，不空跑分析，等用户手动选择项目后重新分析
-            store.stop_todo(&inserted.id)?;
-        }
-        Ok(true)
+            "ignore"
+        } else {
+            if inserted.project_ids.is_empty() {
+                // 没有匹配到任何项目：先置为 stopped，不空跑分析，等用户手动选择项目后重新分析
+                store.stop_todo(&inserted.id)?;
+            }
+            "create"
+        };
+        Ok(AppliedTriage {
+            changed: true,
+            outcome,
+            target_todo_id: Some(inserted.id),
+        })
     }
 
     fn cleanup_snapshots(&self, keep: Option<&Path>) {
@@ -1618,10 +1899,10 @@ impl Service {
         };
 
         let started = std::time::Instant::now();
-        let result = match self.vault.get(MODEL_API_KEY) {
+        let outcome = match self.vault.get(MODEL_API_KEY) {
             Ok(api_key) => {
                 let api_key = api_key.unwrap_or_default();
-                builtin::run_detection(
+                builtin::run_detection_with_trace(
                     &model_settings,
                     &api_key,
                     &todo,
@@ -1631,12 +1912,22 @@ impl Service {
                     &cancel,
                 )
             }
-            Err(err) => Err(err),
+            Err(err) => DetectionOutcome {
+                result: Err(err),
+                rounds: 0,
+                finish_reason: None,
+                tool_trace: Vec::new(),
+                expanded: false,
+                raw_output: String::new(),
+            },
         };
         let duration_ms = started.elapsed().as_millis() as i64;
         self.clear_active_detection(&todo.id, &cancel);
         let inner = self.lock();
-        match result {
+        let audit_enabled = settings.audit_enabled;
+        let project_ids: Vec<String> = target_projects.iter().map(|p| p.id.clone()).collect();
+        let project_names: Vec<String> = target_projects.iter().map(|p| p.name.clone()).collect();
+        match outcome.result {
             Ok(DetectionResult {
                 report_md,
                 reply_draft,
@@ -1644,6 +1935,30 @@ impl Service {
                 tool_trace,
                 expanded,
             }) => {
+                if audit_enabled {
+                    let _ = inner.store.insert_detection_run(&DetectionRunEntry {
+                        id: String::new(),
+                        todo_id: todo.id.clone(),
+                        run_seq: 0,
+                        model: model_settings.model.clone(),
+                        thinking: model_settings.thinking.clone(),
+                        project_ids,
+                        project_names,
+                        allow_expand: settings.fallback_all_projects,
+                        expanded,
+                        rounds: outcome.rounds as i64,
+                        finish_reason: outcome.finish_reason,
+                        status: "ok".into(),
+                        duration_ms,
+                        tool_trace: tool_trace.clone(),
+                        raw_output: outcome.raw_output,
+                        report_md: Some(report_md.clone()),
+                        ai_reply_draft: Some(reply_draft.clone()),
+                        sql_snippet: sql_snippet.clone(),
+                        error: None,
+                        created_at: now_ms(),
+                    });
+                }
                 let applied = inner.store.finish_detection_if_active(
                     &todo.id,
                     status_version,
@@ -1658,15 +1973,64 @@ impl Service {
                 }
             }
             Err(err) if err.is_cancelled() => {
+                if audit_enabled {
+                    let _ = inner.store.insert_detection_run(&DetectionRunEntry {
+                        id: String::new(),
+                        todo_id: todo.id.clone(),
+                        run_seq: 0,
+                        model: model_settings.model.clone(),
+                        thinking: model_settings.thinking.clone(),
+                        project_ids,
+                        project_names,
+                        allow_expand: settings.fallback_all_projects,
+                        expanded: outcome.expanded,
+                        rounds: outcome.rounds as i64,
+                        finish_reason: outcome.finish_reason,
+                        status: "cancelled".into(),
+                        duration_ms,
+                        tool_trace: outcome.tool_trace,
+                        raw_output: outcome.raw_output,
+                        report_md: None,
+                        ai_reply_draft: None,
+                        sql_snippet: None,
+                        error: Some("已停止分析".into()),
+                        created_at: now_ms(),
+                    });
+                }
                 let _ = inner
                     .store
                     .stop_detection_if_active(&todo.id, status_version);
             }
             Err(err) => {
+                let err_msg = err.to_string();
+                if audit_enabled {
+                    let _ = inner.store.insert_detection_run(&DetectionRunEntry {
+                        id: String::new(),
+                        todo_id: todo.id.clone(),
+                        run_seq: 0,
+                        model: model_settings.model.clone(),
+                        thinking: model_settings.thinking.clone(),
+                        project_ids,
+                        project_names,
+                        allow_expand: settings.fallback_all_projects,
+                        expanded: outcome.expanded,
+                        rounds: outcome.rounds as i64,
+                        finish_reason: outcome.finish_reason,
+                        status: "failed".into(),
+                        duration_ms,
+                        tool_trace: outcome.tool_trace,
+                        raw_output: outcome.raw_output,
+                        report_md: None,
+                        ai_reply_draft: None,
+                        sql_snippet: None,
+                        error: Some(err_msg.clone()),
+                        created_at: now_ms(),
+                    });
+                }
                 inner.store.fail_detection_if_active(
                     &todo.id,
                     status_version,
-                    &err.to_string(),
+                    &err_msg,
                 )?;
             }
         }
@@ -1688,6 +2052,594 @@ impl Service {
     pub fn list_conversations(&self) -> Result<Vec<ConversationInfo>> {
         self.lock().store.list_conversations()
     }
+
+    // ------------------------------------------------------------------ 诊断审计与复盘导出
+
+    pub fn audit_stats(&self) -> Result<AuditStats> {
+        self.lock().store.audit_stats()
+    }
+
+    pub fn clear_audit_logs(&self) -> Result<()> {
+        self.lock().store.clear_audit_logs()
+    }
+
+    fn open_audit_snapshot(&self) -> Result<(Snapshot, SnapshotGuard)> {
+        let resolved = {
+            let mut inner = self.lock();
+            let settings = inner.store.get_settings()?;
+            self.resolve_account(&mut inner, &settings)?
+        };
+        let audit_dir = self.snapshots_dir.join("audit");
+        let info = build_snapshot(&resolved.dir, &resolved.uid, &audit_dir)?;
+        let guard = SnapshotGuard::new(info.path.clone());
+        let my_uid = resolved.uid.parse::<i64>().unwrap_or(0);
+        let snapshot = Snapshot::open(&info.path, my_uid)?;
+        Ok((snapshot, guard))
+    }
+
+    /// 列出近 `days` 天（1..=30）内有消息或任务的活跃会话（供批量导出勾选）。
+    pub fn list_audit_conversations(
+        &self,
+        days: u32,
+        include_bots: bool,
+    ) -> Result<Vec<AuditConversationSummary>> {
+        let days = days.clamp(1, 30);
+        let since_ms = now_ms().saturating_sub(i64::from(days) * 24 * 60 * 60 * 1000);
+        let (projects, bindings, todo_counts, triage_counts, cached_convs) = {
+            let inner = self.lock();
+            (
+                inner.store.list_projects()?,
+                inner.store.list_bindings()?,
+                inner.store.count_todos_by_cid(since_ms)?,
+                inner.store.count_triage_logs_by_cid(since_ms)?,
+                inner.store.list_conversations()?,
+            )
+        };
+
+        let mut out: Vec<AuditConversationSummary> = Vec::new();
+        let mut seen_cids: HashSet<String> = HashSet::new();
+
+        if let Ok((snapshot, guard)) = self.open_audit_snapshot() {
+            let active = snapshot.active_conversations_since(since_ms, include_bots)?;
+            drop(snapshot);
+            drop(guard);
+
+            for item in active {
+                let bound_project_names = bound_project_names_for_conv(
+                    &item.cid,
+                    &item.conv_type,
+                    &item.other_uid,
+                    &bindings,
+                    &projects,
+                );
+                let todo_count = todo_counts.get(&item.cid).copied().unwrap_or(0);
+                let triage_count = triage_counts.get(&item.cid).copied().unwrap_or(0);
+                seen_cids.insert(item.cid.clone());
+                out.push(AuditConversationSummary {
+                    cid: item.cid,
+                    conv_type: item.conv_type,
+                    title: item.title,
+                    other_uid: item.other_uid,
+                    message_count: item.message_count,
+                    my_message_count: item.my_message_count,
+                    todo_count,
+                    triage_count,
+                    last_message_at: item.last_message_at,
+                    bound_project_names,
+                });
+            }
+        }
+
+        // 兜底补充：若某些会话在应用库里有任务或分诊流水但未能从钉钉快照扫到，也一并展示
+        let conv_by_cid: HashMap<&str, &ConversationInfo> =
+            cached_convs.iter().map(|c| (c.cid.as_str(), c)).collect();
+        let mut extra_cids: HashSet<String> = HashSet::new();
+        for cid in todo_counts.keys().chain(triage_counts.keys()) {
+            if !seen_cids.contains(cid) {
+                extra_cids.insert(cid.clone());
+            }
+        }
+        for cid in extra_cids {
+            let cached = conv_by_cid.get(cid.as_str()).copied();
+            let conv_type = cached
+                .map(|c| c.conv_type.clone())
+                .unwrap_or_else(|| {
+                    if cid.contains(':') {
+                        "single".to_string()
+                    } else {
+                        "group".to_string()
+                    }
+                });
+            let title = cached
+                .map(|c| c.title.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cid.clone());
+            let other_uid = cached.map(|c| c.other_uid.clone()).unwrap_or_default();
+            let last_message_at = cached.map(|c| c.last_modify).unwrap_or(0);
+            let bound_project_names = bound_project_names_for_conv(
+                &cid,
+                &conv_type,
+                &other_uid,
+                &bindings,
+                &projects,
+            );
+            let todo_count = todo_counts.get(&cid).copied().unwrap_or(0);
+            let triage_count = triage_counts.get(&cid).copied().unwrap_or(0);
+            out.push(AuditConversationSummary {
+                cid,
+                conv_type,
+                title,
+                other_uid,
+                message_count: 0,
+                my_message_count: 0,
+                todo_count,
+                triage_count,
+                last_message_at,
+                bound_project_names,
+            });
+        }
+
+        out.sort_by(|a, b| {
+            b.last_message_at
+                .cmp(&a.last_message_at)
+                .then(b.todo_count.cmp(&a.todo_count))
+                .then(a.title.cmp(&b.title))
+        });
+        Ok(out)
+    }
+
+    /// 批量导出选中会话近 N 天（1..=30）的完整交织复盘 Markdown。
+    pub fn export_audit_markdown(&self, input: &AuditExportInput) -> Result<AuditExportResult> {
+        let mut cids: Vec<String> = Vec::new();
+        for cid in &input.cids {
+            let c = cid.trim();
+            if !c.is_empty() && !cids.iter().any(|x| x == c) {
+                cids.push(c.to_string());
+            }
+        }
+        if cids.is_empty() {
+            return Err(CoreError::msg("请至少选择一个要导出的会话"));
+        }
+        let days = input.days.clamp(1, 30);
+        let until_ms = now_ms();
+        let since_ms = until_ms.saturating_sub(i64::from(days) * 24 * 60 * 60 * 1000);
+        // 允许 5 分钟时钟偏差，避免钉钉服务端消息时间略超本机时钟时漏掉刚发出的回复
+        let query_until_ms = until_ms.saturating_add(5 * 60 * 1000);
+
+        let (settings, model_settings, projects, bindings, cached_convs, todos, triage_logs, runs) = {
+            let inner = self.lock();
+            let settings = inner.store.get_settings()?;
+            let model_settings = inner.store.get_model_settings()?;
+            let projects = inner.store.list_projects()?;
+            let bindings = inner.store.list_bindings()?;
+            let cached_convs = inner.store.list_conversations()?;
+            let todos = inner.store.list_todos_for_cids_since(&cids, since_ms)?;
+            let triage_logs = inner
+                .store
+                .list_triage_logs_for_cids(&cids, since_ms, query_until_ms)?;
+            let todo_ids: Vec<String> = todos.iter().map(|t| t.id.clone()).collect();
+            let runs = inner.store.list_detection_runs_for_todo_ids(&todo_ids)?;
+            (
+                settings,
+                model_settings,
+                projects,
+                bindings,
+                cached_convs,
+                todos,
+                triage_logs,
+                runs,
+            )
+        };
+
+        let mut snapshot_available = false;
+        let mut raw_msgs_by_cid: HashMap<String, Vec<ParsedMessage>> = HashMap::new();
+        let mut snap_meta_by_cid: HashMap<String, (String, String, String)> = HashMap::new();
+        let mut self_names: Vec<String> = Vec::new();
+        let mut participant_alias_groups: Vec<Vec<String>> = Vec::new();
+        if let Ok((snapshot, guard)) = self.open_audit_snapshot() {
+            self_names = snapshot.self_names();
+            let mut participant_uids: HashSet<i64> = HashSet::new();
+            for cid in &cids {
+                if let Some(conv) = snapshot.conversation(cid) {
+                    if let Ok(uid) = conv.other_uid.parse::<i64>() {
+                        participant_uids.insert(uid);
+                    }
+                    snap_meta_by_cid.insert(
+                        cid.clone(),
+                        (
+                            conv.conv_type.clone(),
+                            conv.title.clone(),
+                            conv.other_uid.clone(),
+                        ),
+                    );
+                }
+            }
+            for t in &todos {
+                participant_uids.insert(t.sender_id);
+                for tm in &t.messages {
+                    participant_uids.insert(tm.sender_id);
+                }
+            }
+            for l in &triage_logs {
+                participant_uids.insert(l.sender_id);
+            }
+            if let Ok(map) = snapshot.messages_for_cids_in_range(&cids, since_ms, query_until_ms) {
+                snapshot_available = true;
+                for msgs in map.values() {
+                    for m in msgs {
+                        participant_uids.insert(m.sender_id);
+                    }
+                }
+                raw_msgs_by_cid = map;
+            }
+            participant_alias_groups = snapshot.participant_alias_groups(&participant_uids);
+            drop(snapshot);
+            drop(guard);
+        }
+
+        let cached_by_cid: HashMap<&str, &ConversationInfo> =
+            cached_convs.iter().map(|c| (c.cid.as_str(), c)).collect();
+        let mut todos_by_cid: HashMap<String, Vec<Todo>> = HashMap::new();
+        for t in todos {
+            todos_by_cid.entry(t.cid.clone()).or_default().push(t);
+        }
+        let mut triages_by_cid: HashMap<String, Vec<TriageLogEntry>> = HashMap::new();
+        for log in triage_logs {
+            triages_by_cid.entry(log.cid.clone()).or_default().push(log);
+        }
+        let mut runs_by_todo: HashMap<String, Vec<DetectionRunEntry>> = HashMap::new();
+        for r in runs {
+            runs_by_todo.entry(r.todo_id.clone()).or_default().push(r);
+        }
+
+        let mut bundles: Vec<audit::AuditConversationBundle> = Vec::with_capacity(cids.len());
+        for cid in &cids {
+            let conv_todos = todos_by_cid.remove(cid).unwrap_or_default();
+            let conv_triages = triages_by_cid.remove(cid).unwrap_or_default();
+            let mut conv_runs: HashMap<String, Vec<DetectionRunEntry>> = HashMap::new();
+            for t in &conv_todos {
+                if let Some(r) = runs_by_todo.remove(&t.id) {
+                    conv_runs.insert(t.id.clone(), r);
+                }
+            }
+
+            let (conv_type, title, other_uid) =
+                if let Some((ct, title, ouid)) = snap_meta_by_cid.get(cid) {
+                    (ct.clone(), title.clone(), ouid.clone())
+                } else if let Some(c) = cached_by_cid.get(cid.as_str()) {
+                    (c.conv_type.clone(), c.title.clone(), c.other_uid.clone())
+                } else if let Some(t) = conv_todos.first() {
+                    (t.conv_type.clone(), t.conv_title.clone(), String::new())
+                } else if let Some(l) = conv_triages.first() {
+                    (l.conv_type.clone(), l.conv_title.clone(), String::new())
+                } else {
+                    (
+                        if cid.contains(':') {
+                            "single".to_string()
+                        } else {
+                            "group".to_string()
+                        },
+                        cid.clone(),
+                        String::new(),
+                    )
+                };
+
+            let (bound_project_names, bound_hint) = bound_info_for_conv(
+                cid,
+                &conv_type,
+                &other_uid,
+                &bindings,
+                &projects,
+            );
+
+            let mut messages: Vec<ParsedMessage> = raw_msgs_by_cid
+                .remove(cid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.is_system)
+                .filter(|m| input.include_bots || !m.sender_is_bot)
+                .filter(|m| !m.text.trim().is_empty() || !m.images.is_empty())
+                .collect();
+
+            if !snapshot_available && messages.is_empty() {
+                messages = fallback_messages_from_todos(&conv_todos);
+            }
+
+            bundles.push(audit::AuditConversationBundle {
+                cid: cid.clone(),
+                conv_type,
+                title,
+                other_uid,
+                bound_project_names,
+                bound_hint,
+                messages,
+                todos: conv_todos,
+                triage_logs: conv_triages,
+                detection_runs: conv_runs,
+            });
+        }
+
+        let result = audit::render_audit_markdown(
+            &bundles,
+            &audit::RenderAuditOptions {
+                title: "DingTalkMate 聊天与 AI 审计复盘导出",
+                days: Some(days),
+                since_ms,
+                until_ms,
+                redact: input.redact,
+                redact_projects: input.redact_projects,
+                include_bots: input.include_bots,
+                snapshot_available,
+                focus_todo_id: None,
+                self_names: &self_names,
+                participant_alias_groups: &participant_alias_groups,
+                settings: &settings,
+                model_settings: &model_settings,
+                all_projects: &projects,
+            },
+        );
+        Ok(result)
+    }
+
+    /// 导出单个任务的完整复盘 Markdown（自动拉取该会话触发前 30 分钟 ~ 完结后 2 小时的原始聊天流，含你的后续钉钉回复）。
+    pub fn export_todo_audit_markdown(
+        &self,
+        input: &AuditTodoExportInput,
+    ) -> Result<AuditExportResult> {
+        let (settings, model_settings, projects, bindings, todo, cached_convs, runs) = {
+            let inner = self.lock();
+            let todo = inner
+                .store
+                .get_todo(&input.todo_id)?
+                .ok_or_else(|| CoreError::msg("任务不存在"))?;
+            let settings = inner.store.get_settings()?;
+            let model_settings = inner.store.get_model_settings()?;
+            let projects = inner.store.list_projects()?;
+            let bindings = inner.store.list_bindings()?;
+            let cached_convs = inner.store.list_conversations()?;
+            let runs = inner
+                .store
+                .list_detection_runs_for_todo_ids(std::slice::from_ref(&todo.id))?;
+            (
+                settings,
+                model_settings,
+                projects,
+                bindings,
+                todo,
+                cached_convs,
+                runs,
+            )
+        };
+
+        let first_ts = todo
+            .messages
+            .iter()
+            .map(|m| m.msg_time)
+            .min()
+            .unwrap_or(todo.msg_time)
+            .min(todo.msg_time);
+        // 避免导出前保存草稿刷新 updated_at 把旧任务的时间窗意外拉宽到今天
+        let last_run_ts = runs.iter().map(|r| r.created_at).max().unwrap_or(0);
+        let last_ts = todo
+            .messages
+            .iter()
+            .map(|m| m.msg_time)
+            .max()
+            .unwrap_or(todo.msg_time)
+            .max(todo.msg_time)
+            .max(todo.completed_at.unwrap_or(0))
+            .max(todo.copied_at.unwrap_or(0))
+            .max(last_run_ts);
+
+        const BEFORE_MS: i64 = 30 * 60 * 1000;
+        const AFTER_MS: i64 = 2 * 60 * 60 * 1000;
+        let now = now_ms();
+        let since_ms = first_ts.saturating_sub(BEFORE_MS);
+        let until_ms = last_ts.saturating_add(AFTER_MS).min(now);
+        let query_until_ms = until_ms.saturating_add(5 * 60 * 1000);
+
+        let triage_logs = {
+            let inner = self.lock();
+            let mut logs = inner.store.list_triage_logs_for_cids(
+                std::slice::from_ref(&todo.cid),
+                since_ms,
+                query_until_ms,
+            )?;
+            let todo_logs = inner.store.list_triage_logs_for_todo(&todo.id)?;
+            let existing_ids: HashSet<String> = logs.iter().map(|l| l.id.clone()).collect();
+            for l in todo_logs {
+                if !existing_ids.contains(&l.id) {
+                    logs.push(l);
+                }
+            }
+            logs.sort_by(|a, b| {
+                a.first_msg_time
+                    .cmp(&b.first_msg_time)
+                    .then(a.created_at.cmp(&b.created_at))
+            });
+            logs
+        };
+
+        let mut snapshot_available = false;
+        let mut messages: Vec<ParsedMessage> = Vec::new();
+        let mut self_names: Vec<String> = Vec::new();
+        let mut participant_alias_groups: Vec<Vec<String>> = Vec::new();
+        let mut other_uid = cached_convs
+            .iter()
+            .find(|c| c.cid == todo.cid)
+            .map(|c| c.other_uid.clone())
+            .unwrap_or_default();
+
+        if let Ok((snapshot, guard)) = self.open_audit_snapshot() {
+            self_names = snapshot.self_names();
+            let mut participant_uids: HashSet<i64> = HashSet::new();
+            participant_uids.insert(todo.sender_id);
+            for tm in &todo.messages {
+                participant_uids.insert(tm.sender_id);
+            }
+            for l in &triage_logs {
+                participant_uids.insert(l.sender_id);
+            }
+            if let Some(conv) = snapshot.conversation(&todo.cid) {
+                if other_uid.is_empty() {
+                    other_uid = conv.other_uid.clone();
+                }
+                if let Ok(uid) = conv.other_uid.parse::<i64>() {
+                    participant_uids.insert(uid);
+                }
+            }
+            if let Ok(rows) = snapshot.conversation_history(&todo.cid, since_ms, query_until_ms, 0)
+            {
+                snapshot_available = true;
+                for m in &rows {
+                    participant_uids.insert(m.sender_id);
+                }
+                messages = rows
+                    .into_iter()
+                    .filter(|m| !m.is_system && !m.sender_is_bot)
+                    .filter(|m| !m.text.trim().is_empty() || !m.images.is_empty())
+                    .collect();
+            }
+            participant_alias_groups = snapshot.participant_alias_groups(&participant_uids);
+            drop(snapshot);
+            drop(guard);
+        }
+
+        if !snapshot_available && messages.is_empty() {
+            messages = fallback_messages_from_todos(std::slice::from_ref(&todo));
+        }
+
+        let (bound_project_names, bound_hint) = bound_info_for_conv(
+            &todo.cid,
+            &todo.conv_type,
+            &other_uid,
+            &bindings,
+            &projects,
+        );
+
+        let mut runs_map: HashMap<String, Vec<DetectionRunEntry>> = HashMap::new();
+        if !runs.is_empty() {
+            runs_map.insert(todo.id.clone(), runs);
+        }
+
+        let todo_id_copy = todo.id.clone();
+        let bundle = audit::AuditConversationBundle {
+            cid: todo.cid.clone(),
+            conv_type: todo.conv_type.clone(),
+            title: todo.conv_title.clone(),
+            other_uid,
+            bound_project_names,
+            bound_hint,
+            messages,
+            todos: vec![todo],
+            triage_logs,
+            detection_runs: runs_map,
+        };
+
+        let result = audit::render_audit_markdown(
+            &[bundle],
+            &audit::RenderAuditOptions {
+                title: "DingTalkMate 单任务复盘导出",
+                days: None,
+                since_ms,
+                until_ms,
+                redact: input.redact,
+                redact_projects: input.redact_projects,
+                include_bots: false,
+                snapshot_available,
+                focus_todo_id: Some(&todo_id_copy),
+                self_names: &self_names,
+                participant_alias_groups: &participant_alias_groups,
+                settings: &settings,
+                model_settings: &model_settings,
+                all_projects: &projects,
+            },
+        );
+        Ok(result)
+    }
+}
+
+fn bound_project_names_for_conv(
+    cid: &str,
+    conv_type: &str,
+    other_uid: &str,
+    bindings: &[Binding],
+    projects: &[Project],
+) -> Vec<String> {
+    bound_info_for_conv(cid, conv_type, other_uid, bindings, projects).0
+}
+
+fn bound_info_for_conv(
+    cid: &str,
+    conv_type: &str,
+    other_uid: &str,
+    bindings: &[Binding],
+    projects: &[Project],
+) -> (Vec<String>, String) {
+    let kind = if conv_type == "single" {
+        "direct"
+    } else {
+        "group"
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    for b in bindings.iter().filter(|b| b.enabled && b.kind == kind) {
+        let matched = if kind == "direct" {
+            b.target_id == cid || (!other_uid.is_empty() && b.target_id == other_uid)
+        } else {
+            b.target_id == cid
+        };
+        if !matched {
+            continue;
+        }
+        for pid in &b.project_ids {
+            if let Some(p) = projects.iter().find(|p| &p.id == pid) {
+                if !names.contains(&p.name) {
+                    names.push(p.name.clone());
+                }
+            }
+        }
+        if !b.hint.trim().is_empty() && !hints.iter().any(|h| h == b.hint.trim()) {
+            hints.push(b.hint.trim().to_string());
+        }
+    }
+    (names, hints.join("；"))
+}
+
+fn fallback_messages_from_todos(todos: &[Todo]) -> Vec<ParsedMessage> {
+    let mut out: Vec<ParsedMessage> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in todos {
+        for tm in &t.messages {
+            if !seen.insert(tm.msg_key.clone()) {
+                continue;
+            }
+            let mid = tm
+                .msg_key
+                .rsplit_once(':')
+                .and_then(|(_, m)| m.parse::<i64>().ok())
+                .unwrap_or(0);
+            out.push(ParsedMessage {
+                mid,
+                cid: t.cid.clone(),
+                sender_id: tm.sender_id,
+                sender_name: tm.sender_name.clone(),
+                sender_is_bot: false,
+                created_at: tm.msg_time,
+                content_type: 1,
+                text: tm.content.clone(),
+                images: tm.images.clone(),
+                mentions_me: !tm.is_mine && tm.msg_key == t.msg_key && t.trigger == "mention",
+                mentions_all: !tm.is_mine && tm.msg_key == t.msg_key && t.trigger == "mention_all",
+                is_mine: tm.is_mine,
+                is_system: false,
+                creator_type: 1,
+                quote_mid: None,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.mid.cmp(&b.mid)));
+    out
 }
 
 /// 把模型返回的项目 ID / 名称 / 别名归一化为项目库中真实存在的项目 ID。

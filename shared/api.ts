@@ -19,6 +19,7 @@ export interface Settings {
   autoMergeFollowups: boolean;
   filterChitchat: boolean;
   minimizeToTray: boolean;
+  auditEnabled: boolean;
 }
 
 export interface Project {
@@ -212,4 +213,51 @@ export interface UpdateCheck {
   version?: string;
   url?: string;
   notes?: string;
+}
+
+export interface AuditStats {
+  triageLogCount: number;
+  detectionRunCount: number;
+}
+
+export interface AuditConversationSummary {
+  cid: string;
+  type: ConversationType;
+  title: string;
+  otherUid: string;
+  messageCount: number;
+  myMessageCount: number;
+  todoCount: number;
+  triageCount: number;
+  lastMessageAt: number;
+  boundProjectNames: string[];
+}
+
+export interface AuditExportInput {
+  cids: string[];
+  days: number;
+  redact: boolean;
+  redactProjects: boolean;
+  includeBots: boolean;
+  mode?: 'save' | 'copy';
+}
+
+export interface AuditTodoExportInput {
+  todoId: string;
+  redact: boolean;
+  redactProjects: boolean;
+  mode?: 'save' | 'copy';
+}
+
+export interface AuditExportResult {
+  markdown: string;
+  suggestedFilename: string;
+  conversationCount: number;
+  messageCount: number;
+  todoCount: number;
+  triageCount: number;
+  detectionRunCount: number;
+  savedPath?: string | null;
+  savedDir?: string | null;
+  cancelled?: boolean;
 }

@@ -1,4 +1,9 @@
 import type {
+  AuditConversationSummary,
+  AuditExportInput,
+  AuditExportResult,
+  AuditStats,
+  AuditTodoExportInput,
   Binding,
   BindingSaveInput,
   Bootstrap,
@@ -26,6 +31,7 @@ const state: Bootstrap = {
     autoMergeFollowups: true,
     filterChitchat: true,
     minimizeToTray: true,
+    auditEnabled: false,
   },
   projects: [
     {
@@ -655,6 +661,80 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     case 'source.resetCursor': {
       state.source.cursorMs = Date.now();
       return clone(state.source) as T;
+    }
+    case 'audit.stats': {
+      const stats: AuditStats = {
+        triageLogCount: state.todos.length + 2,
+        detectionRunCount: state.todos.filter((t) => Boolean(t.reportMd)).length,
+      };
+      return stats as T;
+    }
+    case 'audit.clear': {
+      return { ok: true } as T;
+    }
+    case 'audit.listConversations': {
+      const list: AuditConversationSummary[] = state.conversations.map((c) => {
+        const todoCount = state.todos.filter((t) => t.cid === c.cid).length;
+        const bound = state.bindings.find(
+          (b) => b.enabled && (b.targetId === c.cid || (c.otherUid && b.targetId === c.otherUid)),
+        );
+        const boundProjectNames = (bound?.projectIds ?? [])
+          .map((pid) => state.projects.find((proj) => proj.id === pid)?.name)
+          .filter((n): n is string => Boolean(n));
+        return {
+          cid: c.cid,
+          type: c.type,
+          title: c.title,
+          otherUid: c.otherUid,
+          messageCount: 12 + todoCount * 5,
+          myMessageCount: 3 + todoCount,
+          todoCount,
+          triageCount: todoCount + 1,
+          lastMessageAt: c.lastModify,
+          boundProjectNames,
+        };
+      });
+      return list as T;
+    }
+    case 'audit.exportMarkdown': {
+      const input = p as unknown as AuditExportInput;
+      const selected = state.conversations.filter((c) => (input.cids ?? []).includes(c.cid));
+      const md = `# DingTalkMate 聊天与 AI 审计复盘导出（浏览器预览）\n\n- 选中会话：${selected.length} 个\n- 脱敏：${input.redact ? '已开启' : '未开启'}\n`;
+      if (input.mode === 'copy') {
+        void navigator.clipboard?.writeText(md).catch(() => {});
+      }
+      const res: AuditExportResult = {
+        markdown: md,
+        suggestedFilename: `dingtalkmate-audit-${input.days || 30}d-preview.md`,
+        conversationCount: selected.length,
+        messageCount: selected.length * 10,
+        todoCount: state.todos.filter((t) => (input.cids ?? []).includes(t.cid)).length,
+        triageCount: selected.length * 2,
+        detectionRunCount: selected.length,
+        savedPath: input.mode === 'copy' ? null : 'preview.md',
+        cancelled: false,
+      };
+      return res as T;
+    }
+    case 'audit.exportTodo': {
+      const input = p as unknown as AuditTodoExportInput;
+      const todo = state.todos.find((t) => t.id === input.todoId);
+      const md = `# DingTalkMate 单任务复盘导出（浏览器预览）\n\n- 任务：${todo?.title ?? input.todoId}\n`;
+      if (input.mode === 'copy') {
+        void navigator.clipboard?.writeText(md).catch(() => {});
+      }
+      const res: AuditExportResult = {
+        markdown: md,
+        suggestedFilename: 'dingtalkmate-task-preview.md',
+        conversationCount: 1,
+        messageCount: todo?.messages.length ?? 0,
+        todoCount: todo ? 1 : 0,
+        triageCount: 1,
+        detectionRunCount: todo?.reportMd ? 1 : 0,
+        savedPath: input.mode === 'copy' ? null : 'preview.md',
+        cancelled: false,
+      };
+      return res as T;
     }
     default:
       return { ok: true } as T;

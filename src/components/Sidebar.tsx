@@ -1,4 +1,4 @@
-import { FolderGit2, Inbox, Link2, ShieldCheck } from 'lucide-react';
+import { FileDown, FolderGit2, Inbox, Link2, ShieldCheck } from 'lucide-react';
 import { isActiveStatus, presetById } from '../lib';
 import { useApp } from '../state';
 import type { Page } from '../../shared/api';
@@ -7,6 +7,8 @@ export function Sidebar() {
   const page = useApp((s) => s.page);
   const setPage = useApp((s) => s.setPage);
   const openSettings = useApp((s) => s.openSettings);
+  const openAuditExport = useApp((s) => s.openAuditExport);
+  const auditEnabled = useApp((s) => s.settings.auditEnabled);
   const todos = useApp((s) => s.todos);
   const projects = useApp((s) => s.projects);
   const bindings = useApp((s) => s.bindings);
@@ -42,6 +44,17 @@ export function Sidebar() {
       })}
 
       <div className="sidebar-footer">
+        {auditEnabled && (
+          <button
+            type="button"
+            className="audit-shortcut-btn"
+            title="批量勾选近 30 天聊天记录与 AI 审计复盘导出 (.md)"
+            onClick={openAuditExport}
+          >
+            <FileDown size={14} />
+            <span>导出复盘记录</span>
+          </button>
+        )}
         <button
           type="button"
           className="engine-card"

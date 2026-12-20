@@ -55,11 +55,14 @@ interface AppStore {
   refreshingSource: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
+  auditExportOpen: boolean;
 
   setPage: (page: Page) => void;
   openSettings: (tab?: SettingsTab) => void;
   closeSettings: () => void;
   setSettingsTab: (tab: SettingsTab) => void;
+  openAuditExport: () => void;
+  closeAuditExport: () => void;
   setDeskTab: (tab: DeskTab) => void;
   setIntentFilter: (intent: TaskIntent | 'all') => void;
   setSearchQuery: (q: string) => void;
@@ -111,6 +114,7 @@ const DEFAULT_SETTINGS: Settings = {
   autoMergeFollowups: true,
   filterChitchat: true,
   minimizeToTray: true,
+  auditEnabled: false,
 };
 
 const DEFAULT_SOURCE: SourceStatus = {
@@ -164,11 +168,14 @@ export const useApp = create<AppStore>((set, get) => ({
   refreshingSource: false,
   settingsOpen: false,
   settingsTab: 'providers',
+  auditExportOpen: false,
 
   setPage: (page) => set({ page }),
   openSettings: (tab) => set((s) => ({ settingsOpen: true, settingsTab: tab ?? s.settingsTab })),
   closeSettings: () => set({ settingsOpen: false }),
   setSettingsTab: (settingsTab) => set({ settingsTab }),
+  openAuditExport: () => set({ auditExportOpen: true }),
+  closeAuditExport: () => set({ auditExportOpen: false }),
   setDeskTab: (deskTab) => set({ deskTab }),
   setIntentFilter: (intentFilter) => set({ intentFilter }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),

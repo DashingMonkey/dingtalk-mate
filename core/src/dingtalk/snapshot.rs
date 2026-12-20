@@ -68,7 +68,8 @@ pub fn build_snapshot(account_dir: &Path, uid: &str, out_dir: &Path) -> Result<S
             src.display()
         )));
     }
-    let out = out_dir.join(format!("dingtalk_{}.db", crate::model::now_ms()));
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let out = out_dir.join(format!("dingtalk_{}_{}.db", crate::model::now_ms(), nonce));
     let mut last_err: Option<CoreError> = None;
 
     for attempt in 1..=3u64 {
@@ -716,6 +717,71 @@ impl Snapshot {
         }
     }
 
+    /// 返回当前登录账号本人的全部已知名称（realName、nick 与所有群昵称），供脱敏时统一替换为「我」。
+    pub fn self_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.my_uid == 0 {
+            return names;
+        }
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !names.iter().any(|x| x == trimmed) {
+                names.push(trimmed.to_string());
+            }
+        };
+        if let Some(user) = self.users.get(&self.my_uid) {
+            push_unique(&user.real_name);
+            push_unique(&user.nick);
+        }
+        let mut group_nicks: Vec<&String> = self
+            .group_nicks
+            .iter()
+            .filter_map(|((_, uid), nick)| (*uid == self.my_uid).then_some(nick))
+            .collect();
+        group_nicks.sort();
+        for nick in group_nicks {
+            push_unique(nick);
+        }
+        names
+    }
+
+    /// 为指定参与者集合返回每人对应的全部名称变体（realName、nick、群昵称），确保脱敏时同一人的不同称呼映射到同一代号。
+    pub fn participant_alias_groups(&self, uids: &HashSet<i64>) -> Vec<Vec<String>> {
+        let mut sorted_uids: Vec<i64> = uids
+            .iter()
+            .copied()
+            .filter(|&uid| uid != 0 && uid != self.my_uid)
+            .collect();
+        sorted_uids.sort_unstable();
+        let mut groups = Vec::new();
+        for uid in sorted_uids {
+            let mut aliases = Vec::new();
+            let mut push_unique = |raw: &str| {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !aliases.iter().any(|x| x == trimmed) {
+                    aliases.push(trimmed.to_string());
+                }
+            };
+            if let Some(user) = self.users.get(&uid) {
+                push_unique(&user.real_name);
+                push_unique(&user.nick);
+            }
+            let mut g_nicks: Vec<&String> = self
+                .group_nicks
+                .iter()
+                .filter_map(|((_, u), nick)| (*u == uid).then_some(nick))
+                .collect();
+            g_nicks.sort();
+            for nick in g_nicks {
+                push_unique(nick);
+            }
+            if !aliases.is_empty() {
+                groups.push(aliases);
+            }
+        }
+        groups
+    }
+
     /// 供规则选择器使用的会话列表（跳过与机器人的单聊、以及和自己的单聊）。
     pub fn conversations_info(&self) -> Vec<ConversationInfo> {
         self.conversations
@@ -981,6 +1047,183 @@ impl Snapshot {
         }
         (total, latest)
     }
+
+    /// 扫描 `since_ms` 以来在本地库中有非系统消息的会话列表（按最新消息时间倒序）。
+    pub fn active_conversations_since(
+        &self,
+        since_ms: i64,
+        include_bots: bool,
+    ) -> Result<Vec<SnapshotConvActivity>> {
+        let mut agg: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        for table in &self.tables {
+            let sql = format!(
+                "SELECT cid, senderId, createdAt \
+                 FROM \"{table}\" \
+                 WHERE createdAt >= ?1 AND recallStatus = 0 \
+                   AND creatorType != 2 AND contentType NOT IN (102, 104, 1202)"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![since_ms], |row| {
+                Ok((
+                    val_string(&row.get_ref(0)?),
+                    val_i64(&row.get_ref(1)?),
+                    val_i64(&row.get_ref(2)?),
+                ))
+            })?;
+            for (cid, sender_id, created_at) in rows.flatten() {
+                if !include_bots
+                    && self
+                        .users
+                        .get(&sender_id)
+                        .map(|u| u.is_bot())
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let is_mine = self.my_uid != 0 && sender_id == self.my_uid;
+                let entry = agg.entry(cid).or_insert((0, 0, 0));
+                entry.0 += 1;
+                if is_mine {
+                    entry.1 += 1;
+                }
+                if created_at > entry.2 {
+                    entry.2 = created_at;
+                }
+            }
+        }
+
+        let mut out: Vec<SnapshotConvActivity> = Vec::new();
+        for (cid, (msg_count, my_count, last_msg_at)) in agg {
+            if let Some(conv) = self.conv_by_id.get(&cid) {
+                if conv.conv_type == "single" {
+                    if !include_bots && conv.is_bot {
+                        continue;
+                    }
+                    if conv.other_uid.parse::<i64>().ok() == Some(self.my_uid) && self.my_uid != 0 {
+                        continue;
+                    }
+                }
+                out.push(SnapshotConvActivity {
+                    cid,
+                    conv_type: conv.conv_type.clone(),
+                    title: conv.title.clone(),
+                    other_uid: conv.other_uid.clone(),
+                    message_count: msg_count,
+                    my_message_count: my_count,
+                    last_message_at: last_msg_at,
+                });
+            } else {
+                let conv_type = if cid.contains(':') { "single" } else { "group" };
+                let mut title = cid.clone();
+                let mut other_uid = String::new();
+                if conv_type == "single" {
+                    let my_uid_str = self.my_uid.to_string();
+                    if let Some((a, b)) = cid.split_once(':') {
+                        let other = if b == my_uid_str { a } else { b };
+                        other_uid = other.to_string();
+                        if let Ok(uid) = other.parse::<i64>() {
+                            if uid == self.my_uid && self.my_uid != 0 {
+                                continue;
+                            }
+                            if let Some(user) = self.users.get(&uid) {
+                                if !include_bots && user.is_bot() {
+                                    continue;
+                                }
+                                let name = user.display_name();
+                                if !name.is_empty() {
+                                    title = name;
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push(SnapshotConvActivity {
+                    cid,
+                    conv_type: conv_type.to_string(),
+                    title,
+                    other_uid,
+                    message_count: msg_count,
+                    my_message_count: my_count,
+                    last_message_at: last_msg_at,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.last_message_at
+                .cmp(&a.last_message_at)
+                .then(a.title.cmp(&b.title))
+        });
+        Ok(out)
+    }
+
+    /// 批量拉取多个会话在 `[since_ms, until_ms]` 内的全部非撤回消息（每个会话按时间升序）。
+    pub fn messages_for_cids_in_range(
+        &self,
+        cids: &[String],
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<HashMap<String, Vec<ParsedMessage>>> {
+        let mut by_cid: HashMap<String, Vec<ParsedMessage>> = HashMap::new();
+        if cids.is_empty() {
+            return Ok(by_cid);
+        }
+        // SQLite 单次绑定参数上限保守按 200 分块，避免选了大量会话时超限
+        for chunk in cids.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            for table in &self.tables {
+                let sql = format!(
+                    "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
+                     FROM \"{table}\" \
+                     WHERE cid IN ({placeholders}) AND createdAt >= ?1 AND createdAt <= ?2 AND recallStatus = 0 \
+                     ORDER BY createdAt ASC"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+                bind_vals.push(&since_ms);
+                bind_vals.push(&until_ms);
+                for cid in chunk {
+                    bind_vals.push(cid);
+                }
+                let rows = stmt.query_map(bind_vals.as_slice(), |row| {
+                    Ok((
+                        val_i64(&row.get_ref(0)?),
+                        val_string(&row.get_ref(1)?),
+                        val_i64(&row.get_ref(2)?),
+                        val_i64(&row.get_ref(3)?),
+                        val_i64(&row.get_ref(4)?),
+                        val_string(&row.get_ref(5)?),
+                        val_string(&row.get_ref(6)?),
+                        val_string(&row.get_ref(7)?),
+                        val_i64(&row.get_ref(8)?),
+                    ))
+                })?;
+                for row in rows.flatten() {
+                    let parsed = self.parse_message(
+                        row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+                    );
+                    by_cid.entry(parsed.cid.clone()).or_default().push(parsed);
+                }
+            }
+        }
+        for msgs in by_cid.values_mut() {
+            msgs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.mid.cmp(&b.mid)));
+        }
+        Ok(by_cid)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotConvActivity {
+    pub cid: String,
+    pub conv_type: String,
+    pub title: String,
+    pub other_uid: String,
+    pub message_count: i64,
+    pub my_message_count: i64,
+    pub last_message_at: i64,
 }
 
 /// 供测试与诊断使用：把一段 JSON 文本中的附件名等交给解析逻辑。

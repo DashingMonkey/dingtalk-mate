@@ -251,6 +251,28 @@ pub struct DetectionResult {
     pub expanded: bool,
 }
 
+/// 带审计轨迹的分析输出（无论成功、失败还是取消，都保留轮数、工具轨迹与原始返回）。
+#[derive(Debug)]
+pub struct DetectionOutcome {
+    pub result: Result<DetectionResult>,
+    pub rounds: u32,
+    pub finish_reason: Option<String>,
+    pub tool_trace: Vec<ToolTraceEntry>,
+    pub expanded: bool,
+    pub raw_output: String,
+}
+
+/// 带审计轨迹的分诊输出。
+#[derive(Debug, Clone)]
+pub struct TriageOutcome {
+    pub decision: TriageDecision,
+    /// rule_filter | ai_triage | heuristic_fallback
+    pub stage: String,
+    pub matched_rule: String,
+    pub raw_response: String,
+    pub duration_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriageDecision {
@@ -2056,28 +2078,50 @@ pub fn triage_message(
     api_key: &str,
     ctx: &TriageContext<'_>,
 ) -> TriageDecision {
+    triage_message_with_trace(settings, api_key, ctx).decision
+}
+
+/// Stage 1（含审计轨迹）：记录分诊命中阶段、模型原始响应与耗时。
+pub fn triage_message_with_trace(
+    settings: &ModelSettings,
+    api_key: &str,
+    ctx: &TriageContext<'_>,
+) -> TriageOutcome {
+    let started = Instant::now();
     // 1. 快速本地规则兜底（若未配 key 或超短纯寒暄，纯图片消息不按寒暄忽略）
     let trimmed = ctx.content.trim();
     if ctx.filter_chitchat && ctx.images.is_empty() && is_obvious_chitchat(trimmed) {
-        return TriageDecision {
-            action: "ignore".into(),
-            target_task_id: None,
-            intent: "chitchat".into(),
-            title: format!("{} 确认收到（已过滤）", ctx.sender_name),
-            project_ids: vec![],
-            need_fallback: false,
-            context_summary: String::new(),
-            routing_mode: "bound".into(),
-            routing_reason: "识别为礼貌确认/寒暄消息，无需创建待办".into(),
+        return TriageOutcome {
+            decision: TriageDecision {
+                action: "ignore".into(),
+                target_task_id: None,
+                intent: "chitchat".into(),
+                title: format!("{} 确认收到（已过滤）", ctx.sender_name),
+                project_ids: vec![],
+                need_fallback: false,
+                context_summary: String::new(),
+                routing_mode: "bound".into(),
+                routing_reason: "识别为礼貌确认/寒暄消息，无需创建待办".into(),
+            },
+            stage: "rule_filter".into(),
+            matched_rule: "obvious_chitchat".into(),
+            raw_response: String::new(),
+            duration_ms: started.elapsed().as_millis() as i64,
         };
     }
 
-    let heuristic = |auto_merge_flag: bool| {
+    let heuristic = |auto_merge_flag: bool, rule: &str, raw_err: String| {
         let fallback_ctx = TriageContext {
             auto_merge: auto_merge_flag,
             ..*ctx
         };
-        heuristic_triage(&fallback_ctx)
+        TriageOutcome {
+            decision: heuristic_triage(&fallback_ctx),
+            stage: "heuristic_fallback".into(),
+            matched_rule: rule.into(),
+            raw_response: raw_err,
+            duration_ms: started.elapsed().as_millis() as i64,
+        }
     };
 
     let is_local =
@@ -2086,11 +2130,11 @@ pub fn triage_message(
         || settings.model.trim().is_empty()
         || (!is_local && api_key.trim().is_empty())
     {
-        return heuristic(ctx.auto_merge);
+        return heuristic(ctx.auto_merge, "model_unconfigured", String::new());
     }
 
     let Ok(client) = ChatClient::new(settings, api_key.trim()) else {
-        return heuristic(false);
+        return heuristic(false, "client_init_failed", String::new());
     };
 
     let proj_fmt = |ps: &[Project]| -> String {
@@ -2315,7 +2359,10 @@ pub fn triage_message(
         parts
     };
 
-    let ask = |scope: &str, projects: &[Project], fallback_pass: bool| -> Option<TriageDecision> {
+    let ask = |scope: &str,
+               projects: &[Project],
+               fallback_pass: bool|
+     -> std::result::Result<(TriageDecision, String), String> {
         let (sys, mut user) = build_prompts(scope, projects, fallback_pass);
         if !triage_image_parts.is_empty() {
             user.push_str(&format!(
@@ -2328,28 +2375,48 @@ pub fn triage_message(
             json!({ "role": "system", "content": sys }),
             json!({ "role": "user", "content": user_content }),
         ];
-        let reply = client.chat(&messages, &[], None, None).ok()?;
+        let reply = client
+            .chat(&messages, &[], None, None)
+            .map_err(|e| format!("分诊请求失败：{e}"))?;
         let raw = reply
             .message
             .get("content")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        parse_triage_json(raw)
+            .unwrap_or("")
+            .to_string();
+        match parse_triage_json(&raw) {
+            Some(decision) => Ok((decision, raw)),
+            None => Err(format!("分诊响应不是有效 JSON：{}", truncate_chars(&raw, 600))),
+        }
     };
 
     let bound_first =
         ctx.fallback_all && !ctx.bound_projects.is_empty() && !ctx.all_projects.is_empty();
     if bound_first {
-        let Some(mut first) = ask("bound", ctx.bound_projects, false) else {
-            return heuristic(false);
+        let (mut first, first_raw) = match ask("bound", ctx.bound_projects, false) {
+            Ok(v) => v,
+            Err(err) => return heuristic(false, "ai_triage_failed_pass1", err),
         };
         if matches!(first.action.as_str(), "ignore" | "ignore_closed") || !first.need_fallback {
             first.need_fallback = false;
-            return first;
+            return TriageOutcome {
+                decision: first,
+                stage: "ai_triage".into(),
+                matched_rule: "ai_bound".into(),
+                raw_response: first_raw,
+                duration_ms: started.elapsed().as_millis() as i64,
+            };
         }
         // 关联项目都不相关：第二轮开放全量项目库
-        let Some(mut second) = ask("all", ctx.all_projects, true) else {
-            return heuristic(false);
+        let (mut second, second_raw) = match ask("all", ctx.all_projects, true) {
+            Ok(v) => v,
+            Err(err) => {
+                return heuristic(
+                    false,
+                    "ai_triage_failed_pass2",
+                    format!("pass1={first_raw}\npass2_err={err}"),
+                );
+            }
         };
         second.need_fallback = false;
         if !matches!(second.action.as_str(), "ignore" | "ignore_closed")
@@ -2357,7 +2424,13 @@ pub fn triage_message(
         {
             second.routing_mode = "unassigned".into();
         }
-        return second;
+        return TriageOutcome {
+            decision: second,
+            stage: "ai_triage".into(),
+            matched_rule: "ai_bound_then_fallback".into(),
+            raw_response: format!("[pass1:bound]\n{first_raw}\n\n[pass2:all]\n{second_raw}"),
+            duration_ms: started.elapsed().as_millis() as i64,
+        };
     }
 
     let scope = if ctx.fallback_all && !ctx.all_projects.is_empty() {
@@ -2374,8 +2447,9 @@ pub fn triage_message(
     } else {
         &[]
     };
-    let Some(mut decision) = ask(scope, projects, false) else {
-        return heuristic(false);
+    let (mut decision, raw) = match ask(scope, projects, false) {
+        Ok(v) => v,
+        Err(err) => return heuristic(false, "ai_triage_failed", err),
     };
     decision.need_fallback = false;
     if !matches!(decision.action.as_str(), "ignore" | "ignore_closed")
@@ -2383,7 +2457,13 @@ pub fn triage_message(
     {
         decision.routing_mode = "unassigned".into();
     }
-    decision
+    TriageOutcome {
+        decision,
+        stage: "ai_triage".into(),
+        matched_rule: format!("ai_{scope}"),
+        raw_response: raw,
+        duration_ms: started.elapsed().as_millis() as i64,
+    }
 }
 
 fn parse_triage_json(raw: &str) -> Option<TriageDecision> {
@@ -2618,26 +2698,88 @@ pub fn run_detection(
     allow_expand: bool,
     cancel: &AtomicBool,
 ) -> Result<DetectionResult> {
+    run_detection_with_trace(
+        settings,
+        api_key,
+        todo,
+        projects,
+        all_projects,
+        allow_expand,
+        cancel,
+    )
+    .result
+}
+
+/// Stage 2（含审计轨迹）：无论成功、失败或取消，都返回已执行的轮数、工具轨迹、finish_reason 与原始输出。
+pub fn run_detection_with_trace(
+    settings: &ModelSettings,
+    api_key: &str,
+    todo: &Todo,
+    projects: &[Project],
+    all_projects: &[Project],
+    allow_expand: bool,
+    cancel: &AtomicBool,
+) -> DetectionOutcome {
+    let mut trace: Vec<ToolTraceEntry> = Vec::new();
+    let mut expanded = false;
+    let mut rounds_used: u32 = 0;
+    let mut last_finish_reason: Option<String> = None;
+    let mut raw_output = String::new();
+
+    let make_outcome = |res: Result<DetectionResult>,
+                        rounds: u32,
+                        finish_reason: Option<String>,
+                        tool_trace: Vec<ToolTraceEntry>,
+                        expanded: bool,
+                        raw_output: String| DetectionOutcome {
+        result: res,
+        rounds,
+        finish_reason,
+        tool_trace,
+        expanded,
+        raw_output,
+    };
+
     let cancel_flag = Some(cancel);
     if is_cancelled(cancel_flag) {
-        return Err(CoreError::cancelled());
+        return make_outcome(Err(CoreError::cancelled()), 0, None, trace, false, raw_output);
     }
     let settings = settings.clone().sanitized();
     if settings.base_url.is_empty() || settings.model.is_empty() {
-        return Err(CoreError::msg(
-            "尚未配置内置模型（请到「AI 引擎与设置」填写 API 地址与模型名）",
-        ));
+        return make_outcome(
+            Err(CoreError::msg(
+                "尚未配置内置模型（请到「AI 引擎与设置」填写 API 地址与模型名）",
+            )),
+            0,
+            None,
+            trace,
+            false,
+            raw_output,
+        );
     }
     let is_local =
         settings.base_url.contains("127.0.0.1") || settings.base_url.contains("localhost");
     if api_key.trim().is_empty() && !is_local {
-        return Err(CoreError::msg(
-            "尚未配置模型 API Key（请到「AI 引擎与设置」保存 API Key）",
-        ));
+        return make_outcome(
+            Err(CoreError::msg(
+                "尚未配置模型 API Key（请到「AI 引擎与设置」保存 API Key）",
+            )),
+            0,
+            None,
+            trace,
+            false,
+            raw_output,
+        );
     }
 
-    let mut toolbox = MultiToolBox::from_projects(projects, &todo.project_path)?;
-    let client = ChatClient::new(&settings, api_key.trim())?;
+    let mut toolbox = match MultiToolBox::from_projects(projects, &todo.project_path) {
+        Ok(tb) => tb,
+        Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output),
+    };
+    let client = match ChatClient::new(&settings, api_key.trim()) {
+        Ok(c) => c,
+        Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output),
+    };
     let can_expand = allow_expand
         && all_projects
             .iter()
@@ -2663,16 +2805,28 @@ pub fn run_detection(
         cancel: cancel_flag,
         deadline: Some(overall_deadline),
     };
-    let mut trace: Vec<ToolTraceEntry> = Vec::new();
-    let mut expanded = false;
     let mut wrap_up_prompted = false;
 
     for round in 0..max_rounds {
         if is_cancelled(cancel_flag) {
-            return Err(CoreError::cancelled());
+            return make_outcome(
+                Err(CoreError::cancelled()),
+                rounds_used,
+                last_finish_reason,
+                trace,
+                expanded,
+                raw_output,
+            );
         }
         if Instant::now() >= overall_deadline {
-            return Err(CoreError::msg("本次分析总耗时超出上限，已中止以释放队列"));
+            return make_outcome(
+                Err(CoreError::msg("本次分析总耗时超出上限，已中止以释放队列")),
+                rounds_used,
+                last_finish_reason,
+                trace,
+                expanded,
+                raw_output,
+            );
         }
         // 接近轮数上限时先提醒模型收尾，最后一轮不再提供工具，强制输出结论
         let is_last_round = round + 1 >= max_rounds;
@@ -2687,17 +2841,38 @@ pub fn run_detection(
         }
         prune_context(&mut messages, MAX_CONTEXT_CHARS);
         let round_tools: &[Value] = if is_last_round { &[] } else { &tools };
-        let reply = client.chat(
+        rounds_used = round + 1;
+        let reply = match client.chat(
             &messages,
             round_tools,
             cancel_flag,
             Some(overall_deadline),
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return make_outcome(
+                    Err(e),
+                    rounds_used,
+                    last_finish_reason,
+                    trace,
+                    expanded,
+                    raw_output,
+                );
+            }
+        };
         if is_cancelled(cancel_flag) {
-            return Err(CoreError::cancelled());
+            return make_outcome(
+                Err(CoreError::cancelled()),
+                rounds_used,
+                reply.finish_reason,
+                trace,
+                expanded,
+                raw_output,
+            );
         }
+        last_finish_reason = reply.finish_reason.clone();
         let message = reply.message;
-        let truncated_by_length = reply.finish_reason.as_deref() == Some("length");
+        let truncated_by_length = last_finish_reason.as_deref() == Some("length");
         let content = message
             .get("content")
             .and_then(|v| v.as_str())
@@ -2710,26 +2885,51 @@ pub fn run_detection(
             .cloned()
             .unwrap_or_default();
         if tool_calls.is_empty() {
+            raw_output = content.clone();
             if content.is_empty() {
-                if truncated_by_length {
-                    return Err(CoreError::msg(
+                let err = if truncated_by_length {
+                    CoreError::msg(
                         "模型输出达到单次长度上限被截断（思考或输出过长），未生成正文，请降低思考强度或点击「重新分析」重试",
-                    ));
-                }
-                return Err(CoreError::msg("模型没有返回任何内容"));
+                    )
+                } else {
+                    CoreError::msg("模型没有返回任何内容")
+                };
+                return make_outcome(
+                    Err(err),
+                    rounds_used,
+                    last_finish_reason,
+                    trace,
+                    expanded,
+                    raw_output,
+                );
             }
             if truncated_by_length && !has_reply_section_heading(&content) {
-                return Err(CoreError::msg(
-                    "模型输出达到单次长度上限被截断，未生成完整的「建议回复」，请点击「重新分析」重试",
-                ));
+                return make_outcome(
+                    Err(CoreError::msg(
+                        "模型输出达到单次长度上限被截断，未生成完整的「建议回复」，请点击「重新分析」重试",
+                    )),
+                    rounds_used,
+                    last_finish_reason,
+                    trace,
+                    expanded,
+                    raw_output,
+                );
             }
+            let trace_copy = trace.clone();
             let mut result = parse_output_for_intent(&content, &todo.intent, trace);
             if truncated_by_length {
                 let notice = "> ⚠️ **提示**：本次模型输出达到单次长度上限被截断，建议回复可能不完整，请核对后再发送。\n\n";
                 result.report_md = format!("{notice}{}", result.report_md);
             }
             result.expanded = expanded;
-            return Ok(result);
+            return make_outcome(
+                Ok(result),
+                rounds_used,
+                last_finish_reason,
+                trace_copy,
+                expanded,
+                raw_output,
+            );
         }
 
         let mut assistant = message.clone();
@@ -2744,7 +2944,16 @@ pub fn run_detection(
 
         let mut expanded_this_round = false;
         for (call_index, call) in tool_calls.into_iter().enumerate() {
-            tool_budget.check()?;
+            if let Err(e) = tool_budget.check() {
+                return make_outcome(
+                    Err(e),
+                    rounds_used,
+                    last_finish_reason,
+                    trace,
+                    expanded,
+                    raw_output,
+                );
+            }
             let id = call
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -2836,12 +3045,30 @@ pub fn run_detection(
                 let (pn, res) = toolbox.execute_with_budget(&name, &args, tool_budget);
                 let txt = match res {
                     Ok(t) => t,
-                    Err(e) if e.is_cancelled() => return Err(CoreError::cancelled()),
+                    Err(e) if e.is_cancelled() => {
+                        return make_outcome(
+                            Err(CoreError::cancelled()),
+                            rounds_used,
+                            last_finish_reason,
+                            trace,
+                            expanded,
+                            raw_output,
+                        );
+                    }
                     Err(e) => format!("工具执行失败：{e}"),
                 };
                 (pn, txt)
             };
-            tool_budget.check()?;
+            if let Err(e) = tool_budget.check() {
+                return make_outcome(
+                    Err(e),
+                    rounds_used,
+                    last_finish_reason,
+                    trace,
+                    expanded,
+                    raw_output,
+                );
+            }
             trace.push(ToolTraceEntry {
                 tool: name,
                 project: proj_name,
@@ -2877,9 +3104,16 @@ pub fn run_detection(
         }
     }
 
-    Err(CoreError::msg(format!(
-        "模型达到最大工具调用轮数（{max_rounds}）仍未给出结论，请重试或换用工具调用更稳定的模型"
-    )))
+    make_outcome(
+        Err(CoreError::msg(format!(
+            "模型达到最大工具调用轮数（{max_rounds}）仍未给出结论，请重试或换用工具调用更稳定的模型"
+        ))),
+        rounds_used,
+        last_finish_reason,
+        trace,
+        expanded,
+        raw_output,
+    )
 }
 
 /// 参考 Collate `fetch_models`：拉取远端 OpenAI 兼容接口的 `/models` 列表。

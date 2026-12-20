@@ -7,14 +7,17 @@ import {
   Code2,
   Compass,
   Copy,
+  FileDown,
   GitMerge,
   Image as ImageIcon,
   MessageSquare,
   RotateCcw,
+  ShieldCheck,
   Square,
   Terminal,
   Trash2,
 } from 'lucide-react';
+import { isTauriRuntime, rpc } from '../bridge';
 import {
   INTENT_META,
   formatDuration,
@@ -26,7 +29,7 @@ import {
   triggerLabel,
 } from '../lib';
 import { useApp } from '../state';
-import type { Todo } from '../../shared/api';
+import type { AuditExportResult, Todo } from '../../shared/api';
 import { MarkdownText } from './MarkdownText';
 import { ProjectPicker } from './ProjectPicker';
 import { ScrollArea } from './ScrollArea';
@@ -41,11 +44,18 @@ export function TodoDetail({ todo }: { todo: Todo }) {
   const stopTodo = useApp((s) => s.stopTodo);
   const recheckTodo = useApp((s) => s.recheckTodo);
   const deleteTodo = useApp((s) => s.deleteTodo);
+  const auditEnabled = useApp((s) => s.settings.auditEnabled);
+  const toast = useApp((s) => s.toast);
 
   const [draft, setDraft] = useState(todo.replyDraft ?? '');
   const [subTab, setSubTab] = useState<'evidence' | 'timeline'>('evidence');
   const [busy, setBusy] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportRedact, setExportRedact] = useState(true);
+  const [exportRedactProjects, setExportRedactProjects] = useState(false);
+  const [exportingMode, setExportingMode] = useState<'save' | 'copy' | null>(null);
+  const exportWrapRef = useRef<HTMLDivElement | null>(null);
   const dirtyRef = useRef(false);
   const draftRef = useRef(todo.replyDraft ?? '');
   const lastServerDraftRef = useRef(todo.replyDraft ?? '');
@@ -109,20 +119,87 @@ export function TodoDetail({ todo }: { todo: Todo }) {
       }
     });
 
-  const handleVoid = () => void runAction(async () => {
-    await voidTodo(todo.id);
-  });
+  const handleVoid = () =>
+    void runAction(async () => {
+      await voidTodo(todo.id);
+    });
 
   const intentMeta = INTENT_META[todo.intent] ?? INTENT_META.general;
   const active = isActiveStatus(todo.status);
   const running = isRunningStatus(todo.status);
-  const imageCount = new Set([
-    ...(todo.images ?? []),
-    ...todo.messages.flatMap((m) => m.images ?? []),
-  ]).size;
+  const imageCount = new Set([...(todo.images ?? []), ...todo.messages.flatMap((m) => m.images ?? [])]).size;
   useEffect(() => {
     setTraceOpen(false);
+    setExportMenuOpen(false);
   }, [todo.id]);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (exportWrapRef.current && !exportWrapRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [exportMenuOpen]);
+
+  const handleExportTodo = async (mode: 'save' | 'copy') => {
+    if (exportingMode) return;
+    setExportingMode(mode);
+    try {
+      await flushDraft();
+      const res = await rpc<AuditExportResult>('audit.exportTodo', {
+        todoId: todo.id,
+        redact: exportRedact,
+        redactProjects: exportRedact && exportRedactProjects,
+        mode,
+      });
+      if (res.cancelled) return;
+      setExportMenuOpen(false);
+      if (mode === 'copy') {
+        toast(`已复制任务复盘 Markdown（${res.messageCount} 条消息）`, 'success');
+      } else {
+        if (!isTauriRuntime() && res.markdown) {
+          const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = res.suggestedFilename || 'dingtalkmate-task.md';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        }
+        toast(
+          `已导出任务复盘（${res.messageCount} 条上下文消息）`,
+          'success',
+          res.savedDir
+            ? {
+                title: '复盘文件已保存',
+                action: {
+                  label: '打开目录',
+                  run: () => {
+                    void rpc('app.openPath', { path: res.savedDir }).catch((e) => toast(String(e), 'error'));
+                  },
+                },
+              }
+            : { title: '复盘文件已保存' },
+        );
+      }
+    } catch (e) {
+      toast(`导出任务复盘失败：${String(e)}`, 'error');
+    } finally {
+      setExportingMode(null);
+    }
+  };
 
   return (
     <section className="detail-pane">
@@ -137,8 +214,7 @@ export function TodoDetail({ todo }: { todo: Todo }) {
             {todo.routingMode === 'unassigned' && <span className="proj-pill fallback">未匹配项目</span>}
             {imageCount > 0 && (
               <span className="proj-pill" title="消息附带的截图/图片会随请求一起发送给多模态模型">
-                <ImageIcon size={11} />
-                含 {imageCount} 张图片
+                <ImageIcon size={11} />含 {imageCount} 张图片
               </span>
             )}
             <span>·</span>
@@ -219,6 +295,59 @@ export function TodoDetail({ todo }: { todo: Todo }) {
               <RotateCcw size={14} />
               重新分析
             </button>
+          )}
+
+          {auditEnabled && (
+            <div className="audit-todo-wrap" ref={exportWrapRef}>
+              <button
+                type="button"
+                className="btn"
+                title="导出本任务的前后聊天记录、AI 分析快照与你的后续回复 (.md)"
+                onClick={() => setExportMenuOpen((v) => !v)}
+              >
+                <FileDown size={14} />
+                导出复盘
+              </button>
+              {exportMenuOpen && (
+                <div className="audit-todo-popover" role="dialog" aria-label="导出单任务复盘">
+                  <label className="audit-opt-check">
+                    <input type="checkbox" checked={exportRedact} onChange={(e) => setExportRedact(e.target.checked)} />
+                    <ShieldCheck size={13} style={{ color: 'var(--accent)' }} />
+                    <span>脱敏导出（人名/群名/路径/凭据）</span>
+                  </label>
+                  {exportRedact && (
+                    <label className="audit-opt-check">
+                      <input
+                        type="checkbox"
+                        checked={exportRedactProjects}
+                        onChange={(e) => setExportRedactProjects(e.target.checked)}
+                      />
+                      <span>同时脱敏项目名</span>
+                    </label>
+                  )}
+                  <div className="audit-todo-popover-actions">
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={Boolean(exportingMode)}
+                      onClick={() => void handleExportTodo('copy')}
+                    >
+                      <Copy size={12} />
+                      {exportingMode === 'copy' ? '复制中...' : '复制 .md'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={Boolean(exportingMode)}
+                      onClick={() => void handleExportTodo('save')}
+                    >
+                      <FileDown size={12} />
+                      {exportingMode === 'save' ? '保存中...' : '保存 .md'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

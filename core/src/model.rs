@@ -30,6 +30,9 @@ pub struct Settings {
     /// 关闭窗口时最小化到系统托盘保持后台监听
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    /// 高级选项：开启本地诊断审计（记录规则拦截、AI 分诊与原版回复快照，并显示复盘导出入口）
+    #[serde(default)]
+    pub audit_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -48,6 +51,7 @@ impl Default for Settings {
             auto_merge_followups: true,
             filter_chitchat: true,
             minimize_to_tray: true,
+            audit_enabled: false,
         }
     }
 }
@@ -464,4 +468,144 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 审计日志保留天数（与批量导出近 30 天窗口一致）。
+pub const AUDIT_RETENTION_DAYS: i64 = 30;
+pub const AUDIT_RETENTION_MS: i64 = AUDIT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+/// 入站消息的规则判定 / AI 分诊审计流水（仅在开启诊断审计时写入）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageLogEntry {
+    pub id: String,
+    pub cid: String,
+    pub conv_type: String,
+    pub conv_title: String,
+    pub sender_id: i64,
+    pub sender_name: String,
+    #[serde(default)]
+    pub msg_keys: Vec<String>,
+    pub first_msg_time: i64,
+    pub last_msg_time: i64,
+    pub content: String,
+    pub image_count: i64,
+    pub mentions_me: bool,
+    pub mentions_all: bool,
+    pub quote_mid: Option<i64>,
+    pub trigger: String,
+    pub is_outbound_reply: bool,
+    /// fast_path | rule_filter | ai_triage | heuristic_fallback
+    pub stage: String,
+    /// create | append | append_closed | ignore | ignore_closed | skip
+    pub outcome: String,
+    pub matched_rule: String,
+    pub target_todo_id: Option<String>,
+    pub model: String,
+    pub raw_response: String,
+    pub decision_json: String,
+    pub duration_ms: i64,
+    pub created_at: i64,
+}
+
+/// AI 只读分析的单次运行不可变快照（不被重新分析或人工编辑草稿覆盖）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectionRunEntry {
+    pub id: String,
+    pub todo_id: String,
+    pub run_seq: i64,
+    pub model: String,
+    pub thinking: String,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub project_names: Vec<String>,
+    pub allow_expand: bool,
+    pub expanded: bool,
+    pub rounds: i64,
+    pub finish_reason: Option<String>,
+    /// ok | failed | cancelled
+    pub status: String,
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub tool_trace: Vec<ToolTraceEntry>,
+    pub raw_output: String,
+    pub report_md: Option<String>,
+    pub ai_reply_draft: Option<String>,
+    pub sql_snippet: Option<String>,
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+/// 批量复盘导出弹窗中的活跃会话概要（近 N 天内有消息的群聊 / 单聊）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditConversationSummary {
+    pub cid: String,
+    #[serde(rename = "type")]
+    pub conv_type: String,
+    pub title: String,
+    pub other_uid: String,
+    pub message_count: i64,
+    pub my_message_count: i64,
+    pub todo_count: i64,
+    pub triage_count: i64,
+    pub last_message_at: i64,
+    #[serde(default)]
+    pub bound_project_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditExportInput {
+    #[serde(default)]
+    pub cids: Vec<String>,
+    #[serde(default = "default_audit_days")]
+    pub days: u32,
+    #[serde(default = "default_true")]
+    pub redact: bool,
+    #[serde(default)]
+    pub redact_projects: bool,
+    #[serde(default)]
+    pub include_bots: bool,
+}
+
+fn default_audit_days() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditTodoExportInput {
+    pub todo_id: String,
+    #[serde(default = "default_true")]
+    pub redact: bool,
+    #[serde(default)]
+    pub redact_projects: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditExportResult {
+    pub markdown: String,
+    pub suggested_filename: String,
+    pub conversation_count: usize,
+    pub message_count: usize,
+    pub todo_count: usize,
+    pub triage_count: usize,
+    pub detection_run_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_dir: Option<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditStats {
+    pub triage_log_count: i64,
+    pub detection_run_count: i64,
 }

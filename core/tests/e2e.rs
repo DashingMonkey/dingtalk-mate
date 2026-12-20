@@ -16,7 +16,10 @@ use dingtalk_mate_core::{
         crypto,
         snapshot::{Snapshot, build_snapshot},
     },
-    model::{BindingInput, ModelSaveInput, ProjectInput, Settings, now_ms},
+    model::{
+        AuditExportInput, AuditTodoExportInput, BindingInput, ModelSaveInput, ProjectInput,
+        Settings, now_ms,
+    },
 };
 use rusqlite::{Connection, params};
 
@@ -1112,4 +1115,244 @@ fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
     let todos_voided = service2.list_todos().unwrap();
     assert_eq!(todos_voided.len(), 1);
     assert_eq!(todos_voided[0].status, "voided");
+}
+
+#[test]
+fn audit_records_and_exports_interleaved_markdown_with_post_done_replies() {
+    let text_content = |s: &str| serde_json::json!({ "text": s }).to_string();
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("acc_audit_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let now = now_ms();
+    let t0 = now - 300_000;
+    let plain_path = root.path().join("plain_audit.db");
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER,
+              createAt INTEGER, lastModify INTEGER, unreadCount INTEGER,
+              top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER,
+              content TEXT, recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, '我自己', '林工', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (2000, '老王', '王敏', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('g_audit', 2, '华东研发支持群', 8, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 2, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        // 群聊触发前上下文（没 @我）
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (401, 'g_audit', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0, text_content("大家先看下测试环境订单导入")],
+        )
+        .unwrap();
+        // 群聊 @我 触发任务（同时包含本人 @提及 与相邻手机号，校验脱敏无遗漏）
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (402, 'g_audit', 2000, ?1, 1, ?2, 0, ?3, '[]', 0)",
+            params![
+                t0 + 5_000,
+                text_content("@1000 下单接口报 500 了，联系 13812345678,13912345678"),
+                "{\"1000\":\"我自己\"}"
+            ],
+        )
+        .unwrap();
+        // 单聊里的寒暄（应命中过滤）
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (403, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 8_000, text_content("收到")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let repo_dir = root.path().join("repo-oms");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("OrderService.java"), "class OrderService {}").unwrap();
+
+    let service = Service::new(&data_dir, "0.3.0").unwrap();
+    // 默认关闭诊断审计
+    assert!(!service.current_settings().audit_enabled);
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            audit_enabled: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    let mock_base_url = start_mock_llm_server();
+    service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("compatible".into()),
+            base_url: mock_base_url,
+            model: "mock-audit-model".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(30),
+            api_key: Some("sk-secret-test-key-123456".into()),
+            clear_key: false,
+        })
+        .unwrap();
+    let proj = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "OMS订单中台".into(),
+            aliases: vec!["oms".into()],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "group".into(),
+            target_id: "g_audit".into(),
+            target_name: "华东研发支持群".into(),
+            project_ids: vec![proj.id.clone()],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    assert!(service.poll_source(true).unwrap());
+    assert!(service.run_one_detection().unwrap());
+
+    let stats = service.audit_stats().unwrap();
+    assert!(stats.triage_log_count >= 2, "应记录分诊与过滤流水");
+    assert_eq!(stats.detection_run_count, 1, "应记录 1 次 AI 分析快照");
+
+    let todos = service.list_todos().unwrap();
+    let bug_todo = todos.iter().find(|t| t.cid == "g_audit").unwrap();
+    // 人工改写草稿并标记完成
+    let done = service
+        .complete_todo(&bug_todo.id, Some("我改过的应用内回复草稿".into()))
+        .unwrap();
+    assert_eq!(done.status, "done");
+
+    // 模拟用户点完「任务完成」之后，才去钉钉里发出的实际回复（不会进 task_messages，但导出必须带出！）
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (404, 'g_audit', 1000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![
+                done.updated_at + 10_000,
+                text_content("这是我点完任务完成后在钉钉里实际发给对方的回复")
+            ],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    // 1) 扫描近 30 天活跃会话（同时包含群聊和单聊）
+    let active_convs = service.list_audit_conversations(30, false).unwrap();
+    assert_eq!(active_convs.len(), 2);
+    let g_conv = active_convs.iter().find(|c| c.cid == "g_audit").unwrap();
+    assert_eq!(g_conv.message_count, 3);
+    assert_eq!(g_conv.my_message_count, 1);
+    assert_eq!(g_conv.todo_count, 1);
+    assert_eq!(g_conv.bound_project_names, vec!["OMS订单中台".to_string()]);
+
+    // 2) 批量导出近 30 天（开启脱敏，默认保留项目名）
+    let exported = service
+        .export_audit_markdown(&AuditExportInput {
+            cids: vec!["g_audit".into(), "1000:2000".into()],
+            days: 30,
+            redact: true,
+            redact_projects: false,
+            include_bots: false,
+        })
+        .unwrap();
+    assert_eq!(exported.conversation_count, 2);
+    assert_eq!(exported.message_count, 4);
+    assert_eq!(exported.detection_run_count, 1);
+    // 脱敏校验：群名、本人与对方人名、相邻手机号、项目本地绝对路径、API Key 都不应泄露
+    assert!(!exported.markdown.contains("华东研发支持群"));
+    assert!(!exported.markdown.contains("王敏"));
+    assert!(!exported.markdown.contains("老王"));
+    assert!(!exported.markdown.contains("林工"));
+    assert!(!exported.markdown.contains("我自己"));
+    assert!(!exported.markdown.contains("13812345678"));
+    assert!(!exported.markdown.contains("13912345678"));
+    assert!(!exported.markdown.contains(&repo_dir.to_string_lossy().to_string()));
+    assert!(!exported.markdown.contains("sk-secret-test-key-123456"));
+    assert!(exported.markdown.contains("群聊_01"));
+    assert!(exported.markdown.contains("@我 下单接口报 500"));
+    assert!(exported.markdown.contains("<PHONE>,<PHONE>"));
+    assert!(exported.markdown.contains("OMS订单中台"));
+    // 核心全链路内容校验：触发前聊天 + AI 触发分诊 + AI 分析原版回复 + 应用内改后草稿 + 任务完成后实际钉钉回复
+    assert!(exported.markdown.contains("大家先看下测试环境订单导入"));
+    assert!(exported.markdown.contains("[AI 触发 / 分诊]"));
+    assert!(exported.markdown.contains("[AI 分析 #1]"));
+    assert!(exported.markdown.contains("AI 自动生成的回复（原版）"));
+    assert!(exported.markdown.contains("已定位原因，稍后补上判空修复。"));
+    assert!(exported.markdown.contains("应用内人工修改后的草稿"));
+    assert!(exported.markdown.contains("我改过的应用内回复草稿"));
+    assert!(exported.markdown.contains("这是我点完任务完成后在钉钉里实际发给对方的回复"));
+
+    // 3) 单任务导出
+    let todo_export = service
+        .export_todo_audit_markdown(&AuditTodoExportInput {
+            todo_id: bug_todo.id.clone(),
+            redact: true,
+            redact_projects: true,
+        })
+        .unwrap();
+    assert!(!todo_export.markdown.contains("OMS订单中台"));
+    assert!(todo_export.markdown.contains("项目_01"));
+    assert!(todo_export.markdown.contains("任务后你的钉钉实际回复"));
+    assert!(todo_export.markdown.contains("这是我点完任务完成后在钉钉里实际发给对方的回复"));
+
+    // 4) 清空审计日志 & 验证无明文快照残留
+    service.clear_audit_logs().unwrap();
+    let cleared = service.audit_stats().unwrap();
+    assert_eq!(cleared.triage_log_count, 0);
+    assert_eq!(cleared.detection_run_count, 0);
+
+    for sub in [data_dir.join("snapshots"), data_dir.join("snapshots").join("audit")] {
+        if sub.exists() {
+            let leftovers: Vec<_> = fs::read_dir(&sub)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("dingtalk_"))
+                .collect();
+            assert!(leftovers.is_empty(), "不应遗留任何明文快照：{leftovers:?}");
+        }
+    }
 }

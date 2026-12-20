@@ -36,6 +36,11 @@ export const IPC_METHODS = [
   'model.save',
   'model.probe',
   'model.fetchModels',
+  'audit.stats',
+  'audit.clear',
+  'audit.listConversations',
+  'audit.exportMarkdown',
+  'audit.exportTodo',
 ] as const;
 
 export type RpcMethod = (typeof IPC_METHODS)[number];
