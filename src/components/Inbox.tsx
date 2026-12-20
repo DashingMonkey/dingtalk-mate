@@ -67,7 +67,6 @@ export function Inbox() {
   const voidTodos = useApp((s) => s.voidTodos);
   const deleteTodos = useApp((s) => s.deleteTodos);
   const restoreTodos = useApp((s) => s.restoreTodos);
-  const seedDemo = useApp((s) => s.seedDemo);
 
   const [multiSelected, setMultiSelected] = useState<Set<string>>(() => new Set());
   const [anchorId, setAnchorId] = useState<string | null>(null);
@@ -354,13 +353,6 @@ export function Inbox() {
             <div className="empty-state">
               <InboxIcon size={28} />
               <h3>当前队列为空</h3>
-              {todos.length === 0 && (
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                  <button type="button" className="btn sm" onClick={() => void seedDemo()}>
-                    注入示例数据
-                  </button>
-                </div>
-              )}
             </div>
           ) : (
             filtered.map((todo) => {

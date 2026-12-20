@@ -19,7 +19,6 @@ export interface Settings {
   autoMergeFollowups: boolean;
   filterChitchat: boolean;
   minimizeToTray: boolean;
-  demoMode: boolean;
 }
 
 export interface Project {

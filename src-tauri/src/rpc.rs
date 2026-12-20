@@ -53,7 +53,6 @@ const ALLOWED_METHODS: &[&str] = &[
     "model.save",
     "model.probe",
     "model.fetchModels",
-    "demo.seed",
 ];
 
 #[tauri::command]
@@ -390,12 +389,6 @@ fn dispatch(
                 serde_json::from_value(params).map_err(|e| format!("模型探测参数错误：{e}"))?
             };
             to_value(service.fetch_remote_models(input).map_err(err)?)
-        }
-        "demo.seed" => {
-            service.seed_demo().map_err(err)?;
-            wake.notify_one();
-            worker::emit_changed(app);
-            ok()
         }
         _ => Err(format!("未知的方法：{method}")),
     }

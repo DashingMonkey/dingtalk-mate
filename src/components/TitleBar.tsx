@@ -1,12 +1,4 @@
-import {
-  ChevronDown,
-  Copy,
-  Minus,
-  RefreshCw,
-  Settings2,
-  Square,
-  X,
-} from 'lucide-react';
+import { ChevronDown, Copy, Minus, RefreshCw, Settings2, Square, X } from 'lucide-react';
 import { isTauriRuntime, rpc, type DesktopPlatform } from '../bridge';
 import { presetById } from '../lib';
 import { useApp } from '../state';
@@ -31,14 +23,10 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const isMac = platform === 'darwin';
   const showBrand = !isMac;
   const showWinControls = inTauri && !isMac;
-  const engineReady = settings.demoMode || !preset.needsKey || model.hasKey;
+  const engineReady = !preset.needsKey || model.hasKey;
 
-  const engineLabel = settings.demoMode
-    ? '演示模式'
-    : `${preset.name} · ${model.model || '未选择模型'}`;
-  const engineTitle = settings.demoMode
-    ? '当前为本地演示模式 · 点击打开 AI 引擎与设置'
-    : `${preset.name} · ${model.model || '未选择模型'}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;
+  const engineLabel = `${preset.name} · ${model.model || '未选择模型'}`;
+  const engineTitle = `${preset.name} · ${model.model || '未选择模型'}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;
 
   const handleClose = async () => {
     if (settings.minimizeToTray) {
@@ -67,11 +55,7 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
           type="button"
           className={`live-pill ${source.ok ? 'ok' : 'warn'}`}
           onClick={() => openSettings('source')}
-          title={
-            source.paused
-              ? source.pauseReason || '监听已暂停'
-              : '查看钉钉本地 SQLite 只读监听状态'
-          }
+          title={source.paused ? source.pauseReason || '监听已暂停' : '查看钉钉本地 SQLite 只读监听状态'}
         >
           <span className="dot" />
           <span>
@@ -104,10 +88,7 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
           title={engineTitle}
           onClick={() => openSettings('providers')}
         >
-          <span
-            className={`provider-dot ${settings.demoMode ? 'accent' : engineReady ? 'ok' : 'warn'}`}
-            aria-hidden="true"
-          />
+          <span className={`provider-dot ${engineReady ? 'ok' : 'warn'}`} aria-hidden="true" />
           <span className="engine-trigger-value">{engineLabel}</span>
           <ChevronDown size={13} className="engine-trigger-chev" aria-hidden="true" />
         </button>
@@ -124,12 +105,7 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
 
         {showWinControls && (
           <div className="win-controls">
-            <button
-              type="button"
-              className="win-btn"
-              title="最小化"
-              onClick={() => void rpc('window.minimize')}
-            >
+            <button type="button" className="win-btn" title="最小化" onClick={() => void rpc('window.minimize')}>
               <Minus size={14} />
             </button>
             <button

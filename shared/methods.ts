@@ -36,7 +36,6 @@ export const IPC_METHODS = [
   'model.save',
   'model.probe',
   'model.fetchModels',
-  'demo.seed',
 ] as const;
 
 export type RpcMethod = (typeof IPC_METHODS)[number];

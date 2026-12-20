@@ -11,7 +11,6 @@ export function Sidebar() {
   const projects = useApp((s) => s.projects);
   const bindings = useApp((s) => s.bindings);
   const model = useApp((s) => s.model);
-  const settings = useApp((s) => s.settings);
 
   const activeCount = todos.filter((t) => isActiveStatus(t.status)).length;
   const enabledBindings = bindings.filter((b) => b.enabled).length;
@@ -56,9 +55,7 @@ export function Sidebar() {
             </span>
             <span className="readonly-tag">Read-Only</span>
           </div>
-          <div className="engine-card-meta">
-            {settings.demoMode ? '演示模式' : `${preset.name} / ${model.model || '未选择模型'}`}
-          </div>
+          <div className="engine-card-meta">{`${preset.name} / ${model.model || '未选择模型'}`}</div>
         </button>
       </div>
     </aside>

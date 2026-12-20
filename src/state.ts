@@ -99,8 +99,6 @@ interface AppStore {
   saveModel: (input: ModelSaveInput) => Promise<ModelInfo>;
   probeModel: (input?: ModelProbeInput) => Promise<ModelProbe>;
   fetchRemoteModels: (input?: ModelProbeInput) => Promise<RemoteModelInfo[]>;
-
-  seedDemo: () => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -113,7 +111,6 @@ const DEFAULT_SETTINGS: Settings = {
   autoMergeFollowups: true,
   filterChitchat: true,
   minimizeToTray: true,
-  demoMode: false,
 };
 
 const DEFAULT_SOURCE: SourceStatus = {
@@ -575,15 +572,5 @@ export const useApp = create<AppStore>((set, get) => ({
 
   fetchRemoteModels: async (input) => {
     return rpc<RemoteModelInfo[]>('model.fetchModels', input ?? {});
-  },
-
-  seedDemo: async () => {
-    try {
-      await rpc('demo.seed');
-      await get().load();
-      get().toast('已注入示例项目与任务', 'success');
-    } catch (e) {
-      get().toast(`注入示例失败：${String(e)}`, 'error');
-    }
   },
 }));

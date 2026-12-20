@@ -26,7 +26,6 @@ const state: Bootstrap = {
     autoMergeFollowups: true,
     filterChitchat: true,
     minimizeToTray: true,
-    demoMode: true,
   },
   projects: [
     {
@@ -657,8 +656,6 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       state.source.cursorMs = Date.now();
       return clone(state.source) as T;
     }
-    case 'demo.seed':
-      return { ok: true } as T;
     default:
       return { ok: true } as T;
   }

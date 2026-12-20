@@ -1,6 +1,12 @@
 //! 端到端：构造一个迷你加密钉钉库 → 解密快照 → 扫描消息 → 项目与多对多关联匹配 → 两阶段 AI 分诊/分析 → 完成或作废。
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    thread,
+};
 
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use base64::Engine as _;
@@ -16,6 +22,141 @@ use rusqlite::{Connection, params};
 
 const MY_UID: i64 = 1000;
 const SALT: &str = "test-salt-123";
+
+/// 启动一个极简本地 OpenAI 兼容 mock 服务：
+/// - 分诊请求（不含 `"tools"`）立即返回 400，触发本地启发式分诊兜底（无退避等待）；
+/// - 分析请求（含 `"tools"`）返回带 `## 定位结论` 与 `## 建议回复` 的标准响应。
+fn start_mock_llm_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if req.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
+            let parsed: serde_json::Value =
+                serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+            let is_detection = parsed.get("tools").is_some();
+            let (status, body) = if is_detection {
+                let msg_count = parsed
+                    .get("messages")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if msg_count <= 2 {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"list_dir","arguments":"{}"}}]}}]}"#
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- **根因定位**：在本地项目定位到核心处理分支空值判断缺失。\n## 建议回复\n已定位原因，稍后补上判空修复。"}}]}"###
+                            .to_string(),
+                    )
+                }
+            } else {
+                let user_prompt = parsed
+                    .pointer("/messages/1/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let current_msg = user_prompt
+                    .split("【当前消息】\n\"\"\"\n")
+                    .nth(1)
+                    .and_then(|s| s.split("\n\"\"\"").next())
+                    .unwrap_or("");
+                let existing_task_id = user_prompt
+                    .split("- task_id=")
+                    .nth(1)
+                    .and_then(|s| s.split(" | ").next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(tid) = existing_task_id
+                    && current_msg.contains("补充一下")
+                {
+                    let decision = serde_json::json!({
+                        "action": "append",
+                        "targetTaskId": tid,
+                        "intent": "bug",
+                        "title": "补充排查线索",
+                        "projectIds": [],
+                        "needFallback": false,
+                        "contextSummary": "",
+                        "routingMode": "bound",
+                        "routingReason": "同会话后续补充，归并到已有任务"
+                    });
+                    let payload = serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": decision.to_string()
+                            }
+                        }]
+                    });
+                    ("200 OK", payload.to_string())
+                } else {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"mock triage fallback"}}"#.to_string(),
+                    )
+                }
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+fn configure_mock_model(service: &Service, base_url: &str) {
+    service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("ollama".into()),
+            base_url: base_url.to_string(),
+            model: "mock-model".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(15),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+}
 
 fn encrypt_pages(plain: &[u8], key: &[u8; 16]) -> Vec<u8> {
     let cipher = aes::Aes128::new(GenericArray::from_slice(key));
@@ -271,17 +412,27 @@ fn snapshot_decrypts_and_reads_messages() {
 }
 
 #[test]
-fn service_ingests_projects_bindings_and_runs_demo_detection() {
+fn service_ingests_projects_bindings_and_runs_detection() {
     let root = tempfile::tempdir().unwrap();
     let account_dir = create_account(root.path());
     let data_dir = root.path().join("app-data");
+    let shop_dir = root.path().join("repo-shop");
+    let rec_dir = root.path().join("repo-rec");
+    let billing_dir = root.path().join("repo-billing");
+    fs::create_dir_all(&shop_dir).unwrap();
+    fs::create_dir_all(&rec_dir).unwrap();
+    fs::create_dir_all(&billing_dir).unwrap();
+    let shop_path = shop_dir.to_string_lossy().to_string();
+    let rec_path = rec_dir.to_string_lossy().to_string();
+    let billing_path = billing_dir.to_string_lossy().to_string();
 
+    let mock_url = start_mock_llm_server();
     let service = Service::new(&data_dir, "test").unwrap();
+    configure_mock_model(&service, &mock_url);
     service
         .save_settings(Settings {
             dingtalk_dir: account_dir.to_string_lossy().to_string(),
             uid: MY_UID.to_string(),
-            demo_mode: true,
             ..Settings::default()
         })
         .unwrap();
@@ -291,7 +442,7 @@ fn service_ingests_projects_bindings_and_runs_demo_detection() {
             id: None,
             name: "电商订单服务".into(),
             aliases: vec!["shop".into(), "OrderService".into()],
-            path: "D:/repo/shop".into(),
+            path: shop_path.clone(),
             notes: "订单与优惠券核心".into(),
         })
         .unwrap();
@@ -300,7 +451,7 @@ fn service_ingests_projects_bindings_and_runs_demo_detection() {
             id: None,
             name: "首页推荐服务".into(),
             aliases: vec!["rec".into(), "推荐".into()],
-            path: "D:/repo/rec".into(),
+            path: rec_path.clone(),
             notes: "推荐召回与 SQL 报表".into(),
         })
         .unwrap();
@@ -354,7 +505,7 @@ fn service_ingests_projects_bindings_and_runs_demo_detection() {
     assert_eq!(bootstrap.source.message_count, 9);
 
     let shop_todo = bootstrap.todos.iter().find(|t| t.cid == "g1").unwrap();
-    assert_eq!(shop_todo.project_path, "D:/repo/shop");
+    assert_eq!(shop_todo.project_path, shop_path);
     assert_eq!(shop_todo.intent, "bug");
     assert_eq!(shop_todo.custom_prompt, "本群看 release/1.2 分支");
     assert!(
@@ -381,7 +532,7 @@ fn service_ingests_projects_bindings_and_runs_demo_detection() {
     assert!(!changed_again);
     assert_eq!(service.list_todos().unwrap().len(), 2);
 
-    // 演示模式检测
+    // 真实分析链路检测（对接本地 mock OpenAI 接口）
     let processed = service.run_one_detection().unwrap();
     assert!(processed);
     let after = service.bootstrap().unwrap();
@@ -422,7 +573,7 @@ fn service_ingests_projects_bindings_and_runs_demo_detection() {
         .unwrap();
     assert_eq!(reassigned_voided.status, "voided");
     assert_eq!(reassigned_voided.project_ids, vec![shop.id.clone()]);
-    assert_eq!(reassigned_voided.project_path, "D:/repo/shop");
+    assert_eq!(reassigned_voided.project_path, shop_path);
     assert_eq!(reassigned_voided.routing_mode, "manual");
     assert!(service.set_todo_projects(&other_todo.id, &[]).is_err());
 
@@ -442,7 +593,7 @@ fn service_ingests_projects_bindings_and_runs_demo_detection() {
         .unwrap();
     assert_eq!(reassigned.status, "stopped");
     assert_eq!(reassigned.project_ids, vec![rec.id.clone()]);
-    assert_eq!(reassigned.project_path, "D:/repo/rec");
+    assert_eq!(reassigned.project_path, rec_path);
     assert_eq!(reassigned.routing_mode, "manual");
     assert!(reassigned.report_md.is_none());
     assert!(reassigned.reply_draft.is_none());
@@ -467,7 +618,7 @@ fn service_ingests_projects_bindings_and_runs_demo_detection() {
             id: None,
             name: "计费对账服务".into(),
             aliases: vec!["billing".into()],
-            path: "D:/repo/billing".into(),
+            path: billing_path,
             notes: "计费与账单".into(),
         })
         .unwrap();
@@ -588,7 +739,6 @@ fn service_pauses_until_projects_and_ai_are_ready() {
         .save_settings(Settings {
             dingtalk_dir: account_dir.to_string_lossy().to_string(),
             uid: MY_UID.to_string(),
-            demo_mode: false,
             ..Settings::default()
         })
         .unwrap();
@@ -617,13 +767,9 @@ fn service_pauses_until_projects_and_ai_are_ready() {
     assert!(boot.todos.is_empty());
     assert!(boot.cursor_ms.is_none());
 
-    // 配置好 AI（演示模式）后自动恢复监听并回补最近 1 小时消息
-    service
-        .save_settings(Settings {
-            demo_mode: true,
-            ..service.current_settings()
-        })
-        .unwrap();
+    // 配置好 AI（本地兼容服务）后自动恢复监听并回补最近 1 小时消息
+    let mock_url = start_mock_llm_server();
+    configure_mock_model(&service, &mock_url);
     service.poll_source(true).unwrap();
     let boot = service.bootstrap().unwrap();
     assert!(!boot.source.paused);
@@ -719,12 +865,13 @@ fn service_coalesces_bursts_filters_outbound_replies_and_respects_closed_cooldow
     write_encrypted(&plain_path, &account_dir);
 
     let data_dir = root.path().join("app-data");
+    let mock_url = start_mock_llm_server();
     let service = Service::new(&data_dir, "test").unwrap();
+    configure_mock_model(&service, &mock_url);
     service
         .save_settings(Settings {
             dingtalk_dir: account_dir.to_string_lossy().to_string(),
             uid: MY_UID.to_string(),
-            demo_mode: true,
             ..Settings::default()
         })
         .unwrap();
@@ -854,12 +1001,13 @@ fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
     write_encrypted(&plain_path, &account_dir);
 
     let data_dir = root.path().join("app-data");
+    let mock_url = start_mock_llm_server();
     let service = Service::new(&data_dir, "test").unwrap();
+    configure_mock_model(&service, &mock_url);
     service
         .save_settings(Settings {
             dingtalk_dir: account_dir.to_string_lossy().to_string(),
             uid: MY_UID.to_string(),
-            demo_mode: true,
             ..Settings::default()
         })
         .unwrap();

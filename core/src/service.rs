@@ -11,7 +11,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::{
     builtin::{self, DetectionResult},
@@ -476,7 +475,7 @@ impl Service {
         }
     }
 
-    /// 判断当前是否具备开始监听/分析的条件：至少有一个项目资产，且 AI 引擎可用（或演示模式）。
+    /// 判断当前是否具备开始监听/分析的条件：至少有一个项目资产，且 AI 引擎可用。
     /// 返回 None 表示就绪；Some(reason) 表示暂停监听的原因。
     fn listening_block_reason(&self, inner: &Inner) -> Option<String> {
         let has_projects = inner
@@ -484,14 +483,12 @@ impl Service {
             .list_projects()
             .map(|list| !list.is_empty())
             .unwrap_or(false);
-        let settings = inner.store.get_settings().unwrap_or_default();
         let model = inner.store.get_model_settings().unwrap_or_default();
         let base_url = model.base_url.trim();
         let is_local = base_url.contains("127.0.0.1") || base_url.contains("localhost");
-        let ai_ready = settings.demo_mode
-            || (!base_url.is_empty()
-                && !model.model.trim().is_empty()
-                && (is_local || self.vault.has(MODEL_API_KEY)));
+        let ai_ready = !base_url.is_empty()
+            && !model.model.trim().is_empty()
+            && (is_local || self.vault.has(MODEL_API_KEY));
         match (has_projects, ai_ready) {
             (true, true) => None,
             (false, false) => Some(
@@ -1064,29 +1061,8 @@ impl Service {
                         };
 
                         // 阶段 3：完全在互斥锁外执行远程分诊 HTTP 请求，绝不阻塞主线程和 UI
-                        let decision = if settings.demo_mode {
-                            if settings.filter_chitchat
-                                && batch.images.is_empty()
-                                && builtin::is_obvious_chitchat(&batch.combined_text)
-                            {
-                                builtin::TriageDecision {
-                                    action: "ignore".into(),
-                                    target_task_id: None,
-                                    intent: "chitchat".into(),
-                                    title: format!("{} 确认收到（已过滤）", batch.sender_name),
-                                    project_ids: vec![],
-                                    need_fallback: false,
-                                    context_summary: String::new(),
-                                    routing_mode: "bound".into(),
-                                    routing_reason: "识别为礼貌确认/寒暄消息，无需创建待办"
-                                        .into(),
-                                }
-                            } else {
-                                builtin::heuristic_triage(&triage_ctx)
-                            }
-                        } else {
-                            builtin::triage_message(&model_settings, &api_key, &triage_ctx)
-                        };
+                        let decision =
+                            builtin::triage_message(&model_settings, &api_key, &triage_ctx);
 
                         // 阶段 4：短持锁落库分诊结果
                         let applied = {
@@ -1645,23 +1621,15 @@ impl Service {
         let result = match self.vault.get(MODEL_API_KEY) {
             Ok(api_key) => {
                 let api_key = api_key.unwrap_or_default();
-                if settings.demo_mode {
-                    if wait_cancellable(std::time::Duration::from_millis(450), &cancel) {
-                        Ok(builtin::demo_result(&todo, &target_projects))
-                    } else {
-                        Err(CoreError::cancelled())
-                    }
-                } else {
-                    builtin::run_detection(
-                        &model_settings,
-                        &api_key,
-                        &todo,
-                        &target_projects,
-                        &all_projects,
-                        settings.fallback_all_projects,
-                        &cancel,
-                    )
-                }
+                builtin::run_detection(
+                    &model_settings,
+                    &api_key,
+                    &todo,
+                    &target_projects,
+                    &all_projects,
+                    settings.fallback_all_projects,
+                    &cancel,
+                )
             }
             Err(err) => Err(err),
         };
@@ -1715,206 +1683,6 @@ impl Service {
                 *slot = None;
             }
         }
-    }
-
-    // ------------------------------------------------------------------ demo data
-    pub fn seed_demo(&self) -> Result<()> {
-        let inner = self.lock();
-        let now = now_ms();
-
-        // 若还没有项目，先创建示例项目与多对多关联
-        let projects = if inner.store.list_projects()?.is_empty() {
-            let p1 = inner.store.save_project(&ProjectInput {
-                id: None,
-                name: "订单结算中心".into(),
-                aliases: vec!["OMS".into(), "订单系统".into(), "结算中心".into()],
-                path: "D:/work/oms-settlement-service".into(),
-                notes: "SpringBoot + MyBatis，线上主版本 release/2.4，Mapper 在 resources/mapper/"
-                    .into(),
-            })?;
-            let p2 = inner.store.save_project(&ProjectInput {
-                id: None,
-                name: "ERP 管理后台前端".into(),
-                aliases: vec!["ERP前端".into(), "后台页面".into(), "运营端".into()],
-                path: "D:/work/erp-admin-web".into(),
-                notes: "Vue 3 + ElementPlus，包含客户看板、对账单、入库单页面".into(),
-            })?;
-            let p3 = inner.store.save_project(&ProjectInput {
-                id: None,
-                name: "WMS 仓储物流系统".into(),
-                aliases: vec!["WMS".into(), "仓储".into(), "盘点".into()],
-                path: "D:/work/wms-inventory-service".into(),
-                notes: "Java + PostgreSQL，盘点差异 SQL 在 mapper/InventoryCheckMapper.xml".into(),
-            })?;
-            let _ = inner.store.save_binding(&BindingInput {
-                id: None,
-                kind: "group".into(),
-                target_id: "demo-group-hd".into(),
-                target_name: "华东大区实施支持群".into(),
-                project_ids: vec![p1.id.clone(), p2.id.clone()],
-                hint: "本群客户使用 release/2.4 分支，回复尽量简洁方便实施转述".into(),
-                enabled: true,
-            });
-            let _ = inner.store.save_binding(&BindingInput {
-                id: None,
-                kind: "direct".into(),
-                target_id: "demo-user-wanglei".into(),
-                target_name: "王磊（实施）".into(),
-                project_ids: vec![p1.id.clone(), p2.id.clone()],
-                hint: "常排查订单结算与页面字段问题".into(),
-                enabled: true,
-            });
-            vec![p1, p2, p3]
-        } else {
-            inner.store.list_projects()?
-        };
-
-        let p_oms = projects.first().cloned();
-        let p_web = projects.get(1).cloned().or_else(|| p_oms.clone());
-        let p_wms = projects.get(2).cloned().or_else(|| p_oms.clone());
-
-        if let Some(p) = &p_oms {
-            if let Some(t1) = inner.store.insert_todo_if_new(&NewTodo {
-                msg_key: format!("demo:{}", Uuid::new_v4()),
-                msg_id: now,
-                cid: "demo-user-wanglei".into(),
-                conv_type: "single".into(),
-                conv_title: "王磊（实施）".into(),
-                sender_id: 1001,
-                sender_name: "王磊（实施）".into(),
-                title: "未选优惠券提交结算触发空指针异常".into(),
-                intent: "bug".into(),
-                project_path: p.path.clone(),
-                project_ids: vec![p.id.clone()],
-                routing_mode: "bound".into(),
-                images: Vec::new(),
-                routing_reason: format!("命中联系人「王磊（实施）」关联项目：{}", p.name),
-                content: "哥，华东客户反馈下单页面不选优惠券直接点结算会报 500，日志里是 NPE，帮忙看下这是不是 bug？".into(),
-                msg_time: now - 4 * 60 * 1000,
-                trigger: "direct".into(),
-                created_at: now - 4 * 60 * 1000,
-                custom_prompt: "重点关注 release/2.4 分支".into(),
-                context_summary: String::new(),
-            })? {
-                let _ = inner.store.append_task_message(
-                    &t1.id,
-                    &format!("demo:{}", Uuid::new_v4()),
-                    0,
-                    "我",
-                    true,
-                    "收到，是今天刚升的 2.4 环境吗？",
-                    now - 3 * 60 * 1000,
-                    true,
-                    false,
-                );
-                let _ = inner.store.append_task_message(
-                    &t1.id,
-                    &format!("demo:{}", Uuid::new_v4()),
-                    1001,
-                    "王磊（实施）",
-                    false,
-                    "对的，华东 2.4，复现必现。",
-                    now - 2 * 60 * 1000,
-                    true,
-                    false,
-                );
-                inner.store.finish_detection(
-                    &t1.id,
-                    "- **根因定位**：`PriceCalculator.java:84` 在 `applyCoupon()` 中未对 `order.getCoupon()` 做 null 判断，未选优惠券时直接调用 `getDiscountRate()` 触发空指针。\n- **影响范围**：仅影响 `release/2.4` 普通订单结算接口。",
-                    "确认是 Bug。结算计算里没判断优惠券为空，直接取了 coupon.getDiscountRate() 导致空指针（PriceCalculator.java 第 84 行）。我今天发个热修复补上判空。",
-                    None,
-                    &[ToolTraceEntry {
-                        tool: "git_grep".into(),
-                        project: p.name.clone(),
-                        args: "{\"ref\":\"release/2.4\",\"pattern\":\"getDiscountRate\"}".into(),
-                        result_summary: "命中 PriceCalculator.java:84".into(),
-                    }],
-                    3200,
-                )?;
-            }
-        }
-
-        if let (Some(pw), Some(po)) = (&p_web, &p_oms) {
-            if let Some(t2) = inner.store.insert_todo_if_new(&NewTodo {
-                msg_key: format!("demo:{}", Uuid::new_v4()),
-                msg_id: now + 1,
-                cid: "demo-group-hd".into(),
-                conv_type: "group".into(),
-                conv_title: "华东大区实施支持群".into(),
-                sender_id: 1002,
-                sender_name: "陈芳（实施）".into(),
-                title: "客户看板「核销滞留额」字段来源与业务含义".into(),
-                intent: "field".into(),
-                project_path: pw.path.clone(),
-                project_ids: vec![pw.id.clone(), po.id.clone()],
-                routing_mode: "bound".into(),
-                images: Vec::new(),
-                routing_reason: format!("跨项目联动定位：{} + {}", pw.name, po.name),
-                content: "@我 请教下客户看板里“核销滞留额”这个字段是从哪算出来的、具体有什么用？"
-                    .into(),
-                msg_time: now - 16 * 60 * 1000,
-                trigger: "mention".into(),
-                created_at: now - 16 * 60 * 1000,
-                custom_prompt: String::new(),
-                context_summary: String::new(),
-            })? {
-                inner.store.finish_detection(
-                    &t2.id,
-                    "- **前后端链路**：前端 `CustomerBoard.vue:156` 绑定 `pendingWriteOffAmt` → 后端 `ArSummaryService.java:211` 聚合计算。\n- **计算口径**：`SUM(invoice.tax_included_amt) - SUM(writeoff.confirmed_amt)`。",
-                    "「核销滞留额」对应后端 `pendingWriteOffAmt`，口径是【已开票金额 - 已核销回款金额】，用来给财务看还有多少已开票但尚未冲账的挂账余额。",
-                    None,
-                    &[ToolTraceEntry {
-                        tool: "search_code".into(),
-                        project: pw.name.clone(),
-                        args: "{\"pattern\":\"核销滞留额\"}".into(),
-                        result_summary: "命中 CustomerBoard.vue:156 (pendingWriteOffAmt)".into(),
-                    }],
-                    4100,
-                )?;
-            }
-        }
-
-        if let Some(p) = &p_wms {
-            if let Some(t3) = inner.store.insert_todo_if_new(&NewTodo {
-                msg_key: format!("demo:{}", Uuid::new_v4()),
-                msg_id: now + 2,
-                cid: "demo-user-zhaomin".into(),
-                conv_type: "single".into(),
-                conv_title: "赵敏（测试）".into(),
-                sender_id: 1003,
-                sender_name: "赵敏（测试）".into(),
-                title: "提取 WMS 仓库盘点差异统计 SQL".into(),
-                intent: "sql".into(),
-                project_path: p.path.clone(),
-                project_ids: vec![p.id.clone()],
-                routing_mode: "fallback".into(),
-                images: Vec::new(),
-                routing_reason: format!("该联系人未绑定 WMS，已触发全量项目兜底命中：{}", p.name),
-                content: "能不能把 WMS 仓库盘点差异统计的 SQL 发我一份？我要核对月底测试数据。"
-                    .into(),
-                msg_time: now - 32 * 60 * 1000,
-                trigger: "direct".into(),
-                created_at: now - 32 * 60 * 1000,
-                custom_prompt: String::new(),
-                context_summary: String::new(),
-            })? {
-                inner.store.finish_detection(
-                    &t3.id,
-                    "- **SQL 来源**：提取自 `mapper/InventoryCheckMapper.xml:74`，已将动态条件展开为可直接执行的标准 SQL。",
-                    "在 WMS 项目的 InventoryCheckMapper.xml 找到了盘点差异统计 SQL，直接替换月份参数就能跑：",
-                    Some("SELECT\n  w.warehouse_name,\n  i.sku_code,\n  c.book_qty,\n  c.actual_qty,\n  (c.actual_qty - c.book_qty) AS diff_qty\nFROM t_wms_inventory_check c\nJOIN t_wms_warehouse w ON w.id = c.warehouse_id\nJOIN t_wms_sku i ON i.id = c.sku_id\nWHERE c.check_month = '2026-12'\n  AND c.actual_qty <> c.book_qty\nORDER BY ABS(c.actual_qty - c.book_qty) DESC;"),
-                    &[ToolTraceEntry {
-                        tool: "search_sql".into(),
-                        project: p.name.clone(),
-                        args: "{\"pattern\":\"inventory_check\"}".into(),
-                        result_summary: "命中 mapper/InventoryCheckMapper.xml:74".into(),
-                    }],
-                    2900,
-                )?;
-            }
-        }
-
-        Ok(())
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationInfo>> {
@@ -1981,21 +1749,6 @@ fn append_project_compatible(
         return false;
     }
     true
-}
-
-/// 可被终止信号打断的等待，返回 false 表示等待期间收到终止请求。
-fn wait_cancellable(duration: std::time::Duration, cancel: &AtomicBool) -> bool {
-    let deadline = std::time::Instant::now() + duration;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return true;
-        }
-        std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(50)));
-    }
 }
 
 struct BindingTarget {

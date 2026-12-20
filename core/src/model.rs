@@ -30,9 +30,6 @@ pub struct Settings {
     /// 关闭窗口时最小化到系统托盘保持后台监听
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
-    /// 演示模式：不请求远程大模型，返回本地模拟分析结果
-    #[serde(default)]
-    pub demo_mode: bool,
 }
 
 fn default_true() -> bool {
@@ -51,7 +48,6 @@ impl Default for Settings {
             auto_merge_followups: true,
             filter_chitchat: true,
             minimize_to_tray: true,
-            demo_mode: false,
         }
     }
 }

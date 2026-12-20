@@ -308,12 +308,10 @@ export function SettingsModal() {
                 <div className="provider-section-label">当前模型服务</div>
                 <button type="button" className="selected">
                   <span className="provider-item-head">
-                    <span className={`provider-dot ${settings.demoMode ? 'accent' : keyReady ? 'ok' : 'warn'}`} />
+                    <span className={`provider-dot ${keyReady ? 'ok' : 'warn'}`} />
                     <strong>{activePreset.name}</strong>
                   </span>
-                  <small>
-                    {settings.demoMode ? `演示模式 · ${model.model || '未选择模型'}` : model.model || '未选择模型'}
-                  </small>
+                  <small>{model.model || '未选择模型'}</small>
                 </button>
 
                 <div className="preset-buttons">
@@ -585,17 +583,9 @@ export function SettingsModal() {
                   />
                 </div>
 
-                <div className="setting-toggle-row">
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                    <span style={{ fontWeight: 600 }}>本地演示模式</span>
-                    <InfoTip text="不消耗 API Token，使用本地规则模拟分诊与分析，便于调试界面与流程。" />
-                  </div>
-                  <Toggle checked={settings.demoMode} onChange={(v) => void saveSettings({ demoMode: v })} />
-                </div>
-
                 <div className="routing-banner" style={{ marginTop: 12 }}>
                   <span>
-                    数据外传提示：非演示模式下，AI 分诊会附带当前会话近 1 小时内最多 60 条非机器人聊天记录（含未
+                    数据外传提示：使用云端模型时，AI 分诊会附带当前会话近 1 小时内最多 60 条非机器人聊天记录（含未
                     @你的成员发言）作为上下文；代码分析阶段仅读取已授权项目目录内的非隐藏文件。
                   </span>
                 </div>
