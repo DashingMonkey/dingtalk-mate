@@ -1164,7 +1164,7 @@ impl AppStore {
     ) -> Result<Todo> {
         let id = Uuid::new_v4().to_string();
         let images_json = serde_json::to_string(images)?;
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO task_messages \
              (id, task_id, msg_key, sender_id, sender_name, is_mine, content, msg_time, auto_merged, images_json) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -1181,18 +1181,20 @@ impl AppStore {
                 images_json
             ],
         )?;
-        let now = now_ms();
-        if requeue {
-            self.conn.execute(
-                "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
-                 status_version = status_version + 1 WHERE id = ?1",
-                params![task_id, now],
-            )?;
-        } else {
-            self.conn.execute(
-                "UPDATE todos SET updated_at = ?2 WHERE id = ?1",
-                params![task_id, now],
-            )?;
+        if inserted > 0 {
+            let now = now_ms();
+            if requeue {
+                self.conn.execute(
+                    "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
+                     status_version = status_version + 1 WHERE id = ?1",
+                    params![task_id, now],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE todos SET updated_at = ?2 WHERE id = ?1",
+                    params![task_id, now],
+                )?;
+            }
         }
         self.require_todo(task_id)
     }
@@ -1646,12 +1648,17 @@ impl AppStore {
     }
 
     /// 还原已完成/已作废/已过滤任务：有分析结果的回到待回复（保留报告与草稿），
-    /// 尚无结果的回到待分析队列；同时撤销过滤时写入的 chitchat 意图。
+    /// 尚无结果且已有关联项目的回到待分析队列，未关联项目的置为 stopped 等待人工选择项目；
+    /// 同时撤销过滤时写入的 chitchat 意图。
     pub fn restore_todo(&self, id: &str) -> Result<Todo> {
         let now = now_ms();
         let changed = self.conn.execute(
             "UPDATE todos SET \
-               status = CASE WHEN length(trim(COALESCE(report_md, ''))) > 0 THEN 'reviewing' ELSE 'pending' END, \
+               status = CASE \
+                 WHEN length(trim(COALESCE(report_md, ''))) > 0 THEN 'reviewing' \
+                 WHEN (trim(COALESCE(project_ids_json, '')) IN ('', '[]')) AND trim(COALESCE(project_path, '')) = '' THEN 'stopped' \
+                 ELSE 'pending' \
+               END, \
                intent = CASE WHEN intent = 'chitchat' THEN 'general' ELSE intent END, \
                error = NULL, completed_at = NULL, updated_at = ?2, \
                status_version = status_version + 1 \
@@ -1664,14 +1671,17 @@ impl AppStore {
         self.require_todo(id)
     }
 
-    /// 重新检测：回到 pending，清空上一次结果与错误。
+    /// 重新检测：清空上一次结果与错误；若已关联项目则回到 pending，未关联项目则置为 stopped 避免空跑失败。
     pub fn recheck_todo(&self, id: &str) -> Result<Todo> {
+        let existing = self.require_todo(id)?;
+        let has_project = !existing.project_ids.is_empty() || !existing.project_path.trim().is_empty();
+        let next_status = if has_project { "pending" } else { "stopped" };
         let now = now_ms();
         self.conn.execute(
-            "UPDATE todos SET status = 'pending', error = NULL, report_md = NULL, reply_draft = NULL, \
+            "UPDATE todos SET status = ?3, error = NULL, report_md = NULL, reply_draft = NULL, \
              sql_snippet = NULL, tool_trace_json = '[]', dsh_duration_ms = NULL, copied_at = NULL, \
              completed_at = NULL, updated_at = ?2, status_version = status_version + 1 WHERE id = ?1",
-            params![id, now],
+            params![id, now, next_status],
         )?;
         self.require_todo(id)
     }
@@ -2916,5 +2926,67 @@ mod tests {
             0,
             "删除任务时应同步清理对应 detection_runs，避免残留孤儿计数"
         );
+    }
+
+    #[test]
+    fn duplicate_append_does_not_requeue_and_empty_project_stays_stopped() {
+        let (_dir, store) = open_temp();
+        let todo = store
+            .insert_todo_with_first_message(
+                &NewTodo {
+                    msg_key: "cid_dup:1".into(),
+                    msg_id: 1,
+                    cid: "cid_dup".into(),
+                    conv_type: "single".into(),
+                    conv_title: "用户".into(),
+                    sender_id: 42,
+                    sender_name: "用户".into(),
+                    title: "无项目任务".into(),
+                    intent: "general".into(),
+                    project_path: String::new(),
+                    project_ids: vec![],
+                    routing_mode: "unassigned".into(),
+                    routing_reason: String::new(),
+                    content: "帮我看下".into(),
+                    images: vec![],
+                    msg_time: 10_000,
+                    trigger: "direct".into(),
+                    created_at: 10_000,
+                    custom_prompt: String::new(),
+                    context_summary: String::new(),
+                },
+                "帮我看下",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        // 先置为 reviewing，再重复追加已存在的 msg_key（requeue=true），不应把状态重回 pending
+        let reviewing = store
+            .finish_detection(&todo.id, "report", "draft", None, &[], 10)
+            .unwrap();
+        assert_eq!(reviewing.status, "reviewing");
+        let after_dup = store
+            .append_task_message_with_images(
+                &todo.id,
+                "cid_dup:1",
+                42,
+                "用户",
+                false,
+                "帮我看下",
+                10_000,
+                true,
+                true,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(after_dup.status, "reviewing", "重复消息未插入时不应重入队");
+
+        // 无关联项目时 recheck / restore（无报告）应停在 stopped 而非进入 pending 导致空跑失败
+        let rechecked = store.recheck_todo(&todo.id).unwrap();
+        assert_eq!(rechecked.status, "stopped");
+        let ignored = store.ignore_todo(&todo.id, None).unwrap();
+        assert_eq!(ignored.status, "ignored");
+        let restored = store.restore_todo(&todo.id).unwrap();
+        assert_eq!(restored.status, "stopped");
     }
 }

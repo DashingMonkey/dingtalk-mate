@@ -184,6 +184,7 @@ pub struct Snapshot {
     conv_by_id: HashMap<String, Conversation>,
     tables: Vec<String>,
     images_by_mid: HashMap<i64, Vec<CachedImage>>,
+    allowed_image_roots: Vec<PathBuf>,
 }
 
 fn media_key_from_url(url: &str) -> Option<String> {
@@ -234,22 +235,47 @@ fn load_cached_images(conn: &Connection) -> HashMap<i64, Vec<CachedImage>> {
     map
 }
 
-fn select_image_paths(rows: &[CachedImage], content_type: i64, content: &Value) -> Vec<String> {
+fn is_allowed_image_path(path: &str, allowed_roots: &[PathBuf]) -> Option<(PathBuf, u64)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(trimmed).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let canon = fs::canonicalize(trimmed).ok()?;
+    if !allowed_roots.is_empty() && !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return None;
+    }
+    Some((canon, meta.len()))
+}
+
+fn select_image_paths(
+    rows: &[CachedImage],
+    content_type: i64,
+    content: &Value,
+    allowed_roots: &[PathBuf],
+) -> Vec<String> {
     let content_str = content.to_string();
     let choose = |require_match: bool| {
-        let mut best: HashMap<&str, (usize, &str, u64)> = HashMap::new();
+        let mut best: HashMap<&str, (usize, String, u64)> = HashMap::new();
         for row in rows {
             let pos = content_str.find(&row.media_key);
             if require_match && pos.is_none() {
                 continue;
             }
-            let meta = match fs::metadata(&row.local_path) {
-                Ok(m) if m.is_file() && m.len() > 0 => m,
-                _ => continue,
+            let Some((canon, file_len)) = is_allowed_image_path(&row.local_path, allowed_roots)
+            else {
+                continue;
             };
             // 同一张图优先取文件字节数更大的缓存版本。
-            let bytes = meta.len().max((row.size.max(0) as u64).saturating_mul(1024));
-            let entry = (pos.unwrap_or(usize::MAX), row.local_path.as_str(), bytes);
+            let bytes = file_len.max((row.size.max(0) as u64).saturating_mul(1024));
+            let entry = (
+                pos.unwrap_or(usize::MAX),
+                canon.to_string_lossy().to_string(),
+                bytes,
+            );
             match best.get(row.media_key.as_str()) {
                 Some(existing) if existing.2 >= entry.2 => {}
                 _ => {
@@ -259,7 +285,7 @@ fn select_image_paths(rows: &[CachedImage], content_type: i64, content: &Value) 
         }
         let mut picked: Vec<(usize, String)> = best
             .into_values()
-            .map(|(pos, path, _)| (pos, path.to_string()))
+            .map(|(pos, path, _)| (pos, path))
             .collect();
         picked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         picked
@@ -271,9 +297,8 @@ fn select_image_paths(rows: &[CachedImage], content_type: i64, content: &Value) 
     }
     if matched.is_empty() && content_type == 2 {
         if let Some(blurred) = content.get("blurredPath").and_then(|v| v.as_str()) {
-            let path = blurred.trim();
-            if !path.is_empty() && fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
-                matched.push((0, path.to_string()));
+            if let Some((canon, _)) = is_allowed_image_path(blurred, allowed_roots) {
+                matched.push((0, canon.to_string_lossy().to_string()));
             }
         }
     }
@@ -556,6 +581,19 @@ fn extract_quote_mid(content_type: i64, content: &Value, att_raw: &str) -> Optio
 
 impl Snapshot {
     pub fn open(path: &Path, my_uid: i64) -> Result<Self> {
+        Self::open_with_image_roots(path, my_uid, Vec::new())
+    }
+
+    /// 打开只读快照并限定消息图片（含 `blurredPath` 与 `im_image_info.local_path`）的允许根目录。
+    pub fn open_with_image_roots(
+        path: &Path,
+        my_uid: i64,
+        allowed_image_roots: Vec<PathBuf>,
+    ) -> Result<Self> {
+        let allowed_image_roots: Vec<PathBuf> = allowed_image_roots
+            .into_iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect();
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -691,6 +729,7 @@ impl Snapshot {
             conv_by_id,
             tables,
             images_by_mid,
+            allowed_image_roots,
         })
     }
 
@@ -842,6 +881,7 @@ impl Snapshot {
     }
 
     /// 按会话取 `[since_ms, until_ms]` 内的最近 `limit` 条消息（时间升序），用于给分诊提供上下文。
+    /// `limit > 0` 时下推 SQL `ORDER BY createdAt DESC LIMIT ?4`，避免高活跃大群全量解析后再截断。
     pub fn conversation_history(
         &self,
         cid: &str,
@@ -851,29 +891,56 @@ impl Snapshot {
     ) -> Result<Vec<ParsedMessage>> {
         let mut out: Vec<ParsedMessage> = Vec::new();
         for table in &self.tables {
-            let sql = format!(
-                "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
-                 FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
-                 ORDER BY createdAt ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![cid, since_ms, until_ms], |row| {
-                Ok((
-                    val_i64(&row.get_ref(0)?),
-                    val_string(&row.get_ref(1)?),
-                    val_i64(&row.get_ref(2)?),
-                    val_i64(&row.get_ref(3)?),
-                    val_i64(&row.get_ref(4)?),
-                    val_string(&row.get_ref(5)?),
-                    val_string(&row.get_ref(6)?),
-                    val_string(&row.get_ref(7)?),
-                    val_i64(&row.get_ref(8)?),
-                ))
-            })?;
-            for row in rows.flatten() {
-                out.push(self.parse_message(
-                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
-                ));
+            if limit > 0 {
+                let sql = format!(
+                    "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
+                     FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
+                     ORDER BY createdAt DESC LIMIT ?4"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![cid, since_ms, until_ms, limit as i64], |row| {
+                    Ok((
+                        val_i64(&row.get_ref(0)?),
+                        val_string(&row.get_ref(1)?),
+                        val_i64(&row.get_ref(2)?),
+                        val_i64(&row.get_ref(3)?),
+                        val_i64(&row.get_ref(4)?),
+                        val_string(&row.get_ref(5)?),
+                        val_string(&row.get_ref(6)?),
+                        val_string(&row.get_ref(7)?),
+                        val_i64(&row.get_ref(8)?),
+                    ))
+                })?;
+                for row in rows.flatten() {
+                    out.push(self.parse_message(
+                        row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+                    ));
+                }
+            } else {
+                let sql = format!(
+                    "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
+                     FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
+                     ORDER BY createdAt ASC"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![cid, since_ms, until_ms], |row| {
+                    Ok((
+                        val_i64(&row.get_ref(0)?),
+                        val_string(&row.get_ref(1)?),
+                        val_i64(&row.get_ref(2)?),
+                        val_i64(&row.get_ref(3)?),
+                        val_i64(&row.get_ref(4)?),
+                        val_string(&row.get_ref(5)?),
+                        val_string(&row.get_ref(6)?),
+                        val_string(&row.get_ref(7)?),
+                        val_i64(&row.get_ref(8)?),
+                    ))
+                })?;
+                for row in rows.flatten() {
+                    out.push(self.parse_message(
+                        row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+                    ));
+                }
             }
         }
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.mid.cmp(&b.mid)));
@@ -1010,7 +1077,7 @@ impl Snapshot {
         let images = self
             .images_by_mid
             .get(&mid)
-            .map(|rows| select_image_paths(rows, content_type, &content))
+            .map(|rows| select_image_paths(rows, content_type, &content, &self.allowed_image_roots))
             .unwrap_or_default();
 
         ParsedMessage {
@@ -1226,16 +1293,6 @@ pub struct SnapshotConvActivity {
     pub last_message_at: i64,
 }
 
-/// 供测试与诊断使用：把一段 JSON 文本中的附件名等交给解析逻辑。
-#[allow(dead_code)]
-fn _dedupe(names: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    names
-        .into_iter()
-        .filter(|n| seen.insert(n.clone()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1305,17 +1362,35 @@ mod tests {
             }],
             "contentType": 3100
         });
-        let picked = select_image_paths(&rows, 3100, &content);
-        assert_eq!(picked, vec![large.to_string_lossy().to_string()]);
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let picked = select_image_paths(&rows, 3100, &content, &[root]);
+        assert_eq!(
+            picked,
+            vec![fs::canonicalize(&large).unwrap().to_string_lossy().to_string()]
+        );
     }
 
     #[test]
-    fn select_image_paths_falls_back_to_blurred_path_for_image_message() {
-        let dir = tempfile::tempdir().unwrap();
-        let blurred = dir.path().join("blurred.webp");
-        fs::write(&blurred, b"123").unwrap();
-        let content = serde_json::json!({ "blurredPath": blurred.to_string_lossy(), "contentType": 2 });
-        let picked = select_image_paths(&[], 2, &content);
-        assert_eq!(picked, vec![blurred.to_string_lossy().to_string()]);
+    fn select_image_paths_falls_back_to_blurred_path_within_allowed_roots_only() {
+        let allowed_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let inside_img = allowed_dir.path().join("blurred.webp");
+        let outside_img = outside_dir.path().join("secret.png");
+        fs::write(&inside_img, b"123").unwrap();
+        fs::write(&outside_img, b"456").unwrap();
+        let root = fs::canonicalize(allowed_dir.path()).unwrap();
+
+        let ok_content =
+            serde_json::json!({ "blurredPath": inside_img.to_string_lossy(), "contentType": 2 });
+        let picked = select_image_paths(&[], 2, &ok_content, std::slice::from_ref(&root));
+        assert_eq!(
+            picked,
+            vec![fs::canonicalize(&inside_img).unwrap().to_string_lossy().to_string()]
+        );
+
+        let evil_content =
+            serde_json::json!({ "blurredPath": outside_img.to_string_lossy(), "contentType": 2 });
+        let blocked = select_image_paths(&[], 2, &evil_content, &[root]);
+        assert!(blocked.is_empty(), "目录边界外的 blurredPath 必须被拒绝");
     }
 }

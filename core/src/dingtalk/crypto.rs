@@ -224,6 +224,7 @@ pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
     let mut writer = BufWriter::with_capacity(1 << 20, output);
     writer.write_all(&header)?;
 
+    let header_salt = &header[16..24];
     let (mut s0, mut s1) = wal_checksum(&header[..24], big_endian, 0, 0);
     let cipher = aes::Aes128::new(GenericArray::from_slice(key));
     let mut frame_header = [0u8; WAL_FRAME_HEADER_SIZE];
@@ -233,6 +234,11 @@ pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
     loop {
         if reader.read_exact(&mut frame_header).is_err() {
             break; // EOF 或截断的帧头
+        }
+        // SQLite WAL 规范：checkpoint 重启 WAL 但未截断文件时，尾部旧帧 salt 与 WAL 头不一致，
+        // 遇到首帧不匹配即视为有效帧末尾，防止把过期页纳入校验和链回放。
+        if &frame_header[8..16] != header_salt {
+            break;
         }
         if let Err(e) = reader.read_exact(&mut page) {
             // 拷贝时正在写入的不完整帧，忽略
@@ -342,5 +348,41 @@ mod tests {
         let err = decrypt_wal(&wal_src, &out, &[0u8; 16]).unwrap_err();
         assert!(err.to_string().contains("非法的 WAL 页大小"));
         assert!(!out.exists(), "非法页大小不应创建输出文件");
+    }
+
+    #[test]
+    fn decrypt_wal_stops_at_mismatched_salt_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_src = dir.path().join("wal-src");
+        let wal_out = dir.path().join("wal-out");
+        let page_size = 512usize;
+        let mut raw = Vec::new();
+        let mut header = [0u8; WAL_HEADER_SIZE];
+        header[..4].copy_from_slice(&0x377F_0682u32.to_be_bytes());
+        header[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+        header[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        raw.extend_from_slice(&header);
+
+        // 第 1 帧：salt 匹配，应正常输出
+        let mut f1 = [0u8; WAL_FRAME_HEADER_SIZE];
+        f1[0..4].copy_from_slice(&1u32.to_be_bytes());
+        f1[8..16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        raw.extend_from_slice(&f1);
+        raw.extend_from_slice(&vec![0x11u8; page_size]);
+
+        // 第 2 帧：旧 checkpoint 残留帧，salt 不匹配，应立即停止
+        let mut f2 = [0u8; WAL_FRAME_HEADER_SIZE];
+        f2[0..4].copy_from_slice(&2u32.to_be_bytes());
+        f2[8..16].copy_from_slice(&[9, 9, 9, 9, 9, 9, 9, 9]);
+        raw.extend_from_slice(&f2);
+        raw.extend_from_slice(&vec![0x22u8; page_size]);
+
+        fs::write(&wal_src, &raw).unwrap();
+        let frames = decrypt_wal(&wal_src, &wal_out, &[0u8; 16]).unwrap();
+        assert_eq!(frames, 1, "遇到 salt 不匹配的残留旧帧应立刻停止");
+        assert_eq!(
+            fs::metadata(&wal_out).unwrap().len() as usize,
+            WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + page_size
+        );
     }
 }

@@ -441,16 +441,32 @@ pub fn is_closing_remark(text: &str) -> bool {
     ASCII_CLOSING.iter().any(|w| contains_ascii_word(&lower, w))
 }
 
+/// 项目名/别名关键词匹配：
+/// - 纯 ASCII 关键词（如 `oa`、`ui`、`ai`、`go`、`bi`、`oms`）要求词边界匹配，避免误命中 `load`/`build`/`email`/`mobile`；
+/// - 含中文或非 ASCII 字符的关键词直接做忽略大小写子串匹配。
+pub fn matches_project_keyword(text: &str, keyword: &str) -> bool {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return false;
+    }
+    let lower_text = text.to_lowercase();
+    let lower_kw = kw.to_lowercase();
+    if lower_kw.is_ascii() {
+        contains_ascii_word(&lower_text, &lower_kw)
+    } else {
+        lower_text.contains(&lower_kw)
+    }
+}
+
 fn mentions_other_project(text: &str, existing_project_ids: &[String], projects: &[Project]) -> bool {
-    let lower = text.to_lowercase();
     for p in projects {
         if existing_project_ids.contains(&p.id) {
             continue;
         }
-        if lower.contains(&p.name.to_lowercase())
+        if matches_project_keyword(text, &p.name)
             || p.aliases
                 .iter()
-                .any(|a| !a.is_empty() && lower.contains(&a.to_lowercase()))
+                .any(|a| matches_project_keyword(text, a))
         {
             return true;
         }
@@ -837,5 +853,16 @@ mod tests {
             &[proj_other],
             125_000
         ));
+    }
+
+    #[test]
+    fn matches_project_keyword_enforces_ascii_word_boundaries() {
+        assert!(!matches_project_keyword("页面 load 失败了", "oa"));
+        assert!(!matches_project_keyword("jenkins build 报错", "ui"));
+        assert!(!matches_project_keyword("发一下 email 通知", "ai"));
+        assert!(!matches_project_keyword("mobile 端样式不对", "bi"));
+        assert!(matches_project_keyword("OA审批流报错", "oa"));
+        assert!(matches_project_keyword("OMS 接口 500", "oms"));
+        assert!(matches_project_keyword("请看下订单中心日志", "订单中心"));
     }
 }

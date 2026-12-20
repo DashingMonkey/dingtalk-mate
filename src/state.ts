@@ -143,6 +143,7 @@ const DEFAULT_MODEL: ModelInfo = {
   maxRounds: 48,
   timeoutSecs: 120,
   hasKey: false,
+  requiresKey: true,
 };
 
 let loadSeq = 0;

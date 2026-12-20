@@ -65,8 +65,11 @@ pub struct Redactor {
     conv_map: HashMap<String, String>,
     project_name_map: HashMap<String, String>,
     project_path_map: HashMap<String, String>,
-    /// 按原文本长度倒序排列，避免短名字把长名字截断替换。
+    /// 按原文本长度倒序 + 字典序稳定排列，避免短名字把长名字截断替换且保证确定性。
     replacements: Vec<(String, String)>,
+    replacement_map: HashMap<String, String>,
+    /// 单遍多模式正则：绝不对已替换出的占位符做二次扫描。
+    replacement_re: Option<Regex>,
     person_seq: usize,
     group_seq: usize,
     project_seq: usize,
@@ -82,6 +85,8 @@ impl Redactor {
             project_name_map: HashMap::new(),
             project_path_map: HashMap::new(),
             replacements: Vec::new(),
+            replacement_map: HashMap::new(),
+            replacement_re: None,
             person_seq: 0,
             group_seq: 0,
             project_seq: 0,
@@ -238,8 +243,26 @@ impl Redactor {
             }
         }
         let mut list: Vec<(String, String)> = pairs.into_iter().collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.0.chars().count()));
+        list.sort_by(|a, b| {
+            b.0.chars()
+                .count()
+                .cmp(&a.0.chars().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let replacement_map: HashMap<String, String> = list.iter().cloned().collect();
+        let replacement_re = if list.is_empty() {
+            None
+        } else {
+            let pattern = list
+                .iter()
+                .map(|(k, _)| regex::escape(k))
+                .collect::<Vec<_>>()
+                .join("|");
+            Regex::new(&pattern).ok()
+        };
         self.replacements = list;
+        self.replacement_map = replacement_map;
+        self.replacement_re = replacement_re;
     }
 
     pub fn person_label(&self, raw_name: &str, is_mine: bool) -> String {
@@ -288,13 +311,41 @@ impl Redactor {
         if !self.enabled || raw.is_empty() {
             return raw.to_string();
         }
-        let mut out = raw.to_string();
-        for (from, to) in &self.replacements {
-            if out.contains(from.as_str()) {
-                out = out.replace(from.as_str(), to.as_str());
+        let replaced = if let Some(re) = &self.replacement_re {
+            re.replace_all(raw, |caps: &regex::Captures<'_>| {
+                let m = &caps[0];
+                self.replacement_map
+                    .get(m)
+                    .map(String::as_str)
+                    .unwrap_or(m)
+                    .to_string()
+            })
+            .into_owned()
+        } else if !self.replacements.is_empty() {
+            // 兜底：若词表过大导致正则超限，使用单遍最长前缀扫描，同样不做二次替换
+            let mut out = String::with_capacity(raw.len());
+            let mut idx = 0usize;
+            while idx < raw.len() {
+                let rest = &raw[idx..];
+                if let Some((from, to)) = self
+                    .replacements
+                    .iter()
+                    .find(|(from, _)| rest.starts_with(from.as_str()))
+                {
+                    out.push_str(to);
+                    idx += from.len();
+                } else if let Some(ch) = rest.chars().next() {
+                    out.push(ch);
+                    idx += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
-        }
-        scrub_secrets_and_pii(&out)
+            out
+        } else {
+            raw.to_string()
+        };
+        scrub_secrets_and_pii(&replaced)
     }
 }
 
@@ -897,7 +948,7 @@ fn render_triage_block(
             todo_tag_by_id
                 .get(tid)
                 .cloned()
-                .unwrap_or_else(|| format!("#{}", &tid[..tid.len().min(8)]))
+                .unwrap_or_else(|| format!("#{}", tid.chars().take(8).collect::<String>()))
         })
         .unwrap_or_default();
 
@@ -1312,6 +1363,28 @@ mod tests {
         assert!(masked.contains("<SECRET>"));
         // redact_projects = false 时保留项目名
         assert_eq!(r.project_label("订单中心"), "订单中心");
+    }
+
+    #[test]
+    fn redactor_single_pass_does_not_corrupt_generated_placeholders() {
+        let projects = vec![Project {
+            id: "p1".into(),
+            name: "核心系统".into(),
+            aliases: vec!["PROJECT".into()],
+            path: "/Users/dev/work/core".into(),
+            notes: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        }];
+        let mut r = Redactor::new(true, true);
+        r.register_projects(&projects);
+        // 故意注册含 "用户" 的名称，验证单遍替换不会二次破坏先生成的「用户A」或「<PROJECT_1>」
+        r.register_person("张三");
+        r.register_person("用户");
+        r.finalize();
+
+        let out = r.text("张三在 /Users/dev/work/core 排查问题");
+        assert_eq!(out, "用户A在 <PROJECT_1> 排查问题");
     }
 
     #[test]

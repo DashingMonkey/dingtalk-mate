@@ -129,6 +129,28 @@ pub fn normalize_base_url(raw: &str) -> String {
     url
 }
 
+/// 严格按 URL host 判断是否为本机回环地址（localhost / 127.x.x.x / [::1]），
+/// 避免 `localhost.evil.com` 子串绕过并兼容 IPv6 回环地址。
+pub fn is_loopback_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 impl ModelSettings {
     pub fn sanitized(mut self) -> Self {
         self.preset_id = self.preset_id.trim().to_lowercase();
@@ -146,7 +168,7 @@ impl ModelSettings {
                 "volcengine" => url_lower.contains("volces.com"),
                 "gemini" => url_lower.contains("generativelanguage.googleapis.com"),
                 "openai" => url_lower.contains("api.openai.com"),
-                "ollama" => url_lower.contains("127.0.0.1") || url_lower.contains("localhost"),
+                "ollama" => is_loopback_base_url(&self.base_url),
                 _ => true,
             };
             if !domain_matches {
@@ -175,6 +197,8 @@ pub struct ModelInfo {
     pub max_rounds: u32,
     pub timeout_secs: u64,
     pub has_key: bool,
+    /// 当前配置的 API 地址是否要求提供 API Key（与后端就绪校验完全同源）
+    pub requires_key: bool,
 }
 
 impl ModelInfo {
@@ -187,6 +211,7 @@ impl ModelInfo {
             max_rounds: settings.max_rounds,
             timeout_secs: settings.timeout_secs,
             has_key,
+            requires_key: !is_loopback_base_url(&settings.base_url),
         }
     }
 }
@@ -608,4 +633,19 @@ pub struct AuditExportResult {
 pub struct AuditStats {
     pub triage_log_count: i64,
     pub detection_run_count: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_base_url_handles_ipv6_and_blocks_evil_subdomains() {
+        assert!(is_loopback_base_url("http://localhost:11434/v1"));
+        assert!(is_loopback_base_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_base_url("http://[::1]:11434/v1"));
+        assert!(!is_loopback_base_url("http://localhost.evil.com/v1"));
+        assert!(!is_loopback_base_url("https://api.example.com/127.0.0.1"));
+        assert!(!is_loopback_base_url(""));
+    }
 }

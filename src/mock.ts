@@ -17,6 +17,7 @@ import type {
   Todo,
 } from '../shared/api';
 import type { RpcMethod } from '../shared/methods';
+import { isLoopbackBaseUrl } from './lib';
 
 const now = Date.now();
 
@@ -141,7 +142,7 @@ const state: Bootstrap = {
       sqlSnippet: null,
       toolTrace: [
         {
-          tool: 'search_text',
+          tool: 'search_code',
           project: 'OMS 订单履约中台',
           args: 'query="couponDiscount" path="src/main/java/com/oms/refund"',
           resultSummary: '命中 3 处引用',
@@ -334,6 +335,7 @@ ORDER BY total_received DESC;`,
     maxRounds: 48,
     timeoutSecs: 120,
     hasKey: true,
+    requiresKey: true,
   },
   cursorMs: now - 180_000,
   appVersion: '0.3.0-preview',
@@ -347,12 +349,17 @@ function bindingTargetForTodo(todo: Todo) {
   if (todo.convType === 'single') {
     const sender = String(todo.senderId);
     const matchIds = [todo.cid];
-    if (todo.senderId > 0) matchIds.push(sender);
-    const other = todo.cid.split(':').pop();
-    if (other && !matchIds.includes(other)) matchIds.push(other);
+    if (todo.senderId > 0) {
+      matchIds.push(sender);
+    } else if (todo.cid.includes(':')) {
+      const [a, b] = todo.cid.split(':');
+      const me = state.settings.uid.trim();
+      const other = me && b === me ? a : b;
+      if (other && !matchIds.includes(other)) matchIds.push(other);
+    }
     return {
       kind: 'direct' as const,
-      primaryId: todo.senderId > 0 ? sender : todo.cid,
+      primaryId: todo.senderId > 0 ? sender : (matchIds[1] ?? todo.cid),
       name: todo.senderName || todo.convTitle,
       matchIds,
     };
@@ -543,12 +550,33 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       }
       return clone(todo) as T;
     }
+    case 'todo.restore': {
+      const todo = state.todos.find((t) => t.id === p.id);
+      if (todo && ['done', 'voided', 'ignored'].includes(todo.status)) {
+        const hasReport = Boolean(todo.reportMd?.trim());
+        const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
+        todo.status = hasReport ? 'reviewing' : hasProject ? 'pending' : 'stopped';
+        if (todo.intent === 'chitchat') todo.intent = 'general';
+        todo.error = null;
+        todo.completedAt = null;
+        todo.updatedAt = Date.now();
+      }
+      return clone(todo) as T;
+    }
     case 'todo.recheck':
     case 'todo.reopen': {
       const todo = state.todos.find((t) => t.id === p.id);
       if (todo) {
-        todo.status = 'reviewing';
+        const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
+        todo.status = hasProject ? 'pending' : 'stopped';
         todo.error = null;
+        todo.reportMd = null;
+        todo.replyDraft = null;
+        todo.sqlSnippet = null;
+        todo.toolTrace = [];
+        todo.durationMs = null;
+        todo.copiedAt = null;
+        todo.completedAt = null;
         todo.updatedAt = Date.now();
       }
       return clone(todo) as T;
@@ -639,6 +667,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         maxRounds: 48,
         timeoutSecs: input.timeoutSecs,
         hasKey: input.clearKey ? false : Boolean(input.apiKey) || state.model.hasKey,
+        requiresKey: !isLoopbackBaseUrl(input.baseUrl),
       };
       state.model = next;
       return clone(next) as T;

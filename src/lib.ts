@@ -1,5 +1,20 @@
 import type { Accent, TaskIntent, ThinkingMode, Todo, TodoStatus, Trigger } from '../shared/api';
 
+/** 与后端 model::is_loopback_base_url 同源：严格按 URL host 判定回环地址（localhost / 127.x / [::1]）。 */
+export function isLoopbackBaseUrl(raw?: string | null): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return false;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    const bare = host.replace(/^\[|\]$/g, '');
+    if (bare === 'localhost' || bare === '::1') return true;
+    const parts = bare.split('.');
+    return parts.length === 4 && parts[0] === '127' && parts.every((p) => /^\d+$/.test(p) && Number(p) <= 255);
+  } catch {
+    return false;
+  }
+}
+
 export interface ProviderPreset {
   id: string;
   name: string;

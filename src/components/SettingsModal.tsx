@@ -19,7 +19,14 @@ import {
   X,
 } from 'lucide-react';
 import { isTauriRuntime, rpc } from '../bridge';
-import { ACCENT_THEMES, PROVIDER_PRESETS, THINKING_OPTIONS, formatRelativeTime, presetById } from '../lib';
+import {
+  ACCENT_THEMES,
+  PROVIDER_PRESETS,
+  THINKING_OPTIONS,
+  formatRelativeTime,
+  isLoopbackBaseUrl,
+  presetById,
+} from '../lib';
 import { useApp } from '../state';
 import type {
   AuditStats,
@@ -156,7 +163,7 @@ export function SettingsModal() {
 
   const activePreset = presetById(presetId);
   const endpointPreview = chatEndpointPreview(baseUrl);
-  const keyReady = Boolean(model.hasKey) || !activePreset.needsKey;
+  const keyReady = Boolean(model.hasKey) || isLoopbackBaseUrl(baseUrl);
 
   const remoteCtxMap = useMemo(() => new Map(remoteModels.map((m) => [m.id, m.contextTokens])), [remoteModels]);
 

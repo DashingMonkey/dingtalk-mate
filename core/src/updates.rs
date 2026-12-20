@@ -38,6 +38,10 @@ struct ReleaseMetadata {
 struct GithubRelease {
     tag_name: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     assets: Vec<GithubAsset>,
@@ -293,6 +297,9 @@ fn check_updates_with_policy(
             };
             (meta.version, meta.notes, asset.url.clone())
         } else if let Ok(release) = serde_json::from_slice::<GithubRelease>(&body) {
+            if release.draft || release.prerelease {
+                return Ok(json!({ "state": "current" }));
+            }
             let version = normalize_tag(&release.tag_name).to_string();
             if !semver_re().is_match(&version) {
                 return Err(CoreError::msg("更新元数据格式无效。"));
@@ -591,5 +598,22 @@ mod tests {
         let res = check_updates_with_policy(Some(&url), "1.1.0", "win32", "x64", true).unwrap();
         assert_eq!(res["state"], json!("available"));
         assert_eq!(res["notes"].as_str().unwrap().chars().count(), 8_000);
+    }
+
+    #[test]
+    fn skips_draft_and_prerelease_github_releases() {
+        for flag in ["draft", "prerelease"] {
+            let mut obj = json!({
+                "tag_name": "v0.9.0",
+                "assets": [{
+                    "name": "DingTalkMate-0.9.0-win-x64.exe",
+                    "browser_download_url": "https://example.com/DingTalkMate-0.9.0-win-x64.exe"
+                }]
+            });
+            obj[flag] = json!(true);
+            let url = spawn_once("200 OK", "", serde_json::to_vec(&obj).unwrap());
+            let res = check_updates_with_policy(Some(&url), "0.3.0", "win32", "x64", true).unwrap();
+            assert_eq!(res, json!({ "state": "current" }));
+        }
     }
 }

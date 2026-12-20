@@ -72,6 +72,7 @@ export interface ModelInfo {
   maxRounds: number;
   timeoutSecs: number;
   hasKey: boolean;
+  requiresKey?: boolean;
 }
 
 export interface ModelSaveInput {

@@ -1,6 +1,6 @@
 import { ChevronDown, Copy, Minus, RefreshCw, Settings2, Square, X } from 'lucide-react';
 import { isTauriRuntime, rpc, type DesktopPlatform } from '../bridge';
-import { presetById } from '../lib';
+import { isLoopbackBaseUrl, presetById } from '../lib';
 import { useApp } from '../state';
 import { BrandLogo } from './BrandLogo';
 
@@ -23,7 +23,8 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const isMac = platform === 'darwin';
   const showBrand = !isMac;
   const showWinControls = inTauri && !isMac;
-  const engineReady = !preset.needsKey || model.hasKey;
+  const requiresKey = model.requiresKey ?? !isLoopbackBaseUrl(model.baseUrl);
+  const engineReady = Boolean(model.baseUrl.trim() && model.model.trim()) && (!requiresKey || model.hasKey);
 
   const engineLabel = `${preset.name} · ${model.model || '未选择模型'}`;
   const engineTitle = `${preset.name} · ${model.model || '未选择模型'}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;

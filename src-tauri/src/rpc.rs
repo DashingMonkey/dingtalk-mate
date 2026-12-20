@@ -108,6 +108,18 @@ fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .ok_or_else(|| "主窗口不存在".to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn normalize_windows_explorer_path(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(stripped);
+    }
+    path.to_path_buf()
+}
+
 fn open_path(path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
     if !p.exists() {
@@ -121,7 +133,10 @@ fn open_path(path: &str) -> Result<(), String> {
         return Err(format!("只允许打开文件夹目录：{path}"));
     }
     #[cfg(target_os = "windows")]
-    let spawned = std::process::Command::new("explorer").arg(&canon).spawn();
+    let spawned = {
+        let target = normalize_windows_explorer_path(&canon);
+        std::process::Command::new("explorer").arg(&target).spawn()
+    };
     #[cfg(target_os = "macos")]
     let spawned = std::process::Command::new("open").arg(&canon).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

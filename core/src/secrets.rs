@@ -15,7 +15,7 @@ use aes_gcm::{
     aead::{Aead, OsRng, rand_core::RngCore},
 };
 use base64::Engine as _;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::error::{CoreError, Result};
 
@@ -40,17 +40,15 @@ impl SecretVault {
         self.dir.join("entries.json")
     }
 
-    fn load_existing_key(&self) -> Result<Option<[u8; 32]>> {
+    fn load_existing_key(&self) -> Result<KeyLoad> {
         let wrapped = match fs::read(self.key_path()) {
             Ok(data) => data,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(KeyLoad::Missing),
             Err(err) => return Err(CoreError::msg(format!("读取凭据主密钥失败：{err}"))),
         };
         match unwrap_master_key(&wrapped)? {
-            Some(key) => Ok(Some(key)),
-            None => Err(CoreError::msg(
-                "解封凭据主密钥失败（可能切换了系统用户或密钥文件异常）；已保留原密钥文件未覆写，请重新保存 API Key",
-            )),
+            Some(key) => Ok(KeyLoad::Ok(Zeroizing::new(key))),
+            None => Ok(KeyLoad::Corrupted),
         }
     }
 
@@ -64,18 +62,18 @@ impl SecretVault {
         let _ = fs::rename(&key_path, backup);
     }
 
-    fn load_or_create_key_for_write(&self) -> Result<[u8; 32]> {
-        match self.load_existing_key() {
-            Ok(Some(key)) => return Ok(key),
-            Ok(None) => {}
-            Err(_) => {
-                // 明确写入新凭据且旧主密钥不可解封时，先备份旧密钥文件再重建，避免静默销毁
+    fn load_or_create_key_for_write(&self) -> Result<Zeroizing<[u8; 32]>> {
+        match self.load_existing_key()? {
+            KeyLoad::Ok(key) => return Ok(key),
+            KeyLoad::Missing => {}
+            KeyLoad::Corrupted => {
+                // 仅当密钥文件本身损坏/无法解封时才备份重建；短暂 IO 错误直接向上报错，不破坏原主密钥
                 self.backup_corrupted_key();
             }
         }
-        let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
-        let wrapped = wrap_master_key(&key)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(key.as_mut());
+        let wrapped = wrap_master_key(key.as_ref())?;
         write_private(&self.key_path(), &wrapped)?;
         Ok(key)
     }
@@ -105,9 +103,9 @@ impl SecretVault {
 
     /// 保存（或覆盖）一条凭据。
     pub fn set(&self, name: &str, value: &str) -> Result<()> {
-        let mut key = self.load_or_create_key_for_write()?;
+        let key = self.load_or_create_key_for_write()?;
         let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|_| CoreError::msg("初始化加密器失败"))?;
+            Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| CoreError::msg("初始化加密器失败"))?;
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let ciphertext = cipher
@@ -120,7 +118,6 @@ impl SecretVault {
             name.to_string(),
             base64::engine::general_purpose::STANDARD.encode(blob),
         );
-        key.zeroize();
         self.write_entries(&entries)
     }
 
@@ -136,15 +133,22 @@ impl SecretVault {
         if blob.len() < 12 + 16 {
             return Err(CoreError::msg("凭据数据损坏（长度不足）"));
         }
-        let mut key = self
-            .load_existing_key()?
-            .ok_or_else(|| CoreError::msg("缺少凭据主密钥，无法解密已保存的凭据"))?;
+        let key = match self.load_existing_key()? {
+            KeyLoad::Ok(key) => key,
+            KeyLoad::Missing => {
+                return Err(CoreError::msg("缺少凭据主密钥，无法解密已保存的凭据"));
+            }
+            KeyLoad::Corrupted => {
+                return Err(CoreError::msg(
+                    "解封凭据主密钥失败（可能切换了系统用户或密钥文件异常）；已保留原密钥文件未覆写，请重新保存 API Key",
+                ));
+            }
+        };
         let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|_| CoreError::msg("初始化加密器失败"))?;
+            Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| CoreError::msg("初始化加密器失败"))?;
         let plain = cipher
             .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
             .map_err(|_| CoreError::msg("解密凭据失败（主密钥不匹配或数据损坏）"))?;
-        key.zeroize();
         let text = String::from_utf8(plain).map_err(|_| CoreError::msg("凭据内容编码无效"))?;
         Ok(Some(text))
     }
@@ -161,6 +165,12 @@ impl SecretVault {
     pub fn has(&self, name: &str) -> bool {
         matches!(self.get(name), Ok(Some(v)) if !v.trim().is_empty())
     }
+}
+
+enum KeyLoad {
+    Ok(Zeroizing<[u8; 32]>),
+    Missing,
+    Corrupted,
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -217,6 +227,9 @@ fn wrap_master_key(key: &[u8]) -> Result<Vec<u8>> {
                 std::io::Error::last_os_error()
             )));
         }
+        if output.pbData.is_null() || output.cbData == 0 {
+            return Err(CoreError::msg("DPAPI 封装主密钥返回空缓冲区"));
+        }
         let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         LocalFree(output.pbData as *mut core::ffi::c_void);
         Ok(data)
@@ -229,6 +242,7 @@ fn unwrap_master_key(raw: &[u8]) -> Result<Option<[u8; 32]>> {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
     };
+    use zeroize::Zeroize;
     if raw.is_empty() {
         return Ok(None);
     }
@@ -254,13 +268,18 @@ fn unwrap_master_key(raw: &[u8]) -> Result<Option<[u8; 32]>> {
             // 换了系统用户或文件被替换：当作没有主密钥，稍后重新生成
             return Ok(None);
         }
-        let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        if output.pbData.is_null() || output.cbData == 0 {
+            return Ok(None);
+        }
+        let mut data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         LocalFree(output.pbData as *mut core::ffi::c_void);
         if data.len() != 32 {
+            data.zeroize();
             return Ok(None);
         }
         let mut key = [0u8; 32];
         key.copy_from_slice(&data);
+        data.zeroize();
         Ok(Some(key))
     }
 }

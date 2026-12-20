@@ -35,6 +35,9 @@ const MAX_FILE_BYTES: u64 = 1_500_000;
 const MAX_SEARCH_RESULTS: usize = 60;
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_RETRIES: u32 = 3;
+const MAX_TRIAGE_RETRIES: u32 = 1;
+const MAX_CHAT_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_META_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 分诊上下文窗口：会话最近 1 小时聊天记录
 pub const HISTORY_WINDOW_MS: i64 = 60 * 60 * 1000;
@@ -1693,6 +1696,10 @@ impl MultiToolBox {
         &self.skipped_warnings
     }
 
+    pub fn has_project(&self, name: &str) -> bool {
+        self.boxes.iter().any(|b| b.name == name)
+    }
+
     pub fn execute(&self, name: &str, args: &Value) -> (String, Result<String>) {
         self.execute_with_budget(name, args, ToolBudget::unlimited())
     }
@@ -1707,26 +1714,48 @@ impl MultiToolBox {
         let tb = if wanted.is_empty() {
             &self.boxes[0]
         } else {
-            let found = self.boxes.iter().find(|b| {
-                b.name.eq_ignore_ascii_case(&wanted)
-                    || b.name.to_lowercase().contains(&wanted.to_lowercase())
-            });
-            match found {
-                Some(b) => b,
-                None => {
-                    let available = self
-                        .boxes
-                        .iter()
-                        .map(|b| b.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("、");
-                    return (
-                        wanted.clone(),
+            // 先全量忽略大小写精确匹配，再降级到唯一包含匹配，避免 "OMS-V2" 抢先吃掉 "OMS"
+            let exact = self
+                .boxes
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&wanted));
+            let found = if let Some(b) = exact {
+                Ok(b)
+            } else {
+                let wanted_lower = wanted.to_lowercase();
+                let matches: Vec<&ToolBox> = self
+                    .boxes
+                    .iter()
+                    .filter(|b| b.name.to_lowercase().contains(&wanted_lower))
+                    .collect();
+                match matches.as_slice() {
+                    [only] => Ok(*only),
+                    [] => {
+                        let available = self
+                            .boxes
+                            .iter()
+                            .map(|b| b.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
                         Err(CoreError::msg(format!(
                             "未找到名为「{wanted}」的项目，可用项目：{available}"
-                        ))),
-                    );
+                        )))
+                    }
+                    many => {
+                        let candidates = many
+                            .iter()
+                            .map(|b| b.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        Err(CoreError::msg(format!(
+                            "项目名「{wanted}」存在歧义，匹配到多个项目：{candidates}，请传入完整项目名"
+                        )))
+                    }
                 }
+            };
+            match found {
+                Ok(b) => b,
+                Err(err) => return (wanted.clone(), Err(err)),
             }
         };
         let res = tb
@@ -1734,6 +1763,28 @@ impl MultiToolBox {
             .map(|out| format!("[项目: {}]\n{out}", tb.name));
         (tb.name.clone(), res)
     }
+}
+
+fn read_bounded_response(
+    resp: reqwest::blocking::Response,
+    max_bytes: u64,
+) -> std::result::Result<String, RawHttpError> {
+    let mut buf = Vec::new();
+    let mut limited = resp.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).map_err(|e| RawHttpError {
+        timeout: e.kind() == std::io::ErrorKind::TimedOut,
+        message: e.to_string(),
+    })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(RawHttpError {
+            timeout: false,
+            message: format!(
+                "响应体超过上限（{} MiB），已中止读取",
+                max_bytes / (1024 * 1024)
+            ),
+        });
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 // --------------------------------------------------------------------------- HTTP Provider Client (Collate-style)
@@ -1804,6 +1855,17 @@ impl<'a> ChatClient<'a> {
         cancel: Option<&AtomicBool>,
         deadline: Option<Instant>,
     ) -> Result<ChatReply> {
+        self.chat_with_retries(messages, tools, cancel, deadline, MAX_HTTP_RETRIES)
+    }
+
+    fn chat_with_retries(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        max_retries: u32,
+    ) -> Result<ChatReply> {
         let url = format!(
             "{}/chat/completions",
             self.settings.base_url.trim_end_matches('/')
@@ -1829,7 +1891,7 @@ impl<'a> ChatClient<'a> {
 
         let mut last_err = CoreError::msg("模型请求失败");
         let mut dropped_images = false;
-        for attempt in 0..=MAX_HTTP_RETRIES {
+        for attempt in 0..=max_retries {
             if is_cancelled(cancel) {
                 return Err(CoreError::cancelled());
             }
@@ -1857,7 +1919,7 @@ impl<'a> ChatClient<'a> {
                     // 兼容不支持多模态的模型/网关：带图片请求被 4xx 拒绝时，自动退回纯文本重试一次。
                     if !dropped_images
                         && matches!(code, 400 | 413 | 415 | 422)
-                        && attempt < MAX_HTTP_RETRIES
+                        && attempt < max_retries
                     {
                         if let Some(text_only) = strip_images_from_body(&body) {
                             dropped_images = true;
@@ -1875,7 +1937,7 @@ impl<'a> ChatClient<'a> {
                         status_hint(code),
                         error_detail(&text)
                     ));
-                    if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < MAX_HTTP_RETRIES {
+                    if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < max_retries {
                         let delay_secs = reply.retry_after.unwrap_or(2u64 << attempt).min(15);
                         if let Some(deadline) = deadline {
                             if Instant::now() + Duration::from_secs(delay_secs) >= deadline {
@@ -1900,7 +1962,7 @@ impl<'a> ChatClient<'a> {
                     } else {
                         CoreError::msg(format!("无法连接模型服务（{url}）：{}", err.message))
                     };
-                    if attempt < MAX_HTTP_RETRIES && !err.timeout {
+                    if attempt < max_retries && !err.timeout {
                         let delay = Duration::from_secs(1u64 << attempt);
                         if let Some(deadline) = deadline {
                             if Instant::now() + delay >= deadline {
@@ -1969,10 +2031,7 @@ impl<'a> ChatClient<'a> {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok());
-                    let body = response.text().map_err(|e| RawHttpError {
-                        timeout: e.is_timeout(),
-                        message: e.to_string(),
-                    });
+                    let body = read_bounded_response(response, MAX_CHAT_RESPONSE_BYTES);
                     RawReply {
                         status,
                         retry_after,
@@ -2124,8 +2183,7 @@ pub fn triage_message_with_trace(
         }
     };
 
-    let is_local =
-        settings.base_url.contains("127.0.0.1") || settings.base_url.contains("localhost");
+    let is_local = crate::model::is_loopback_base_url(&settings.base_url);
     if settings.base_url.trim().is_empty()
         || settings.model.trim().is_empty()
         || (!is_local && api_key.trim().is_empty())
@@ -2133,7 +2191,12 @@ pub fn triage_message_with_trace(
         return heuristic(ctx.auto_merge, "model_unconfigured", String::new());
     }
 
-    let Ok(client) = ChatClient::new(settings, api_key.trim()) else {
+    // Stage 1 分诊使用独立的较短超时与总 deadline，避免单条异常请求长时间占住轮询锁
+    let mut triage_settings = settings.clone().sanitized();
+    triage_settings.timeout_secs = triage_settings.timeout_secs.clamp(15, 45);
+    let triage_deadline = Instant::now() + Duration::from_secs(60);
+
+    let Ok(client) = ChatClient::new(&triage_settings, api_key.trim()) else {
         return heuristic(false, "client_init_failed", String::new());
     };
 
@@ -2376,7 +2439,13 @@ pub fn triage_message_with_trace(
             json!({ "role": "user", "content": user_content }),
         ];
         let reply = client
-            .chat(&messages, &[], None, None)
+            .chat_with_retries(
+                &messages,
+                &[],
+                None,
+                Some(triage_deadline),
+                MAX_TRIAGE_RETRIES,
+            )
             .map_err(|e| format!("分诊请求失败：{e}"))?;
         let raw = reply
             .message
@@ -2598,18 +2667,18 @@ pub fn heuristic_triage(ctx: &TriageContext<'_>) -> TriageDecision {
         "general"
     };
 
-    fn match_in<'a>(list: &'a [Project], lower: &str) -> Vec<&'a Project> {
+    fn match_in<'a>(list: &'a [Project], text: &str) -> Vec<&'a Project> {
         list.iter()
             .filter(|p| {
-                lower.contains(&p.name.to_lowercase())
+                crate::ingest::matches_project_keyword(text, &p.name)
                     || p.aliases
                         .iter()
-                        .any(|a| !a.is_empty() && lower.contains(&a.to_lowercase()))
+                        .any(|a| crate::ingest::matches_project_keyword(text, a))
             })
             .collect()
     }
 
-    let bound_hits = match_in(ctx.bound_projects, &lower);
+    let bound_hits = match_in(ctx.bound_projects, content);
     let (project_ids, routing_mode, routing_reason) = if !bound_hits.is_empty() {
         (
             bound_hits.iter().map(|p| p.id.clone()).collect(),
@@ -2625,7 +2694,7 @@ pub fn heuristic_triage(ctx: &TriageContext<'_>) -> TriageDecision {
             ),
         )
     } else if ctx.fallback_all {
-        let all_hits = match_in(ctx.all_projects, &lower);
+        let all_hits = match_in(ctx.all_projects, content);
         if !all_hits.is_empty() {
             (
                 all_hits.iter().map(|p| p.id.clone()).collect(),
@@ -2757,8 +2826,7 @@ pub fn run_detection_with_trace(
             raw_output,
         );
     }
-    let is_local =
-        settings.base_url.contains("127.0.0.1") || settings.base_url.contains("localhost");
+    let is_local = crate::model::is_loopback_base_url(&settings.base_url);
     if api_key.trim().is_empty() && !is_local {
         return make_outcome(
             Err(CoreError::msg(
@@ -3011,12 +3079,7 @@ pub fn run_detection_with_trace(
                             Ok(new_toolbox) => {
                                 let available: Vec<String> = extra
                                     .iter()
-                                    .filter(|p| {
-                                        new_toolbox
-                                            .warnings()
-                                            .iter()
-                                            .all(|w| !w.starts_with(&p.name))
-                                    })
+                                    .filter(|p| new_toolbox.has_project(&p.name))
                                     .map(|p| p.name.clone())
                                     .collect();
                                 toolbox = new_toolbox;
@@ -3091,7 +3154,12 @@ pub fn run_detection_with_trace(
                     } else {
                         format!("（别名：{}）", p.aliases.join("、"))
                     };
-                    format!("- {}{} | 路径：{}", p.name, alias_str, p.path)
+                    let notes_str = if p.notes.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | 备注：{}", p.notes.trim())
+                    };
+                    format!("- {}{} | 路径：{}{}", p.name, alias_str, p.path, notes_str)
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -3136,7 +3204,8 @@ pub fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<RemoteModelInfo
         .send()
         .map_err(|e| CoreError::msg(format!("拉取模型列表失败：{e}")))?;
     let status = resp.status();
-    let text = resp.text().unwrap_or_default();
+    let text = read_bounded_response(resp, MAX_META_RESPONSE_BYTES)
+        .map_err(|e| CoreError::msg(format!("读取模型列表响应失败：{}", e.message)))?;
     if !status.is_success() {
         return Err(CoreError::msg(format!(
             "拉取模型列表失败（HTTP {}）：{}",
@@ -3190,8 +3259,7 @@ pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
             latency_ms: None,
         };
     }
-    let is_local =
-        settings.base_url.contains("127.0.0.1") || settings.base_url.contains("localhost");
+    let is_local = crate::model::is_loopback_base_url(&settings.base_url);
     if api_key.trim().is_empty() && !is_local {
         return ModelProbe {
             ok: false,
@@ -3229,7 +3297,7 @@ pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
         "stream": false
     });
     if let Some(obj) = body.as_object_mut() {
-        obj.insert(max_key.into(), json!(4));
+        obj.insert(max_key.into(), json!(16));
     }
     let mut req = http
         .post(&url)
@@ -3241,7 +3309,16 @@ pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
     match req.send() {
         Ok(response) => {
             let status = response.status();
-            let text = response.text().unwrap_or_default();
+            let text = match read_bounded_response(response, MAX_META_RESPONSE_BYTES) {
+                Ok(t) => t,
+                Err(e) => {
+                    return ModelProbe {
+                        ok: false,
+                        message: format!("读取响应失败：{}", e.message),
+                        latency_ms: Some(started.elapsed().as_millis() as u64),
+                    };
+                }
+            };
             let latency = Some(started.elapsed().as_millis() as u64);
             if status.is_success() {
                 match serde_json::from_str::<Value>(&text) {
@@ -3295,6 +3372,41 @@ mod tests {
         assert!(!is_obvious_chitchat("1号环境挂了"));
         assert!(!is_obvious_chitchat("okhttp 请求 500"));
         assert!(!is_obvious_chitchat("收到，但接口还是报 500"));
+    }
+
+    #[test]
+    fn multi_toolbox_prefers_exact_match_and_reports_ambiguous_partial() {
+        let d_v2 = tempfile::tempdir().unwrap();
+        let d_oms = tempfile::tempdir().unwrap();
+        fs::write(d_v2.path().join("tag.txt"), "from-v2\n").unwrap();
+        fs::write(d_oms.path().join("tag.txt"), "from-oms\n").unwrap();
+        let projects = vec![
+            Project {
+                id: "p_v2".into(),
+                name: "OMS-V2".into(),
+                aliases: vec![],
+                path: d_v2.path().to_string_lossy().to_string(),
+                notes: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            Project {
+                id: "p_oms".into(),
+                name: "OMS".into(),
+                aliases: vec![],
+                path: d_oms.path().to_string_lossy().to_string(),
+                notes: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+        ];
+        let mtb = MultiToolBox::from_projects(&projects, "").unwrap();
+        let (name, res) = mtb.execute("read_file", &json!({ "project": "OMS", "path": "tag.txt" }));
+        assert_eq!(name, "OMS");
+        assert!(res.unwrap().contains("from-oms"));
+
+        let (_, amb_res) = mtb.execute("read_file", &json!({ "project": "OM", "path": "tag.txt" }));
+        assert!(amb_res.unwrap_err().to_string().contains("歧义"));
     }
 
     #[test]

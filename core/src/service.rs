@@ -94,6 +94,19 @@ fn record_triage_audit(
     let _ = store.insert_triage_log(&entry);
 }
 
+/// 计算允许读取消息图片的根目录（当前钉钉账号目录及其直接父级钉钉数据根目录），
+/// 防止消息 JSON 中的 `blurredPath` 指向任意本地敏感图片并被外传给云端模型。
+fn allowed_image_roots_for(account_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![account_dir.to_path_buf()];
+    if let Some(parent) = account_dir.parent() {
+        // 仅当父目录是正常的钉钉数据目录（非根目录本身）时加入，兼容同级共享图片缓存目录
+        if parent.parent().is_some() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots
+}
+
 /// 把「我主动发起」的上下文消息转换为待写入时间线的结构。
 fn preceding_for_store(rows: Vec<&ParsedMessage>) -> Vec<PrecedingMessage> {
     rows.into_iter()
@@ -556,7 +569,7 @@ impl Service {
             .unwrap_or(false);
         let model = inner.store.get_model_settings().unwrap_or_default();
         let base_url = model.base_url.trim();
-        let is_local = base_url.contains("127.0.0.1") || base_url.contains("localhost");
+        let is_local = crate::model::is_loopback_base_url(base_url);
         let ai_ready = !base_url.is_empty()
             && !model.model.trim().is_empty()
             && (is_local || self.vault.has(MODEL_API_KEY));
@@ -651,7 +664,11 @@ impl Service {
         let info = build_snapshot(&resolved.dir, &resolved.uid, &self.snapshots_dir)?;
         let snapshot_guard = SnapshotGuard::new(info.path.clone());
         let my_uid = resolved.uid.parse::<i64>().unwrap_or(0);
-        let snapshot = Snapshot::open(&info.path, my_uid)?;
+        let snapshot = Snapshot::open_with_image_roots(
+            &info.path,
+            my_uid,
+            allowed_image_roots_for(&resolved.dir),
+        )?;
         let conversations = snapshot.conversations_info();
         let (message_count, latest_message_at) = snapshot.stats();
         let mut new_count = 0usize;
@@ -696,13 +713,14 @@ impl Service {
                 Batch(ingest::MessageBatch),
             }
 
-            // 阶段 2.5：过滤已落库/已忽略消息（同步补图与前文回补），并按 (cid, sender_id) 在 15s 间隔且总跨度 <= 30s 内合批
+            // 阶段 2.5：过滤已落库/已忽略消息（同步补图并收集待回补前文的任务），并按 (cid, sender_id) 在 15s 间隔且总跨度 <= 30s 内合批
             let mut events: Vec<PollEvent> = Vec::new();
             let mut open_batches: HashMap<(String, i64), usize> = HashMap::new();
             let mut max_settled_ms = start_cursor;
+            let mut backfill_candidates: Vec<(String, usize)> = Vec::new();
             {
                 let mut inner = self.lock();
-                for message in &messages {
+                for (msg_idx, message) in messages.iter().enumerate() {
                     let msg_key = format!("{}:{}", message.cid, message.mid);
                     if inner.store.has_msg_key(&msg_key)? {
                         // 旧版本未保存图片的消息：重扫到时补齐，并让 reviewing/failed 任务自动用截图重新分析
@@ -711,7 +729,7 @@ impl Service {
                                 .store
                                 .backfill_message_images(&msg_key, &message.images)?;
                         }
-                        // 旧任务补齐「我主动发起」的前文：只对任务的触发消息，且时间线尚无更早本人消息时回补
+                        // 记录需要补齐「我主动发起」前文的旧任务，在释放 inner 锁后再查询快照，避免持锁 IO 阻塞界面
                         if !message.is_mine
                             && !message.is_system
                             && !message.sender_is_bot
@@ -722,25 +740,7 @@ impl Service {
                                     .store
                                     .has_self_message_before(&task_id, message.created_at)?
                                 {
-                                    let prior = snapshot
-                                        .conversation_history(
-                                            &message.cid,
-                                            message.created_at - ingest::SELF_CONTEXT_WINDOW_MS,
-                                            message.created_at,
-                                            60,
-                                        )
-                                        .unwrap_or_default();
-                                    let preceding = preceding_for_store(
-                                        ingest::preceding_self_messages(&prior, message),
-                                    );
-                                    if !preceding.is_empty() {
-                                        let added = inner
-                                            .store
-                                            .backfill_preceding_messages(&task_id, &preceding)?;
-                                        if added > 0 {
-                                            new_count += added;
-                                        }
-                                    }
+                                    backfill_candidates.push((task_id, msg_idx));
                                 }
                             }
                         }
@@ -787,6 +787,30 @@ impl Service {
                         events.push(PollEvent::Batch(ingest::MessageBatch::from_single(
                             message.clone(),
                         )));
+                    }
+                }
+            }
+
+            // 在互斥锁外读取只读快照，再短持锁写回旧任务的「我主动发起」前文
+            for (task_id, msg_idx) in backfill_candidates {
+                let message = &messages[msg_idx];
+                let prior = snapshot
+                    .conversation_history(
+                        &message.cid,
+                        message.created_at - ingest::SELF_CONTEXT_WINDOW_MS,
+                        message.created_at,
+                        60,
+                    )
+                    .unwrap_or_default();
+                let preceding =
+                    preceding_for_store(ingest::preceding_self_messages(&prior, message));
+                if !preceding.is_empty() {
+                    let inner = self.lock();
+                    let added = inner
+                        .store
+                        .backfill_preceding_messages(&task_id, &preceding)?;
+                    if added > 0 {
+                        new_count += added;
                     }
                 }
             }
@@ -867,7 +891,7 @@ impl Service {
 
                         let fast = {
                             let mut inner = self.lock();
-                            // 1) 钉钉原生引用强绑定
+                            // 1) 钉钉原生引用强绑定（群聊需满足 @我 或原发起人，防止大群无关同事引用闲聊劫持任务）
                             let quote_handled = if let Some(qmid) = batch.quote_mid {
                                 if let Some(quoted_todo) =
                                     inner.store.find_todo_by_msg_id(&batch.cid, qmid)?
@@ -876,7 +900,13 @@ impl Service {
                                         quoted_todo.status.as_str(),
                                         "pending" | "detecting" | "reviewing" | "failed" | "stopped"
                                     );
-                                    if is_unfinished && settings.auto_merge_followups {
+                                    let group_quote_allowed = conv.conv_type == "single"
+                                        || batch.mentions_me
+                                        || batch.sender_id == quoted_todo.sender_id;
+                                    if is_unfinished
+                                        && settings.auto_merge_followups
+                                        && group_quote_allowed
+                                    {
                                         Self::append_batch_to_todo(
                                             &inner.store,
                                             &quoted_todo.id,
@@ -903,6 +933,7 @@ impl Service {
                                         settle_batch(&mut inner, &batch);
                                         Some(true)
                                     } else if quoted_todo.status == "done"
+                                        && group_quote_allowed
                                         && batch.images.is_empty()
                                         && ingest::is_closing_remark(&batch.combined_text)
                                     {
@@ -930,7 +961,16 @@ impl Service {
                                         );
                                         settle_batch(&mut inner, &batch);
                                         Some(false)
-                                    } else if quoted_todo.status == "voided" && !batch.mentions_me {
+                                    } else if quoted_todo.status == "voided"
+                                        && ((conv.conv_type != "single" && !batch.mentions_me)
+                                            || ingest::should_block_by_voided_cooldown(
+                                                &batch,
+                                                &conv.conv_type,
+                                                &quoted_todo,
+                                                &projects,
+                                                now,
+                                            ))
+                                    {
                                         record_triage_audit(
                                             &inner.store,
                                             settings.audit_enabled,
@@ -1130,15 +1170,20 @@ impl Service {
                             continue;
                         }
 
-                        // 纯规则：终态冷却窗（刚 done 后的收尾客套 / 刚 voided 后的同人延续消息）
-                        if let Some(latest_closed) = recent_closed.first() {
-                            if latest_closed.status == "done"
+                        // 纯规则：终态冷却窗（分别检查最近的 done 收尾客套与最近的 voided 同人延续，避免交叉遮蔽）
+                        if let Some(latest_done) =
+                            recent_closed.iter().find(|t| t.status == "done")
+                        {
+                            let sender_ok = conv.conv_type == "single"
+                                || batch.sender_id == latest_done.sender_id
+                                || batch.mentions_me;
+                            if sender_ok
                                 && batch.images.is_empty()
-                                && now >= latest_closed.updated_at
-                                && now - latest_closed.updated_at <= ingest::DONE_COOLDOWN_MS
-                                && batch.first_time >= latest_closed.msg_time
+                                && now >= latest_done.updated_at
+                                && now - latest_done.updated_at <= ingest::DONE_COOLDOWN_MS
+                                && batch.first_time >= latest_done.msg_time
                                 && batch.first_time
-                                    >= latest_closed
+                                    >= latest_done
                                         .updated_at
                                         .saturating_sub(ingest::CLOCK_SKEW_TOLERANCE_MS)
                                 && ingest::is_closing_remark(&batch.combined_text)
@@ -1146,7 +1191,7 @@ impl Service {
                                 let mut inner = self.lock();
                                 let _ = Self::append_batch_to_closed_todo(
                                     &inner.store,
-                                    &latest_closed.id,
+                                    &latest_done.id,
                                     &batch,
                                 );
                                 record_triage_audit(
@@ -1160,7 +1205,7 @@ impl Service {
                                     "rule_filter",
                                     "append_closed",
                                     "done_cooldown_closing_remark",
-                                    Some(latest_closed.id.clone()),
+                                    Some(latest_done.id.clone()),
                                     "",
                                     "",
                                     "",
@@ -1170,15 +1215,17 @@ impl Service {
                                 max_settled_ms = max_settled_ms.max(batch.last_time);
                                 continue;
                             }
-                            if latest_closed.status == "voided"
-                                && ingest::should_block_by_voided_cooldown(
-                                    &batch,
-                                    &conv.conv_type,
-                                    latest_closed,
-                                    &projects,
-                                    now,
-                                )
-                            {
+                        }
+                        if let Some(latest_voided) =
+                            recent_closed.iter().find(|t| t.status == "voided")
+                        {
+                            if ingest::should_block_by_voided_cooldown(
+                                &batch,
+                                &conv.conv_type,
+                                latest_voided,
+                                &projects,
+                                now,
+                            ) {
                                 let mut inner = self.lock();
                                 record_triage_audit(
                                     &inner.store,
@@ -1191,7 +1238,7 @@ impl Service {
                                     "rule_filter",
                                     "skip",
                                     "voided_cooldown",
-                                    Some(latest_closed.id.clone()),
+                                    Some(latest_voided.id.clone()),
                                     "",
                                     "",
                                     "",
@@ -1292,6 +1339,7 @@ impl Service {
                                 &inner.store,
                                 &cand.bound_projects,
                                 &projects,
+                                settings.fallback_all_projects,
                                 &batch,
                                 &conv.conv_type,
                                 &conv.title,
@@ -1457,6 +1505,7 @@ impl Service {
         store: &AppStore,
         bound_projects: &[Project],
         all_projects: &[Project],
+        fallback_all: bool,
         batch: &ingest::MessageBatch,
         conv_type: &str,
         conv_title: &str,
@@ -1529,8 +1578,13 @@ impl Service {
 
         // 校验并归一化模型返回的 project_ids（支持精确 ID 或名称/别名容错映射）
         let mut valid_project_ids = resolve_project_refs(&decision.project_ids, all_projects);
-        // 消息中明确提到项目名/别名时优先采用（例如模型误把新问题归并到旧任务时，纠正到新项目）
-        let local_hits = match_projects_by_alias(&batch.combined_text, all_projects);
+        // 消息中明确提到项目名/别名时优先采用；未开启全量兜底时仅在绑定项目范围内纠正，防止越权改派
+        let alias_scope = if fallback_all {
+            all_projects
+        } else {
+            bound_projects
+        };
+        let local_hits = match_projects_by_alias(&batch.combined_text, alias_scope);
         if !local_hits.is_empty() {
             let overlaps_local = valid_project_ids.iter().any(|pid| local_hits.contains(pid));
             if valid_project_ids.is_empty() || !overlaps_local {
@@ -1614,8 +1668,8 @@ impl Service {
                 target_todo_id: None,
             });
         };
-        // 把触发消息之前「我主动发起」的消息并入时间线，让对话完整、分析与分诊也能看到我方问题
-        if !preceding.is_empty() {
+        // 仅在真正建单时回补「我主动发起」的前文，避免 ignore 任务独占前文 msg_key 导致后续真实任务丢失前文
+        if decision.action != "ignore" && !preceding.is_empty() {
             store.backfill_preceding_messages(&inserted.id, preceding)?;
         }
         // 若合批包含多条原始消息，将后续消息的 msg_key 也写入 task_messages 以便去重与引用查找
@@ -1706,7 +1760,10 @@ impl Service {
     }
 
     pub fn recheck_todo(&self, id: &str) -> Result<Todo> {
-        self.lock().store.recheck_todo(id)
+        let inner = self.lock();
+        let todo = inner.store.recheck_todo(id)?;
+        self.signal_cancel(id);
+        Ok(todo)
     }
 
     /// 还原已完成 / 已作废 / 已过滤任务到进行中队列。
@@ -1816,7 +1873,17 @@ impl Service {
             .get_todo(id)?
             .ok_or_else(|| CoreError::msg("任务不存在"))?;
         let all_projects = inner.store.list_projects()?;
-        Ok(binding_candidates_for(&inner.store, &todo, &all_projects))
+        let my_uid = inner
+            .resolved
+            .as_ref()
+            .map(|r| r.uid.as_str())
+            .or(inner.source.uid.as_deref());
+        Ok(binding_candidates_for(
+            &inner.store,
+            &todo,
+            &all_projects,
+            my_uid,
+        ))
     }
 
     /// 将用户确认的项目加入对应群聊/联系人的关联（source = auto）。
@@ -1831,7 +1898,12 @@ impl Service {
             .get_todo(id)?
             .ok_or_else(|| CoreError::msg("任务不存在"))?;
         let all_projects = inner.store.list_projects()?;
-        let candidates = binding_candidates_for(&inner.store, &todo, &all_projects);
+        let my_uid = inner
+            .resolved
+            .as_ref()
+            .map(|r| r.uid.as_str())
+            .or(inner.source.uid.as_deref());
+        let candidates = binding_candidates_for(&inner.store, &todo, &all_projects, my_uid);
         let mut chosen: Vec<String> = Vec::new();
         for pid in project_ids {
             let pid = pid.trim();
@@ -1845,7 +1917,7 @@ impl Service {
         if chosen.is_empty() {
             return Err(CoreError::msg("没有可添加的关联项目"));
         }
-        let target = binding_target_for(&todo);
+        let target = binding_target_for(&todo, my_uid);
         inner.store.add_auto_binding_projects(
             target.kind,
             &target.primary_id,
@@ -1863,13 +1935,14 @@ impl Service {
             if self.listening_block_reason(&inner).is_some() {
                 return Ok(false);
             }
+            // 先读取配置与项目，再原子取出 pending，防止读取失败导致任务永久滞留在 detecting
+            let settings = inner.store.get_settings()?;
+            let model_settings = inner.store.get_model_settings()?;
+            let all_projects = inner.store.list_projects()?;
             let Some(todo) = inner.store.take_next_pending()? else {
                 return Ok(false);
             };
             let status_version = inner.store.todo_status_version(&todo.id)?;
-            let settings = inner.store.get_settings()?;
-            let model_settings = inner.store.get_model_settings()?;
-            let all_projects = inner.store.list_projects()?;
             let mut matched: Vec<Project> = todo
                 .project_ids
                 .iter()
@@ -2073,7 +2146,11 @@ impl Service {
         let info = build_snapshot(&resolved.dir, &resolved.uid, &audit_dir)?;
         let guard = SnapshotGuard::new(info.path.clone());
         let my_uid = resolved.uid.parse::<i64>().unwrap_or(0);
-        let snapshot = Snapshot::open(&info.path, my_uid)?;
+        let snapshot = Snapshot::open_with_image_roots(
+            &info.path,
+            my_uid,
+            allowed_image_roots_for(&resolved.dir),
+        )?;
         Ok((snapshot, guard))
     }
 
@@ -2665,18 +2742,15 @@ fn resolve_project_refs(refs: &[String], all_projects: &[Project]) -> Vec<String
     ids
 }
 
-/// 按项目名/别名在消息文本中做本地命中（用于纠正路由与校验归并）。
-fn match_projects_by_alias(content: &str, all_projects: &[Project]) -> Vec<String> {
-    let lower = content.to_lowercase();
-    all_projects
+/// 按项目名/别名在消息文本中做本地命中（纯 ASCII 关键词要求词边界匹配，避免短缩写误命中普通单词）。
+fn match_projects_by_alias(content: &str, projects: &[Project]) -> Vec<String> {
+    projects
         .iter()
         .filter(|p| {
-            let name = p.name.trim().to_lowercase();
-            (!name.is_empty() && lower.contains(&name))
-                || p.aliases.iter().any(|a| {
-                    let alias = a.trim().to_lowercase();
-                    !alias.is_empty() && lower.contains(&alias)
-                })
+            ingest::matches_project_keyword(content, &p.name)
+                || p.aliases
+                    .iter()
+                    .any(|a| ingest::matches_project_keyword(content, a))
         })
         .map(|p| p.id.clone())
         .collect()
@@ -2711,15 +2785,20 @@ struct BindingTarget {
 }
 
 /// 计算任务对应的会话/联系人关联目标（与 ingest 的匹配口径保持一致）。
-fn binding_target_for(todo: &Todo) -> BindingTarget {
+fn binding_target_for(todo: &Todo, my_uid: Option<&str>) -> BindingTarget {
     if todo.conv_type == "single" {
         let sender = todo.sender_id.to_string();
         let mut match_ids = vec![todo.cid.clone()];
         if todo.sender_id > 0 {
             match_ids.push(sender.clone());
-        }
-        if let Some(other) = todo.cid.rsplit(':').next() {
-            let other = other.trim();
+        } else if let Some((a, b)) = todo.cid.split_once(':') {
+            let a = a.trim();
+            let b = b.trim();
+            let other = match my_uid.map(str::trim).filter(|u| !u.is_empty()) {
+                Some(me) if b == me => a,
+                Some(me) if a == me => b,
+                _ => b,
+            };
             if !other.is_empty() && !match_ids.iter().any(|x| x == other) {
                 match_ids.push(other.to_string());
             }
@@ -2727,7 +2806,10 @@ fn binding_target_for(todo: &Todo) -> BindingTarget {
         let primary_id = if todo.sender_id > 0 {
             sender
         } else {
-            todo.cid.clone()
+            match_ids
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| todo.cid.clone())
         };
         let name = if todo.sender_name.trim().is_empty() {
             todo.conv_title.clone()
@@ -2774,7 +2856,12 @@ fn trace_project_ids(trace: &[ToolTraceEntry], projects: &[Project]) -> Vec<Stri
 }
 
 /// 计算「复制答案时可提示加入关联」的项目：任务命中 ∩ 有工具证据 − 当前已关联。
-fn binding_candidates_for(store: &AppStore, todo: &Todo, all_projects: &[Project]) -> Vec<Project> {
+fn binding_candidates_for(
+    store: &AppStore,
+    todo: &Todo,
+    all_projects: &[Project],
+    my_uid: Option<&str>,
+) -> Vec<Project> {
     let evidence = trace_project_ids(&todo.tool_trace, all_projects);
     let mut candidates: Vec<Project> = todo
         .project_ids
@@ -2785,7 +2872,7 @@ fn binding_candidates_for(store: &AppStore, todo: &Todo, all_projects: &[Project
     if candidates.is_empty() {
         return candidates;
     }
-    let target = binding_target_for(todo);
+    let target = binding_target_for(todo, my_uid);
     let Ok(bindings) = store.list_bindings() else {
         return Vec::new();
     };
