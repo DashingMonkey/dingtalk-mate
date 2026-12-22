@@ -17,7 +17,6 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     window::Color,
 };
-use tokio::sync::Notify;
 
 pub const WINDOW_STATE_EVENT: &str = "dingtalkmate://window-state";
 
@@ -26,7 +25,7 @@ static LAST_WINDOW_STATE: AtomicU8 = AtomicU8::new(u8::MAX);
 
 pub struct AppState {
     pub service: Arc<Service>,
-    pub wake: Arc<Notify>,
+    pub wakes: worker::WorkerWakes,
 }
 
 pub fn node_platform() -> &'static str {
@@ -179,11 +178,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_sync" => {
                 if let Some(state) = app.try_state::<AppState>() {
                     let svc = state.service.clone();
-                    let wake = state.wake.clone();
+                    let wakes = state.wakes.clone();
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = tokio::task::spawn_blocking(move || svc.poll_source(true)).await;
-                        wake.notify_one();
+                        wakes.wake_detect();
                         worker::emit_changed(&handle);
                     });
                 }
@@ -225,16 +224,16 @@ pub fn run() {
                 .ok_or_else(|| "无法确定应用数据目录".to_string())?;
             let version = app.package_info().version.to_string();
             let service = Arc::new(Service::new(&data_dir, &version).map_err(|e| e.to_string())?);
-            let wake = Arc::new(Notify::new());
+            let wakes = worker::WorkerWakes::new();
             let theme_pref = service.current_settings().theme;
             app.manage(AppState {
                 service: service.clone(),
-                wake: wake.clone(),
+                wakes: wakes.clone(),
             });
             if let Err(err) = setup_tray(app) {
                 eprintln!("[dingtalkmate] 初始化系统托盘失败：{err}");
             }
-            worker::spawn(handle, service, wake);
+            worker::spawn(handle, service, wakes);
             if let Some(window) = app.get_webview_window("main") {
                 configure_macos_titlebar(&window);
                 let initial_dark = match theme_pref.as_str() {

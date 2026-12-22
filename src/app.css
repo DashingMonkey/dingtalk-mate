@@ -2356,7 +2356,7 @@
   background: var(--border);
 }
 
-/* AI 分析中：状态胶囊 spinner + 卡片边框环绕流光 */
+/* AI 分析中：状态胶囊 spinner + 卡片边框环绕流光（纯 GPU 合成 transform，避免 @property/mask-composite 停帧） */
 .status-pill.is-analyzing {
   min-width: 0;
 }
@@ -2368,74 +2368,109 @@
   border: 1.5px solid color-mix(in srgb, currentColor 28%, transparent);
   border-top-color: currentColor;
   animation: spin 0.72s linear infinite;
-}
-@property --task-glow-angle {
-  syntax: '<angle>';
-  inherits: false;
-  initial-value: 0deg;
+  will-change: transform;
 }
 .task-card.is-analyzing {
   position: relative;
-  border-color: var(--accent-border);
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+  isolation: isolate;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   box-shadow: 0 0 18px -8px var(--accent);
 }
-.task-card.is-analyzing::before {
-  content: '';
+.task-card.is-analyzing:hover {
+  border-color: transparent;
+}
+.task-card.selected.is-analyzing {
+  box-shadow:
+    0 0 0 2px var(--accent-soft),
+    0 0 18px -8px var(--accent);
+}
+.task-card.is-analyzing > :not(.task-card-glow) {
+  position: relative;
+  z-index: 1;
+}
+.task-card-glow {
   position: absolute;
-  inset: -1.5px;
-  border-radius: inherit;
-  padding: 1.5px;
+  inset: -1px;
+  border-radius: 11px;
+  overflow: hidden;
+  isolation: isolate;
   pointer-events: none;
+  z-index: 0;
+  background: var(--accent-border);
+}
+.task-card-glow-beam {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 0;
+  width: max(160%, 520px);
+  aspect-ratio: 1;
   background: conic-gradient(
-    from var(--task-glow-angle),
+    from 0deg,
     transparent 0deg,
     transparent 205deg,
     color-mix(in srgb, var(--accent) 55%, transparent) 280deg,
     var(--accent) 325deg,
     transparent 360deg
   );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask-composite: exclude;
-  animation: task-glow-spin 2.4s linear infinite;
+  transform: translate3d(-50%, -50%, 0) rotate(0deg);
+  will-change: transform;
+  animation: task-glow-rotate 2.4s linear infinite;
 }
-.task-card.is-analyzing::after {
-  content: '';
+.task-card-glow-inner {
+  position: absolute;
+  inset: 1.5px;
+  z-index: 1;
+  border-radius: 9.5px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  overflow: hidden;
+  pointer-events: none;
+}
+:root[data-theme='dark'] .task-card.is-analyzing,
+:root[data-theme='dark'] .task-card-glow-inner {
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+}
+.task-card.multi-selected.is-analyzing .task-card-glow-inner {
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+}
+.task-card-sheen {
   position: absolute;
   inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
   background: linear-gradient(
     100deg,
     transparent 20%,
-    color-mix(in srgb, var(--accent) 9%, transparent) 45%,
-    transparent 70%
+    color-mix(in srgb, var(--accent) 11%, transparent) 50%,
+    transparent 80%
   );
-  background-size: 220% 100%;
-  animation: task-sheen 2.8s ease-in-out infinite;
+  transform: translate3d(-110%, 0, 0);
+  will-change: transform;
+  animation: task-sheen-sweep 2.8s ease-in-out infinite;
 }
-@keyframes task-glow-spin {
+@keyframes task-glow-rotate {
+  from {
+    transform: translate3d(-50%, -50%, 0) rotate(0deg);
+  }
   to {
-    --task-glow-angle: 360deg;
+    transform: translate3d(-50%, -50%, 0) rotate(360deg);
   }
 }
-@keyframes task-sheen {
-  0% {
-    background-position: 130% 0;
+@keyframes task-sheen-sweep {
+  from {
+    transform: translate3d(-110%, 0, 0);
   }
-  100% {
-    background-position: -70% 0;
+  to {
+    transform: translate3d(110%, 0, 0);
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .task-card.is-analyzing::before,
-  .task-card.is-analyzing::after,
+  .task-card-glow-beam,
+  .task-card-sheen {
+    display: none;
+  }
+  .task-card.is-analyzing .task-card-glow {
+    background: var(--accent);
+  }
   .pill-spinner {
     animation: none;
   }

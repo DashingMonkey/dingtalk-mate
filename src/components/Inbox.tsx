@@ -394,6 +394,15 @@ export function Inbox() {
                     setCtxMenu({ x: event.clientX, y: event.clientY, todoId: todo.id });
                   }}
                 >
+                  {analyzing && (
+                    <span className="task-card-glow" aria-hidden="true">
+                      <span className="task-card-glow-beam" />
+                      <span className="task-card-glow-inner">
+                        <span className="task-card-sheen" />
+                      </span>
+                    </span>
+                  )}
+
                   <div className="task-card-top">
                     <div className="task-card-badges">
                       <span className={`badge ${intent.cls}`}>{intent.short}</span>

@@ -535,9 +535,19 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     assert!(!changed_again);
     assert_eq!(service.list_todos().unwrap().len(), 2);
 
-    // 真实分析链路检测（对接本地 mock OpenAI 接口）
-    let processed = service.run_one_detection().unwrap();
+    // 真实分析链路检测（对接本地 mock OpenAI 接口）：验证进入 detecting 时先释放锁再回调
+    let mut saw_detecting_in_hook = false;
+    let processed = service
+        .run_one_detection_with_hook(|| {
+            let snapshot = service.list_todos().unwrap();
+            saw_detecting_in_hook = snapshot.iter().any(|t| t.status == "detecting");
+        })
+        .unwrap();
     assert!(processed);
+    assert!(
+        saw_detecting_in_hook,
+        "on_started 回调触发时锁应已释放且任务已落库为 detecting"
+    );
     let after = service.bootstrap().unwrap();
     let reviewing_todo = after
         .todos
@@ -585,10 +595,16 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     assert_eq!(requeued.status, "pending");
     let stopped = service.stop_todo(&requeued.id).unwrap();
     assert_eq!(stopped.status, "stopped");
+    let mut idle_hook_called = false;
     assert!(
-        !service.run_one_detection().unwrap(),
+        !service
+            .run_one_detection_with_hook(|| {
+                idle_hook_called = true;
+            })
+            .unwrap(),
         "已停止的任务不应被自动分析"
     );
+    assert!(!idle_hook_called, "无待分析任务时不应触发 on_started 回调");
 
     // 改派项目：清空旧结果并等待手动重跑
     let reassigned = service
@@ -1355,4 +1371,263 @@ fn audit_records_and_exports_interleaved_markdown_with_post_done_replies() {
             assert!(leftovers.is_empty(), "不应遗留任何明文快照：{leftovers:?}");
         }
     }
+}
+
+#[test]
+fn followup_during_detecting_cancels_stale_run_keeps_pending_and_reruns() {
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    let text_content = |s: &str| serde_json::json!({ "text": s }).to_string();
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+    // 本地阻塞型 mock LLM：
+    // - 首次分析（尚无追问内容）通知 entered_tx 后阻塞等待，验证追问到达时会主动打断；
+    // - 归并追问后的二次分析立即返回带追问证据的结论。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release_for_srv = release_rx.clone();
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_for_srv.clone();
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&req[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if req.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
+                let body_text = String::from_utf8_lossy(body_bytes);
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                let is_detection = parsed.get("tools").is_some();
+                let (status, body) = if !is_detection {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"fallback to heuristic"}}"#.to_string(),
+                    )
+                } else if !body_text.contains("补充报错堆栈") {
+                    let _ = entered_tx.send(());
+                    if let Ok(rx) = release_rx.lock() {
+                        let _ = rx.recv_timeout(Duration::from_secs(8));
+                    }
+                    (
+                        "200 OK",
+                        r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 旧结果\n## 建议回复\n旧回复"}}]}"###
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 已结合补充报错堆栈定位到 NullPointerException。\n## 建议回复\n已结合新堆栈定位到空指针问题，马上修复。"}}]}"###
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("followup_cancel_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let now = now_ms();
+    let t0 = now - 60_000;
+    let plain_path = root.path().join("plain_followup.db");
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 2, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (501, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0, text_content("订单结算接口刚才报错了，帮看下")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let repo_dir = root.path().join("repo-order");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("OrderService.java"), "class OrderService {}").unwrap();
+
+    let service = Arc::new(Service::new(&data_dir, "0.3.0").unwrap());
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            audit_enabled: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("compatible".into()),
+            base_url: format!("http://{addr}/v1"),
+            model: "mock-model".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(15),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    let proj = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "订单系统".into(),
+            aliases: vec!["order".into()],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2000".into(),
+            target_name: "张三".into(),
+            project_ids: vec![proj.id],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    assert!(service.poll_source(true).unwrap());
+    let initial = service.list_todos().unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].status, "pending");
+    let todo_id = initial[0].id.clone();
+
+    // 后台线程启动首次分析，阻塞在 mock LLM 请求中
+    let svc_for_detect = service.clone();
+    let detect_handle = thread::spawn(move || svc_for_detect.run_one_detection().unwrap());
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("首次分析应进入 LLM 请求");
+
+    // 正在 detecting 期间，同人发送一条新追问并触发采集归并
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (502, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![
+                t0 + 20_000,
+                text_content("补充报错堆栈：NullPointerException at OrderService.java:42")
+            ],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let cancel_started = Instant::now();
+    assert!(service.poll_source(true).unwrap());
+
+    // 旧分析应被追问取消信号迅速打断，而非卡满 8 秒等待超时
+    assert!(detect_handle.join().unwrap());
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(4),
+        "追问归并后应尽快取消旧分析"
+    );
+    let _ = release_tx.send(());
+
+    // 关键断言：旧分析取消收尾不应把已重入队的任务误置为 stopped，状态必须保持 pending
+    let after_cancel = service.list_todos().unwrap();
+    assert_eq!(after_cancel.len(), 1);
+    assert_eq!(after_cancel[0].id, todo_id);
+    assert_eq!(after_cancel[0].status, "pending");
+    assert_eq!(after_cancel[0].messages.len(), 2);
+
+    // 审计日志应明确记录追问归并打断原因，区别于手动停止
+    let audit_after_cancel = service
+        .export_todo_audit_markdown(&AuditTodoExportInput {
+            todo_id: todo_id.clone(),
+            redact: false,
+            redact_projects: false,
+        })
+        .unwrap();
+    assert!(audit_after_cancel.markdown.contains("因新追问消息归并重新分析"));
+    assert!(!audit_after_cancel.markdown.contains("已停止分析"));
+
+    // 紧接着重跑分析：带着合并后的追问消息完成并进入 reviewing
+    assert!(service.run_one_detection().unwrap());
+    let after_rerun = service.list_todos().unwrap();
+    assert_eq!(after_rerun[0].status, "reviewing");
+    assert!(
+        after_rerun[0]
+            .report_md
+            .as_deref()
+            .unwrap_or("")
+            .contains("NullPointerException")
+    );
 }

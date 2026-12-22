@@ -11,8 +11,9 @@ export function resolveTheme(pref: ThemePref): 'light' | 'dark' {
 export function applyAppearance(theme: ThemePref, accent: Accent): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  root.dataset.theme = resolveTheme(theme);
-  root.dataset.accent = accent;
+  const resolved = resolveTheme(theme);
+  if (root.dataset.theme !== resolved) root.dataset.theme = resolved;
+  if (root.dataset.accent !== accent) root.dataset.accent = accent;
 }
 
 export function watchSystemTheme(pref: ThemePref, onChange: () => void): () => void {

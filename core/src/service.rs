@@ -153,10 +153,14 @@ impl Inner {
     }
 }
 
+const CANCEL_REASON_STOPPED: &str = "已停止分析";
+const CANCEL_REASON_FOLLOWUP: &str = "因新追问消息归并重新分析";
+
 /// 当前正在进行的分析任务及其停止信号。
 struct ActiveDetection {
     todo_id: String,
     cancel: Arc<AtomicBool>,
+    reason: Option<&'static str>,
 }
 
 /// 明文快照生命周期守卫：无论正常返回、`?` 早退还是 panic，离开作用域时都清理临时库。
@@ -907,12 +911,17 @@ impl Service {
                                         && settings.auto_merge_followups
                                         && group_quote_allowed
                                     {
-                                        Self::append_batch_to_todo(
+                                        if Self::append_batch_to_todo(
                                             &inner.store,
                                             &quoted_todo.id,
                                             &batch,
                                             true,
-                                        )?;
+                                        )? {
+                                            self.signal_cancel_with_reason(
+                                                &quoted_todo.id,
+                                                CANCEL_REASON_FOLLOWUP,
+                                            );
+                                        }
                                         record_triage_audit(
                                             &inner.store,
                                             settings.audit_enabled,
@@ -1053,12 +1062,17 @@ impl Service {
                                         {
                                             let active_id =
                                                 active_in_conv.as_ref().unwrap().id.clone();
-                                            Self::append_batch_to_todo(
+                                            if Self::append_batch_to_todo(
                                                 &inner.store,
                                                 &active_id,
                                                 &batch,
                                                 true,
-                                            )?;
+                                            )? {
+                                                self.signal_cancel_with_reason(
+                                                    &active_id,
+                                                    CANCEL_REASON_FOLLOWUP,
+                                                );
+                                            }
                                             record_triage_audit(
                                                 &inner.store,
                                                 settings.audit_enabled,
@@ -1442,22 +1456,23 @@ impl Service {
         Ok(new_count > 0)
     }
 
+    /// 将合批消息写入任务时间线；当 `requeue_last` 为 true 且批次内至少有一条新消息成功写入时，
+    /// 统一执行一次重入队（`status = 'pending'`、`status_version + 1`）并返回 `true`。
     fn append_batch_to_todo(
         store: &AppStore,
         task_id: &str,
         batch: &ingest::MessageBatch,
         requeue_last: bool,
-    ) -> Result<()> {
-        let total = batch.messages.len();
-        for (idx, m) in batch.messages.iter().enumerate() {
+    ) -> Result<bool> {
+        let mut any_inserted = false;
+        for m in &batch.messages {
             let msg_key = format!("{}:{}", m.cid, m.mid);
             let sender_name = if m.sender_name.is_empty() {
                 batch.sender_name.as_str()
             } else {
                 m.sender_name.as_str()
             };
-            let requeue = requeue_last && idx + 1 == total;
-            store.append_task_message_with_images(
+            if store.insert_task_message_with_images(
                 task_id,
                 &msg_key,
                 m.sender_id,
@@ -1466,11 +1481,15 @@ impl Service {
                 &m.text,
                 m.created_at,
                 true,
-                requeue,
                 &m.images,
-            )?;
+            )? {
+                any_inserted = true;
+            }
         }
-        Ok(())
+        if any_inserted && requeue_last {
+            return store.requeue_todo_for_followup(task_id);
+        }
+        Ok(false)
     }
 
     fn append_batch_to_closed_todo(
@@ -1534,9 +1553,12 @@ impl Service {
                             all_projects,
                         )
                     {
-                        Self::append_batch_to_todo(store, target_id, batch, true)?;
+                        let requeued = Self::append_batch_to_todo(store, target_id, batch, true)?;
+                        if requeued {
+                            self.signal_cancel_with_reason(target_id, CANCEL_REASON_FOLLOWUP);
+                        }
                         return Ok(AppliedTriage {
-                            changed: true,
+                            changed: requeued,
                             outcome: "append",
                             target_todo_id: Some(target_id.to_string()),
                         });
@@ -1832,9 +1854,16 @@ impl Service {
 
     /// 通知正在运行（若匹配）的分析任务立即退出。
     fn signal_cancel(&self, todo_id: &str) {
-        if let Ok(slot) = self.active_detection.lock() {
-            if let Some(active) = slot.as_ref() {
+        self.signal_cancel_with_reason(todo_id, CANCEL_REASON_STOPPED);
+    }
+
+    fn signal_cancel_with_reason(&self, todo_id: &str, reason: &'static str) {
+        if let Ok(mut slot) = self.active_detection.lock() {
+            if let Some(active) = slot.as_mut() {
                 if active.todo_id == todo_id {
+                    if active.reason.is_none() {
+                        active.reason = Some(reason);
+                    }
                     active.cancel.store(true, Ordering::SeqCst);
                 }
             }
@@ -1929,6 +1958,16 @@ impl Service {
 
     // ------------------------------------------------------------------ detection worker (纯内置只读模型)
     pub fn run_one_detection(&self) -> Result<bool> {
+        self.run_one_detection_with_hook(|| {})
+    }
+
+    /// 取出一条 pending 任务置为 detecting 并运行只读分析；
+    /// `on_started` 在落库 `detecting` 且释放服务锁之后、进入耗时 AI 调用之前触发，
+    /// 供宿主立即向前端推送状态变更。
+    pub fn run_one_detection_with_hook<F>(&self, on_started: F) -> Result<bool>
+    where
+        F: FnOnce(),
+    {
         let (todo, status_version, settings, model_settings, target_projects, all_projects, cancel) = {
             let inner = self.lock();
             // 未添加项目或未配置 AI 时，不消费 pending 队列（保留待配置完成后再分析）
@@ -1958,6 +1997,7 @@ impl Service {
                 *slot = Some(ActiveDetection {
                     todo_id: todo.id.clone(),
                     cancel: cancel.clone(),
+                    reason: None,
                 });
             }
             (
@@ -1970,6 +2010,9 @@ impl Service {
                 cancel,
             )
         };
+
+        // 锁已释放且状态已写入 detecting，先通知前端点亮「分析中」状态，再进入阻塞 AI 请求
+        on_started();
 
         let started = std::time::Instant::now();
         let outcome = match self.vault.get(MODEL_API_KEY) {
@@ -1995,7 +2038,7 @@ impl Service {
             },
         };
         let duration_ms = started.elapsed().as_millis() as i64;
-        self.clear_active_detection(&todo.id, &cancel);
+        let cancel_reason = self.clear_active_detection(&todo.id, &cancel);
         let inner = self.lock();
         let audit_enabled = settings.audit_enabled;
         let project_ids: Vec<String> = target_projects.iter().map(|p| p.id.clone()).collect();
@@ -2066,7 +2109,7 @@ impl Service {
                         report_md: None,
                         ai_reply_draft: None,
                         sql_snippet: None,
-                        error: Some("已停止分析".into()),
+                        error: Some(cancel_reason.unwrap_or(CANCEL_REASON_STOPPED).into()),
                         created_at: now_ms(),
                     });
                 }
@@ -2110,16 +2153,21 @@ impl Service {
         Ok(true)
     }
 
-    fn clear_active_detection(&self, todo_id: &str, cancel: &Arc<AtomicBool>) {
+    fn clear_active_detection(
+        &self,
+        todo_id: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<&'static str> {
         if let Ok(mut slot) = self.active_detection.lock() {
             let same = slot
                 .as_ref()
                 .map(|active| active.todo_id == todo_id && Arc::ptr_eq(&active.cancel, cancel))
                 .unwrap_or(false);
             if same {
-                *slot = None;
+                return slot.take().and_then(|active| active.reason);
             }
         }
+        None
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationInfo>> {
@@ -3067,5 +3115,83 @@ mod tests {
         assert!(!stale_db.exists());
         assert!(!stale_wal.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn append_batch_to_todo_only_requeues_when_new_message_inserted() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Service::new(dir.path(), "0.3.0").unwrap();
+        let inner = svc.lock();
+        let created = inner
+            .store
+            .insert_todo_if_new(&NewTodo {
+                msg_key: "cid:1".into(),
+                msg_id: 1,
+                cid: "cid".into(),
+                conv_type: "single".into(),
+                conv_title: "张三".into(),
+                sender_id: 42,
+                sender_name: "张三".into(),
+                title: "订单接口报错".into(),
+                intent: "bug".into(),
+                project_path: "D:/repo/p1".into(),
+                project_ids: vec!["p1".into()],
+                routing_mode: "bound".into(),
+                routing_reason: String::new(),
+                content: "下单接口报 500".into(),
+                images: Vec::new(),
+                msg_time: 1_000,
+                trigger: "direct".into(),
+                created_at: 1_000,
+                custom_prompt: String::new(),
+                context_summary: String::new(),
+            })
+            .unwrap()
+            .unwrap();
+        let detecting = inner.store.take_next_pending().unwrap().unwrap();
+        assert_eq!(detecting.id, created.id);
+        assert_eq!(detecting.status, "detecting");
+        let v0 = inner.store.todo_status_version(&created.id).unwrap();
+
+        let make_msg = |mid: i64, text: &str| ParsedMessage {
+            mid,
+            cid: "cid".into(),
+            sender_id: 42,
+            sender_name: "张三".into(),
+            sender_is_bot: false,
+            created_at: 1_000 + mid * 1_000,
+            content_type: 1,
+            text: text.into(),
+            images: Vec::new(),
+            mentions_me: false,
+            mentions_all: false,
+            is_mine: false,
+            is_system: false,
+            creator_type: 0,
+            quote_mid: None,
+        };
+
+        // 1) 全重复批次：既不应重入队，也不应递增 status_version（外层据此跳过 signal_cancel）
+        let dup_batch = ingest::MessageBatch::from_single(make_msg(1, "下单接口报 500"));
+        let requeued_dup =
+            Service::append_batch_to_todo(&inner.store, &created.id, &dup_batch, true).unwrap();
+        assert!(!requeued_dup);
+        let after_dup = inner.store.get_todo(&created.id).unwrap().unwrap();
+        assert_eq!(after_dup.status, "detecting");
+        assert_eq!(inner.store.todo_status_version(&created.id).unwrap(), v0);
+
+        // 2) 混合批次（前条新消息、末条重复消息）：只要有任意一条新写入仍应触发一次重入队
+        let mut mixed_batch = ingest::MessageBatch::from_single(make_msg(2, "补充堆栈信息"));
+        mixed_batch.messages.push(make_msg(1, "下单接口报 500"));
+        let requeued_mixed =
+            Service::append_batch_to_todo(&inner.store, &created.id, &mixed_batch, true).unwrap();
+        assert!(requeued_mixed);
+        let after_mixed = inner.store.get_todo(&created.id).unwrap().unwrap();
+        assert_eq!(after_mixed.status, "pending");
+        assert_eq!(after_mixed.messages.len(), 2);
+        assert_eq!(
+            inner.store.todo_status_version(&created.id).unwrap(),
+            v0 + 1
+        );
     }
 }

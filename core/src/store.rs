@@ -1148,8 +1148,9 @@ impl AppStore {
         )
     }
 
+    /// 仅插入一条任务消息（`INSERT OR IGNORE` 去重）；若确实插入新行则刷新 `updated_at` 并返回 `true`。
     #[allow(clippy::too_many_arguments)]
-    pub fn append_task_message_with_images(
+    pub fn insert_task_message_with_images(
         &self,
         task_id: &str,
         msg_key: &str,
@@ -1159,9 +1160,8 @@ impl AppStore {
         content: &str,
         msg_time: i64,
         auto_merged: bool,
-        requeue: bool,
         images: &[String],
-    ) -> Result<Todo> {
+    ) -> Result<bool> {
         let id = Uuid::new_v4().to_string();
         let images_json = serde_json::to_string(images)?;
         let inserted = self.conn.execute(
@@ -1183,18 +1183,53 @@ impl AppStore {
         )?;
         if inserted > 0 {
             let now = now_ms();
-            if requeue {
-                self.conn.execute(
-                    "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
-                     status_version = status_version + 1 WHERE id = ?1",
-                    params![task_id, now],
-                )?;
-            } else {
-                self.conn.execute(
-                    "UPDATE todos SET updated_at = ?2 WHERE id = ?1",
-                    params![task_id, now],
-                )?;
-            }
+            self.conn.execute(
+                "UPDATE todos SET updated_at = ?2 WHERE id = ?1",
+                params![task_id, now],
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 将收到新追问消息的任务重新置为 `pending` 并递增 `status_version`，返回是否命中记录。
+    pub fn requeue_todo_for_followup(&self, task_id: &str) -> Result<bool> {
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
+             status_version = status_version + 1 WHERE id = ?1",
+            params![task_id, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_task_message_with_images(
+        &self,
+        task_id: &str,
+        msg_key: &str,
+        sender_id: i64,
+        sender_name: &str,
+        is_mine: bool,
+        content: &str,
+        msg_time: i64,
+        auto_merged: bool,
+        requeue: bool,
+        images: &[String],
+    ) -> Result<Todo> {
+        let inserted = self.insert_task_message_with_images(
+            task_id,
+            msg_key,
+            sender_id,
+            sender_name,
+            is_mine,
+            content,
+            msg_time,
+            auto_merged,
+            images,
+        )?;
+        if inserted && requeue {
+            self.requeue_todo_for_followup(task_id)?;
         }
         self.require_todo(task_id)
     }

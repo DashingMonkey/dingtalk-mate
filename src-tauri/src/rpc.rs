@@ -13,7 +13,6 @@ use dingtalk_mate_core::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
-use tokio::sync::Notify;
 use url::Url;
 
 use crate::{AppState, worker};
@@ -71,9 +70,9 @@ pub async fn dingtalkmate_rpc(
 ) -> Result<Value, String> {
     let state = app.state::<AppState>();
     let service = state.service.clone();
-    let wake = state.wake.clone();
+    let wakes = state.wakes.clone();
     let params = params.unwrap_or(Value::Null);
-    tokio::task::spawn_blocking(move || dispatch(&app, &service, &wake, &method, params))
+    tokio::task::spawn_blocking(move || dispatch(&app, &service, &wakes, &method, params))
         .await
         .map_err(|e| format!("内部任务失败：{e}"))?
 }
@@ -167,7 +166,7 @@ fn open_external_url(raw: &str) -> Result<(), String> {
 fn dispatch(
     app: &AppHandle,
     service: &Arc<Service>,
-    wake: &Arc<Notify>,
+    wakes: &worker::WorkerWakes,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
@@ -292,26 +291,26 @@ fn dispatch(
         "todo.stop" => {
             let id: String = field(&params, "id")?;
             let todo = service.stop_todo(&id).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_detect();
             to_value(todo)
         }
         "todo.setProjects" => {
             let id: String = field(&params, "id")?;
             let project_ids: Vec<String> = field(&params, "projectIds")?;
             let todo = service.set_todo_projects(&id, &project_ids).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_detect();
             to_value(todo)
         }
         "todo.recheck" | "todo.reopen" => {
             let id: String = field(&params, "id")?;
             let todo = service.recheck_todo(&id).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_detect();
             to_value(todo)
         }
         "todo.restore" => {
             let id: String = field(&params, "id")?;
             let todo = service.restore_todo(&id).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_detect();
             to_value(todo)
         }
         "todo.ignore" => {
@@ -350,13 +349,13 @@ fn dispatch(
             let input: ProjectInput =
                 serde_json::from_value(params).map_err(|e| format!("项目参数错误：{e}"))?;
             let saved = service.save_project(input).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_all();
             to_value(saved)
         }
         "project.delete" => {
             let id: String = field(&params, "id")?;
             service.delete_project(&id).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_all();
             ok()
         }
 
@@ -380,12 +379,12 @@ fn dispatch(
             let settings: Settings =
                 serde_json::from_value(params).map_err(|e| format!("设置参数错误：{e}"))?;
             let saved = service.save_settings(settings).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_all();
             to_value(saved)
         }
         "source.refresh" => {
             service.poll_source(true).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_detect();
             worker::emit_changed(app);
             to_value(service.source_status())
         }
@@ -394,7 +393,7 @@ fn dispatch(
             let input: ModelSaveInput =
                 serde_json::from_value(params).map_err(|e| format!("模型配置参数错误：{e}"))?;
             let saved = service.save_model_settings(input).map_err(err)?;
-            wake.notify_one();
+            wakes.wake_all();
             to_value(saved)
         }
         "model.probe" => {
