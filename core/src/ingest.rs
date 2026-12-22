@@ -615,6 +615,8 @@ mod tests {
             tool_trace: vec![],
             messages: vec![],
             duration_ms: None,
+            usage: None,
+            usage_model: String::new(),
             created_at: updated_at,
             updated_at,
             copied_at: None,

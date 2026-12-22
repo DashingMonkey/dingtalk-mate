@@ -362,6 +362,153 @@ pub struct TaskMessage {
     pub auto_merged: bool,
 }
 
+/// 单次或累计的模型 Token 用量（参考 Collate NormalizedUsage 结构，统一兼容多厂商字段）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    fn pick_u64(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<u64> {
+        for key in keys {
+            let Some(val) = obj.get(*key) else {
+                continue;
+            };
+            if let Some(u) = val.as_u64() {
+                return Some(u);
+            }
+            if let Some(f) = val.as_f64() {
+                if f.is_finite() && f >= 0.0 && f <= u64::MAX as f64 {
+                    return Some(f.round() as u64);
+                }
+            }
+        }
+        None
+    }
+
+    /// 从 OpenAI 兼容 `/chat/completions`（含 DeepSeek / GLM / DashScope / Gemini OpenAI 兼容端点及常见网关）
+    /// 的 `usage` 对象提取并归一化用量；若未返回任何有效正数用量，返回 `None`，避免界面出现误导性的 `0 tokens`。
+    pub fn from_api_value(raw: &serde_json::Value) -> Option<Self> {
+        let obj = raw.as_object()?;
+        let input_tokens =
+            Self::pick_u64(obj, &["prompt_tokens", "input_tokens", "inputTokens"]).unwrap_or(0);
+        let output_tokens = Self::pick_u64(
+            obj,
+            &["completion_tokens", "output_tokens", "outputTokens"],
+        )
+        .unwrap_or(0);
+        let summed = input_tokens.saturating_add(output_tokens);
+        let raw_total = Self::pick_u64(obj, &["total_tokens", "totalTokens"]);
+        let total_tokens = match raw_total {
+            Some(t) if t > 0 => t.max(summed),
+            _ => summed,
+        };
+        if total_tokens == 0 {
+            return None;
+        }
+
+        let prompt_details = obj
+            .get("prompt_tokens_details")
+            .or_else(|| obj.get("input_tokens_details"))
+            .and_then(|v| v.as_object());
+        let completion_details = obj
+            .get("completion_tokens_details")
+            .or_else(|| obj.get("output_tokens_details"))
+            .and_then(|v| v.as_object());
+
+        let raw_cached = prompt_details
+            .and_then(|d| Self::pick_u64(d, &["cached_tokens", "cachedTokens"]))
+            .or_else(|| {
+                Self::pick_u64(
+                    obj,
+                    &[
+                        "prompt_cache_hit_tokens",
+                        "cache_read_input_tokens",
+                        "cached_tokens",
+                        "cachedInputTokens",
+                    ],
+                )
+            });
+        let raw_reasoning = completion_details
+            .and_then(|d| Self::pick_u64(d, &["reasoning_tokens", "reasoningTokens"]))
+            .or_else(|| Self::pick_u64(obj, &["reasoning_tokens", "reasoningTokens"]));
+
+        let cached_input_tokens = raw_cached.filter(|&v| v > 0).map(|v| {
+            if input_tokens > 0 {
+                v.min(input_tokens)
+            } else {
+                v
+            }
+        });
+        let reasoning_tokens = raw_reasoning.filter(|&v| v > 0).map(|v| {
+            if output_tokens > 0 {
+                v.min(output_tokens)
+            } else {
+                v
+            }
+        });
+
+        Some(Self {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cached_input_tokens,
+            reasoning_tokens,
+        })
+    }
+
+    pub fn is_positive(&self) -> bool {
+        self.total_tokens > 0
+    }
+
+    pub fn add_assign_usage(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        let summed = self.input_tokens.saturating_add(self.output_tokens);
+        self.total_tokens = self
+            .total_tokens
+            .saturating_add(other.total_tokens)
+            .max(summed);
+        let cached = self
+            .cached_input_tokens
+            .unwrap_or(0)
+            .saturating_add(other.cached_input_tokens.unwrap_or(0));
+        self.cached_input_tokens = (cached > 0).then_some(if self.input_tokens > 0 {
+            cached.min(self.input_tokens)
+        } else {
+            cached
+        });
+        let reasoning = self
+            .reasoning_tokens
+            .unwrap_or(0)
+            .saturating_add(other.reasoning_tokens.unwrap_or(0));
+        self.reasoning_tokens = (reasoning > 0).then_some(if self.output_tokens > 0 {
+            reasoning.min(self.output_tokens)
+        } else {
+            reasoning
+        });
+    }
+
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(mut lhs), Some(rhs)) => {
+                lhs.add_assign_usage(&rhs);
+                lhs.is_positive().then_some(lhs)
+            }
+            (Some(lhs), None) => lhs.is_positive().then_some(lhs),
+            (None, Some(rhs)) => rhs.is_positive().then_some(rhs),
+            (None, None) => None,
+        }
+    }
+}
+
 /// AI 只读工具调用轨迹条目。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -414,6 +561,12 @@ pub struct Todo {
     #[serde(default)]
     pub messages: Vec<TaskMessage>,
     pub duration_ms: Option<i64>,
+    /// 本任务累计消耗的模型 Token 用量（含分诊与各轮只读分析）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    /// 最近一次产生 Token 消耗的模型名
+    #[serde(default)]
+    pub usage_model: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub copied_at: Option<i64>,
@@ -448,6 +601,8 @@ pub struct NewTodo {
     pub created_at: i64,
     pub custom_prompt: String,
     pub context_summary: String,
+    pub usage: Option<TokenUsage>,
+    pub usage_model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -530,6 +685,8 @@ pub struct TriageLogEntry {
     pub raw_response: String,
     pub decision_json: String,
     pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     pub created_at: i64,
 }
 
@@ -553,6 +710,8 @@ pub struct DetectionRunEntry {
     /// ok | failed | cancelled
     pub status: String,
     pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub tool_trace: Vec<ToolTraceEntry>,
     pub raw_output: String,
@@ -647,5 +806,49 @@ mod tests {
         assert!(!is_loopback_base_url("http://localhost.evil.com/v1"));
         assert!(!is_loopback_base_url("https://api.example.com/127.0.0.1"));
         assert!(!is_loopback_base_url(""));
+    }
+
+    #[test]
+    fn token_usage_normalizes_dialects_and_merges() {
+        assert!(TokenUsage::from_api_value(&serde_json::json!({})).is_none());
+        assert!(
+            TokenUsage::from_api_value(&serde_json::json!({
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0
+            }))
+            .is_none()
+        );
+
+        let openai = TokenUsage::from_api_value(&serde_json::json!({
+            "prompt_tokens": 12000,
+            "completion_tokens": 3000,
+            "total_tokens": 15000,
+            "prompt_tokens_details": { "cached_tokens": 8000 },
+            "completion_tokens_details": { "reasoning_tokens": 1200 }
+        }))
+        .unwrap();
+        assert_eq!(openai.input_tokens, 12000);
+        assert_eq!(openai.output_tokens, 3000);
+        assert_eq!(openai.total_tokens, 15000);
+        assert_eq!(openai.cached_input_tokens, Some(8000));
+        assert_eq!(openai.reasoning_tokens, Some(1200));
+
+        let deepseek = TokenUsage::from_api_value(&serde_json::json!({
+            "prompt_tokens": 5000,
+            "completion_tokens": 1000,
+            "prompt_cache_hit_tokens": 3500
+        }))
+        .unwrap();
+        assert_eq!(deepseek.total_tokens, 6000);
+        assert_eq!(deepseek.cached_input_tokens, Some(3500));
+        assert_eq!(deepseek.reasoning_tokens, None);
+
+        let merged = TokenUsage::merge(Some(openai), Some(deepseek)).unwrap();
+        assert_eq!(merged.input_tokens, 17000);
+        assert_eq!(merged.output_tokens, 4000);
+        assert_eq!(merged.total_tokens, 21000);
+        assert_eq!(merged.cached_input_tokens, Some(11500));
+        assert_eq!(merged.reasoning_tokens, Some(1200));
     }
 }

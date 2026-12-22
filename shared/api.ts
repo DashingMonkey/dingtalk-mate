@@ -127,6 +127,14 @@ export interface TaskMessage {
   autoMerged: boolean;
 }
 
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
+}
+
 export interface ToolTraceEntry {
   tool: string;
   project: string;
@@ -162,6 +170,8 @@ export interface Todo {
   toolTrace: ToolTraceEntry[];
   messages: TaskMessage[];
   durationMs: number | null;
+  usage?: TokenUsage | null;
+  usageModel?: string;
   createdAt: number;
   updatedAt: number;
   copiedAt: number | null;

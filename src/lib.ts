@@ -169,18 +169,50 @@ export const STATUS_META: Record<TodoStatus, { label: string; tone: string }> = 
   ignored: { label: '已过滤', tone: 'muted' },
 };
 
-export function formatRelativeTime(ms: number | null | undefined): string {
+export function formatDateTime(ms: number | null | undefined): string {
   if (!ms) return '—';
-  const diff = Date.now() - ms;
-  if (diff < 60_000) return '刚刚';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+export function formatRelativeTime(ms: number | null | undefined, now = Date.now()): string {
+  if (!ms) return '—';
+  const diff = now - ms;
+  if (diff >= -60_000 && diff < 60_000) return '刚刚';
+  if (diff >= 60_000 && diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff >= 3_600_000 && diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
   const d = new Date(ms);
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
+  if (d.getFullYear() !== new Date(now).getFullYear()) {
+    return `${d.getFullYear()}-${m}-${day} ${hh}:${mm}`;
+  }
   return `${m}-${day} ${hh}:${mm}`;
+}
+
+/**
+ * 任务卡片展示与排序使用的消息时间：取触发消息及讨论时间线中最新消息的钉钉时间戳，
+ * 忽略任务完成后静默挂载的收尾客套消息；避免标记完成、作废、复制或编辑草稿刷新 updatedAt
+ * 后把老任务误显示为「刚刚」。
+ */
+export function taskMessageTime(
+  todo: Pick<Todo, 'msgTime' | 'createdAt' | 'updatedAt' | 'completedAt' | 'status' | 'messages'>,
+): number {
+  let latest = todo.msgTime > 0 ? todo.msgTime : 0;
+  const cutoff = todo.status === 'done' && todo.completedAt ? todo.completedAt : null;
+  for (const m of todo.messages) {
+    if (m.msgTime <= 0) continue;
+    if (cutoff && m.autoMerged && m.msgTime > cutoff) continue;
+    if (m.msgTime > latest) latest = m.msgTime;
+  }
+  return latest || todo.createdAt || todo.updatedAt;
 }
 
 export function formatTime(ms: number | null | undefined): string {

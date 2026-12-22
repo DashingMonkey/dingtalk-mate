@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Ban,
@@ -11,8 +11,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { INTENT_META, formatRelativeTime, isActiveStatus, sourceLabel } from '../lib';
+import { INTENT_META, formatDateTime, formatRelativeTime, isActiveStatus, sourceLabel, taskMessageTime } from '../lib';
 import { type DeskTab, useApp } from '../state';
+import { formatTokenCompact, formatUsageSummaryTitle, normalizeUsage } from '../usage';
 import type { TaskIntent, Todo } from '../../shared/api';
 import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
@@ -72,7 +73,14 @@ export function Inbox() {
   const [anchorId, setAnchorId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [acting, setActing] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const listRootRef = useRef<HTMLDivElement>(null);
+
+  // 定时刷新相对时间显示（刚刚 / X 分钟前），避免页面空闲时时间停滞
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const counts = {
     active: todos.filter((t) => isActiveStatus(t.status)).length,
@@ -81,7 +89,13 @@ export function Inbox() {
     ignored: todos.filter((t) => t.status === 'ignored').length,
   };
 
-  const tabTodos = todos.filter((t) => matchTab(t, deskTab));
+  const tabTodos = useMemo(
+    () =>
+      todos
+        .filter((t) => matchTab(t, deskTab))
+        .sort((a, b) => taskMessageTime(b) - taskMessageTime(a) || b.createdAt - a.createdAt),
+    [todos, deskTab],
+  );
   const intentCount = (intent: TaskIntent) => tabTodos.filter((t) => t.intent === intent).length;
   const visibleIntents = FILTER_INTENTS.filter((intent) => intent === intentFilter || intentCount(intent) > 0);
 
@@ -362,6 +376,12 @@ export function Inbox() {
                 .filter((n): n is string => Boolean(n));
               const isMulti = multiSelected.has(todo.id);
               const analyzing = todo.status === 'detecting';
+              const msgTs = taskMessageTime(todo);
+              const timeTitle =
+                todo.status === 'done' && todo.completedAt
+                  ? `消息时间：${formatDateTime(msgTs)}\n完成时间：${formatDateTime(todo.completedAt)}`
+                  : `消息时间：${formatDateTime(msgTs)}`;
+              const usage = normalizeUsage(todo.usage);
 
               return (
                 <button
@@ -410,7 +430,9 @@ export function Inbox() {
                       {todo.routingMode === 'fallback' && <span className="proj-pill fallback">兜底</span>}
                       {todo.routingMode === 'unassigned' && <span className="proj-pill fallback">待选项目</span>}
                     </div>
-                    <span className="task-card-time">{formatRelativeTime(todo.updatedAt)}</span>
+                    <span className="task-card-time" title={timeTitle}>
+                      {formatRelativeTime(msgTs, nowMs)}
+                    </span>
                   </div>
 
                   <div className="task-card-title">{todo.title || todo.content}</div>
@@ -436,10 +458,22 @@ export function Inbox() {
                       )}
                       <span className="task-card-source">{sourceLabel(todo)}</span>
                     </span>
-                    {todo.messages.length > 1 && (
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                        <MessageSquare size={11} />
-                        {todo.messages.length} 条讨论
+                    {(usage || todo.messages.length > 1) && (
+                      <span className="task-card-foot-right">
+                        {usage && (
+                          <span
+                            className={`mono task-card-tokens${analyzing ? ' is-live' : ''}`}
+                            title={formatUsageSummaryTitle(usage, todo.toolTrace.length)}
+                          >
+                            {formatTokenCompact(usage.totalTokens)} tokens
+                          </span>
+                        )}
+                        {todo.messages.length > 1 && (
+                          <span className="task-card-msg-count">
+                            <MessageSquare size={11} />
+                            {todo.messages.length} 条讨论
+                          </span>
+                        )}
                       </span>
                     )}
                   </div>
@@ -452,7 +486,7 @@ export function Inbox() {
 
       {/* Right Detail Pane */}
       {selected ? (
-        <TodoDetail key={selected.id} todo={selected} />
+        <TodoDetail key={selected.id} todo={selected} nowMs={nowMs} />
       ) : (
         <div className="empty-state">
           <InboxIcon size={34} />

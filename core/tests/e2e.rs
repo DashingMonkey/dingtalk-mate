@@ -79,13 +79,13 @@ fn start_mock_llm_server() -> String {
                 if msg_count <= 2 {
                     (
                         "200 OK",
-                        r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"list_dir","arguments":"{}"}}]}}]}"#
+                        r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"list_dir","arguments":"{}"}}]}}],"usage":{"prompt_tokens":1200,"completion_tokens":180,"total_tokens":1380,"prompt_tokens_details":{"cached_tokens":600}}}"#
                             .to_string(),
                     )
                 } else {
                     (
                         "200 OK",
-                        r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- **根因定位**：在本地项目定位到核心处理分支空值判断缺失。\n## 建议回复\n已定位原因，稍后补上判空修复。"}}]}"###
+                        r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- **根因定位**：在本地项目定位到核心处理分支空值判断缺失。\n## 建议回复\n已定位原因，稍后补上判空修复。"}}],"usage":{"prompt_tokens":1800,"completion_tokens":320,"total_tokens":2120,"prompt_tokens_details":{"cached_tokens":1100},"completion_tokens_details":{"reasoning_tokens":150}}}"###
                             .to_string(),
                     )
                 }
@@ -126,7 +126,12 @@ fn start_mock_llm_server() -> String {
                                 "role": "assistant",
                                 "content": decision.to_string()
                             }
-                        }]
+                        }],
+                        "usage": {
+                            "prompt_tokens": 500,
+                            "completion_tokens": 100,
+                            "total_tokens": 600
+                        }
                     });
                     ("200 OK", payload.to_string())
                 } else {
@@ -535,12 +540,18 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     assert!(!changed_again);
     assert_eq!(service.list_todos().unwrap().len(), 2);
 
-    // 真实分析链路检测（对接本地 mock OpenAI 接口）：验证进入 detecting 时先释放锁再回调
+    // 真实分析链路检测（对接本地 mock OpenAI 接口）：验证进入 detecting 时先释放锁再回调，且逐轮实时累计 Token 用量
     let mut saw_detecting_in_hook = false;
+    let mut live_token_snapshots: Vec<u64> = Vec::new();
     let processed = service
         .run_one_detection_with_hook(|| {
             let snapshot = service.list_todos().unwrap();
-            saw_detecting_in_hook = snapshot.iter().any(|t| t.status == "detecting");
+            if let Some(detecting) = snapshot.iter().find(|t| t.status == "detecting") {
+                saw_detecting_in_hook = true;
+                if let Some(u) = &detecting.usage {
+                    live_token_snapshots.push(u.total_tokens);
+                }
+            }
         })
         .unwrap();
     assert!(processed);
@@ -548,12 +559,26 @@ fn service_ingests_projects_bindings_and_runs_detection() {
         saw_detecting_in_hook,
         "on_started 回调触发时锁应已释放且任务已落库为 detecting"
     );
+    assert!(
+        live_token_snapshots.len() >= 2,
+        "每轮分析完成后应实时落库并推送增量 Token 用量：{live_token_snapshots:?}"
+    );
     let after = service.bootstrap().unwrap();
     let reviewing_todo = after
         .todos
         .iter()
         .find(|t| t.status == "reviewing")
         .unwrap();
+    let usage = reviewing_todo
+        .usage
+        .as_ref()
+        .expect("分析完成的任务应记录累计 Token 用量");
+    // 两轮检测合计 1380 + 2120 = 3500；若是带追问归并的 g1 任务还会额外含分诊 600 tokens
+    let expected_base = if reviewing_todo.cid == "g1" { 600 } else { 0 };
+    assert_eq!(usage.total_tokens, expected_base + 3500);
+    assert_eq!(usage.cached_input_tokens, Some(1700));
+    assert_eq!(usage.reasoning_tokens, Some(150));
+    assert_eq!(reviewing_todo.usage_model, "mock-model");
     let report_md = reviewing_todo.report_md.as_deref().unwrap_or("");
     assert!(!report_md.is_empty());
     assert!(report_md.contains("根因定位") || report_md.contains("来源位置"));
@@ -630,6 +655,11 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     assert_eq!(rerun_done.status, "reviewing");
     assert_eq!(rerun_done.project_ids, vec![rec.id.clone()]);
     assert!(rerun_done.report_md.is_some());
+    assert_eq!(
+        rerun_done.usage.as_ref().map(|u| u.total_tokens),
+        Some(expected_base + 7000),
+        "重新分析应累加到该任务总 Token 消耗"
+    );
 
     // 复制答案时提示加入关联：命中新项目且未绑定 → 返回候选；确认后写入自动关联
     let billing = service
@@ -1336,6 +1366,8 @@ fn audit_records_and_exports_interleaved_markdown_with_post_done_replies() {
     assert!(exported.markdown.contains("大家先看下测试环境订单导入"));
     assert!(exported.markdown.contains("[AI 触发 / 分诊]"));
     assert!(exported.markdown.contains("[AI 分析 #1]"));
+    assert!(exported.markdown.contains("3500 tokens"));
+    assert!(exported.markdown.contains("累计 Token 用量："));
     assert!(exported.markdown.contains("AI 自动生成的回复（原版）"));
     assert!(exported.markdown.contains("已定位原因，稍后补上判空修复。"));
     assert!(exported.markdown.contains("应用内人工修改后的草稿"));

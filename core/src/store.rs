@@ -9,7 +9,7 @@ use crate::{
     error::{CoreError, Result},
     model::{
         AuditStats, Binding, BindingInput, ConversationInfo, DetectionRunEntry, ModelSettings,
-        NewTodo, Project, ProjectInput, Settings, TaskMessage, Todo, ToolTraceEntry,
+        NewTodo, Project, ProjectInput, Settings, TaskMessage, Todo, TokenUsage, ToolTraceEntry,
         TriageLogEntry, now_ms,
     },
 };
@@ -94,7 +94,9 @@ CREATE TABLE IF NOT EXISTS todos (
   tool_trace_json  TEXT NOT NULL DEFAULT '[]',
   context_summary  TEXT NOT NULL DEFAULT '',
   status_version   INTEGER NOT NULL DEFAULT 0,
-  images_json      TEXT NOT NULL DEFAULT '[]'
+  images_json      TEXT NOT NULL DEFAULT '[]',
+  usage_json       TEXT,
+  usage_model      TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS task_messages (
@@ -135,6 +137,7 @@ CREATE TABLE IF NOT EXISTS triage_logs (
   raw_response      TEXT NOT NULL DEFAULT '',
   decision_json     TEXT NOT NULL DEFAULT '',
   duration_ms       INTEGER NOT NULL DEFAULT 0,
+  usage_json        TEXT,
   created_at        INTEGER NOT NULL
 );
 
@@ -152,6 +155,7 @@ CREATE TABLE IF NOT EXISTS detection_runs (
   finish_reason     TEXT,
   status            TEXT NOT NULL DEFAULT 'ok',
   duration_ms       INTEGER NOT NULL DEFAULT 0,
+  usage_json        TEXT,
   tool_trace_json   TEXT NOT NULL DEFAULT '[]',
   raw_output        TEXT NOT NULL DEFAULT '',
   report_md         TEXT,
@@ -176,7 +180,7 @@ const TODO_COLS: &str = "id, msg_key, msg_id, cid, conv_type, conv_title, sender
                           content, msg_time, trigger, status, error, report_md, reply_draft, dsh_duration_ms, \
                           created_at, updated_at, copied_at, completed_at, custom_prompt, title, intent, \
                           project_ids_json, routing_mode, routing_reason, sql_snippet, tool_trace_json, \
-                          context_summary, images_json";
+                          context_summary, images_json, usage_json, usage_model";
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -252,6 +256,13 @@ fn row_to_todo(row: &Row<'_>) -> rusqlite::Result<Todo> {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
+        usage: row
+            .get::<_, Option<String>>(31)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<TokenUsage>(&s).ok())
+            .filter(|u| u.is_positive()),
+        usage_model: row.get::<_, String>(32).unwrap_or_default(),
         messages: Vec::new(),
     })
 }
@@ -380,6 +391,15 @@ impl AppStore {
             "images_json",
             "images_json TEXT NOT NULL DEFAULT '[]'",
         )?;
+        ensure_column(&conn, "todos", "usage_json", "usage_json TEXT")?;
+        ensure_column(
+            &conn,
+            "todos",
+            "usage_model",
+            "usage_model TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(&conn, "triage_logs", "usage_json", "usage_json TEXT")?;
+        ensure_column(&conn, "detection_runs", "usage_json", "usage_json TEXT")?;
 
         let store = Self { conn };
         store.migrate_legacy_rules_if_needed()?;
@@ -1352,11 +1372,17 @@ impl AppStore {
         let project_ids_json = serde_json::to_string(&todo.project_ids)?;
         let images_json = serde_json::to_string(&todo.images)?;
         let first_images_json = serde_json::to_string(first_msg_images)?;
+        let usage_json = todo
+            .usage
+            .as_ref()
+            .filter(|u| u.is_positive())
+            .and_then(|u| serde_json::to_string(u).ok());
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO todos (id, msg_key, msg_id, cid, conv_type, conv_title, sender_id, sender_name, \
                  project_path, content, msg_time, trigger, status, created_at, updated_at, custom_prompt, \
-                 title, intent, project_ids_json, routing_mode, routing_reason, context_summary, images_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                 title, intent, project_ids_json, routing_mode, routing_reason, context_summary, images_json, \
+                 usage_json, usage_model) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 id,
                 todo.msg_key,
@@ -1378,7 +1404,9 @@ impl AppStore {
                 todo.routing_mode,
                 todo.routing_reason,
                 todo.context_summary,
-                images_json
+                images_json,
+                usage_json,
+                todo.usage_model
             ],
         )?;
         if changed == 0 {
@@ -1881,6 +1909,41 @@ impl AppStore {
         Ok(changed > 0)
     }
 
+    /// 累加任务累计消耗的模型 Token 用量（事务内原子读改写，不刷新 `updated_at`、不改动 `status` 或 `status_version`，
+    /// 避免在分析中实时写入用量时影响冷却窗或乐观锁）。
+    pub fn add_todo_usage(&self, id: &str, delta: &TokenUsage, model: &str) -> Result<bool> {
+        if !delta.is_positive() {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT usage_json, usage_model FROM todos WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((prev_json, prev_model)) = existing else {
+            return Ok(false);
+        };
+        let prev = prev_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<TokenUsage>(s).ok());
+        let merged = TokenUsage::merge(prev, Some(delta.clone()));
+        let next_json = merged.as_ref().and_then(|u| serde_json::to_string(u).ok());
+        let next_model = if !model.trim().is_empty() {
+            model.trim().to_string()
+        } else {
+            prev_model
+        };
+        let changed = tx.execute(
+            "UPDATE todos SET usage_json = ?2, usage_model = ?3 WHERE id = ?1",
+            params![id, next_json, next_model],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     pub fn save_draft(&self, id: &str, reply: &str) -> Result<Todo> {
         let now = now_ms();
         self.conn.execute(
@@ -1969,13 +2032,18 @@ impl AppStore {
             entry.id.clone()
         };
         let msg_keys_json = serde_json::to_string(&entry.msg_keys)?;
+        let usage_json = entry
+            .usage
+            .as_ref()
+            .filter(|u| u.is_positive())
+            .and_then(|u| serde_json::to_string(u).ok());
         self.conn.execute(
             "INSERT INTO triage_logs \
              (id, cid, conv_type, conv_title, sender_id, sender_name, msg_keys_json, \
               first_msg_time, last_msg_time, content, image_count, mentions_me, mentions_all, \
               quote_mid, trigger, is_outbound_reply, stage, outcome, matched_rule, \
-              target_todo_id, model, raw_response, decision_json, duration_ms, created_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+              target_todo_id, model, raw_response, decision_json, duration_ms, usage_json, created_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
             params![
                 id,
                 entry.cid,
@@ -2001,6 +2069,7 @@ impl AppStore {
                 entry.raw_response,
                 entry.decision_json,
                 entry.duration_ms,
+                usage_json,
                 entry.created_at,
             ],
         )?;
@@ -2022,12 +2091,17 @@ impl AppStore {
         let project_ids_json = serde_json::to_string(&entry.project_ids)?;
         let project_names_json = serde_json::to_string(&entry.project_names)?;
         let tool_trace_json = serde_json::to_string(&entry.tool_trace)?;
+        let usage_json = entry
+            .usage
+            .as_ref()
+            .filter(|u| u.is_positive())
+            .and_then(|u| serde_json::to_string(u).ok());
         self.conn.execute(
             "INSERT INTO detection_runs \
              (id, todo_id, run_seq, model, thinking, project_ids_json, project_names_json, \
-              allow_expand, expanded, rounds, finish_reason, status, duration_ms, \
+              allow_expand, expanded, rounds, finish_reason, status, duration_ms, usage_json, \
               tool_trace_json, raw_output, report_md, ai_reply_draft, sql_snippet, error, created_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             params![
                 id,
                 entry.todo_id,
@@ -2042,6 +2116,7 @@ impl AppStore {
                 entry.finish_reason,
                 entry.status,
                 entry.duration_ms,
+                usage_json,
                 tool_trace_json,
                 entry.raw_output,
                 entry.report_md,
@@ -2074,7 +2149,7 @@ impl AppStore {
                 "SELECT id, cid, conv_type, conv_title, sender_id, sender_name, msg_keys_json, \
                         first_msg_time, last_msg_time, content, image_count, mentions_me, mentions_all, \
                         quote_mid, trigger, is_outbound_reply, stage, outcome, matched_rule, \
-                        target_todo_id, model, raw_response, decision_json, duration_ms, created_at \
+                        target_todo_id, model, raw_response, decision_json, duration_ms, usage_json, created_at \
                  FROM triage_logs \
                  WHERE cid IN ({placeholders}) AND last_msg_time >= ?1 AND first_msg_time <= ?2 \
                  ORDER BY first_msg_time ASC, created_at ASC"
@@ -2104,7 +2179,7 @@ impl AppStore {
             "SELECT id, cid, conv_type, conv_title, sender_id, sender_name, msg_keys_json, \
                     first_msg_time, last_msg_time, content, image_count, mentions_me, mentions_all, \
                     quote_mid, trigger, is_outbound_reply, stage, outcome, matched_rule, \
-                    target_todo_id, model, raw_response, decision_json, duration_ms, created_at \
+                    target_todo_id, model, raw_response, decision_json, duration_ms, usage_json, created_at \
              FROM triage_logs WHERE target_todo_id = ?1 ORDER BY first_msg_time ASC, created_at ASC",
         )?;
         let rows = stmt
@@ -2144,7 +2219,7 @@ impl AppStore {
                 .join(", ");
             let sql = format!(
                 "SELECT id, todo_id, run_seq, model, thinking, project_ids_json, project_names_json, \
-                        allow_expand, expanded, rounds, finish_reason, status, duration_ms, \
+                        allow_expand, expanded, rounds, finish_reason, status, duration_ms, usage_json, \
                         tool_trace_json, raw_output, report_md, ai_reply_draft, sql_snippet, error, created_at \
                  FROM detection_runs WHERE todo_id IN ({placeholders}) ORDER BY todo_id ASC, run_seq ASC"
             );
@@ -2219,14 +2294,20 @@ fn row_to_triage_log(row: &Row<'_>) -> rusqlite::Result<TriageLogEntry> {
         raw_response: row.get(21)?,
         decision_json: row.get(22)?,
         duration_ms: row.get(23)?,
-        created_at: row.get(24)?,
+        usage: row
+            .get::<_, Option<String>>(24)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<TokenUsage>(&s).ok())
+            .filter(|u| u.is_positive()),
+        created_at: row.get(25)?,
     })
 }
 
 fn row_to_detection_run(row: &Row<'_>) -> rusqlite::Result<DetectionRunEntry> {
     let project_ids_json: String = row.get(5)?;
     let project_names_json: String = row.get(6)?;
-    let tool_trace_json: String = row.get(13)?;
+    let tool_trace_json: String = row.get(14)?;
     Ok(DetectionRunEntry {
         id: row.get(0)?,
         todo_id: row.get(1)?,
@@ -2241,13 +2322,19 @@ fn row_to_detection_run(row: &Row<'_>) -> rusqlite::Result<DetectionRunEntry> {
         finish_reason: row.get(10)?,
         status: row.get(11)?,
         duration_ms: row.get(12)?,
+        usage: row
+            .get::<_, Option<String>>(13)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<TokenUsage>(&s).ok())
+            .filter(|u| u.is_positive()),
         tool_trace: serde_json::from_str(&tool_trace_json).unwrap_or_default(),
-        raw_output: row.get(14)?,
-        report_md: row.get(15)?,
-        ai_reply_draft: row.get(16)?,
-        sql_snippet: row.get(17)?,
-        error: row.get(18)?,
-        created_at: row.get(19)?,
+        raw_output: row.get(15)?,
+        report_md: row.get(16)?,
+        ai_reply_draft: row.get(17)?,
+        sql_snippet: row.get(18)?,
+        error: row.get(19)?,
+        created_at: row.get(20)?,
     })
 }
 
@@ -2339,6 +2426,8 @@ mod tests {
             created_at: 1000,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            usage: None,
+            usage_model: String::new(),
         };
         let todo = store.insert_todo_if_new(&new).unwrap().unwrap();
         assert_eq!(todo.messages.len(), 1);
@@ -2420,6 +2509,8 @@ mod tests {
             created_at: 1000,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            usage: None,
+            usage_model: String::new(),
         };
         let todo = store.insert_todo_if_new(&new).unwrap().unwrap();
         let taken = store.take_next_pending().unwrap().unwrap();
@@ -2485,6 +2576,8 @@ mod tests {
             created_at: 1000,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            usage: None,
+            usage_model: String::new(),
         };
         let todo = store.insert_todo_if_new(&new).unwrap().unwrap();
         let taken = store.take_next_pending().unwrap().unwrap();
@@ -2568,6 +2661,8 @@ mod tests {
             created_at: 1000,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            usage: None,
+            usage_model: String::new(),
         };
         let todo = store.insert_todo_if_new(&new).unwrap().unwrap();
 
@@ -2739,6 +2834,8 @@ mod tests {
             created_at: 1000,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            usage: None,
+            usage_model: String::new(),
         };
         let todo = store.insert_todo_if_new(&new).unwrap().unwrap();
         assert!(store.restore_todo(&todo.id).is_err());
@@ -2797,6 +2894,8 @@ mod tests {
             created_at: 1000,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            usage: None,
+            usage_model: String::new(),
         };
         let todo = store.insert_todo_if_new(&new).unwrap().unwrap();
         assert_eq!(
@@ -2879,6 +2978,8 @@ mod tests {
                     created_at: 10_000,
                     custom_prompt: String::new(),
                     context_summary: String::new(),
+                    usage: None,
+                    usage_model: String::new(),
                 },
                 "测试",
                 &[],
@@ -2911,6 +3012,7 @@ mod tests {
                 raw_response: String::new(),
                 decision_json: String::new(),
                 duration_ms: 10,
+                usage: None,
                 created_at: 10_000,
             })
             .unwrap();
@@ -2929,6 +3031,7 @@ mod tests {
                 finish_reason: Some("stop".into()),
                 status: "ok".into(),
                 duration_ms: 20,
+                usage: None,
                 tool_trace: vec![],
                 raw_output: String::new(),
                 report_md: Some("r".into()),
@@ -2989,6 +3092,8 @@ mod tests {
                     created_at: 10_000,
                     custom_prompt: String::new(),
                     context_summary: String::new(),
+                    usage: None,
+                    usage_model: String::new(),
                 },
                 "帮我看下",
                 &[],
@@ -3023,5 +3128,75 @@ mod tests {
         assert_eq!(ignored.status, "ignored");
         let restored = store.restore_todo(&todo.id).unwrap();
         assert_eq!(restored.status, "stopped");
+    }
+
+    #[test]
+    fn todo_usage_accumulates_without_mutating_timestamps_and_survives_recheck() {
+        let (_dir, store) = open_temp();
+        let u1 = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 200,
+            total_tokens: 1200,
+            cached_input_tokens: Some(400),
+            reasoning_tokens: None,
+        };
+        let todo = store
+            .insert_todo_if_new(&NewTodo {
+                msg_key: "cid_u:1".into(),
+                msg_id: 1,
+                cid: "cid_u".into(),
+                conv_type: "single".into(),
+                conv_title: "张三".into(),
+                sender_id: 42,
+                sender_name: "张三".into(),
+                title: "用量测试".into(),
+                intent: "bug".into(),
+                project_path: "D:/repo".into(),
+                project_ids: vec!["p1".into()],
+                routing_mode: "bound".into(),
+                routing_reason: String::new(),
+                content: "报错".into(),
+                images: vec![],
+                msg_time: 10_000,
+                trigger: "direct".into(),
+                created_at: 10_000,
+                custom_prompt: String::new(),
+                context_summary: String::new(),
+                usage: Some(u1.clone()),
+                usage_model: "deepseek-flash".into(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(todo.usage, Some(u1));
+        assert_eq!(todo.usage_model, "deepseek-flash");
+
+        let v0 = store.todo_status_version(&todo.id).unwrap();
+        let u2 = TokenUsage {
+            input_tokens: 3000,
+            output_tokens: 500,
+            total_tokens: 3500,
+            cached_input_tokens: Some(2000),
+            reasoning_tokens: Some(300),
+        };
+        assert!(
+            store
+                .add_todo_usage(&todo.id, &u2, "deepseek-v4-pro")
+                .unwrap()
+        );
+        let after = store.get_todo(&todo.id).unwrap().unwrap();
+        assert_eq!(after.updated_at, todo.updated_at, "累加用量不应刷新 updated_at");
+        assert_eq!(store.todo_status_version(&todo.id).unwrap(), v0);
+        assert_eq!(after.usage_model, "deepseek-v4-pro");
+        let usage = after.usage.unwrap();
+        assert_eq!(usage.input_tokens, 4000);
+        assert_eq!(usage.output_tokens, 700);
+        assert_eq!(usage.total_tokens, 4700);
+        assert_eq!(usage.cached_input_tokens, Some(2400));
+        assert_eq!(usage.reasoning_tokens, Some(300));
+
+        // 重新分析后累计用量与模型名应保留
+        let rechecked = store.recheck_todo(&todo.id).unwrap();
+        assert_eq!(rechecked.usage, Some(usage));
+        assert_eq!(rechecked.usage_model, "deepseek-v4-pro");
     }
 }

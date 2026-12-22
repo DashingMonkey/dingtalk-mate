@@ -24,7 +24,9 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     error::{CoreError, Result},
-    model::{ModelProbe, ModelSettings, Project, RemoteModelInfo, Todo, ToolTraceEntry},
+    model::{
+        ModelProbe, ModelSettings, Project, RemoteModelInfo, Todo, TokenUsage, ToolTraceEntry,
+    },
 };
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 18_000;
@@ -263,6 +265,7 @@ pub struct DetectionOutcome {
     pub tool_trace: Vec<ToolTraceEntry>,
     pub expanded: bool,
     pub raw_output: String,
+    pub usage: Option<TokenUsage>,
 }
 
 /// 带审计轨迹的分诊输出。
@@ -274,6 +277,7 @@ pub struct TriageOutcome {
     pub matched_rule: String,
     pub raw_response: String,
     pub duration_ms: i64,
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1826,6 +1830,7 @@ struct RawReply {
 struct ChatReply {
     message: Value,
     finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
 }
 
 struct ChatClient<'a> {
@@ -1910,9 +1915,11 @@ impl<'a> ChatClient<'a> {
                             .pointer("/choices/0/finish_reason")
                             .and_then(Value::as_str)
                             .map(|s| s.to_string());
+                        let usage = value.get("usage").and_then(TokenUsage::from_api_value);
                         return Ok(ChatReply {
                             message,
                             finish_reason,
+                            usage,
                         });
                     }
                     let code = reply.status;
@@ -2166,10 +2173,11 @@ pub fn triage_message_with_trace(
             matched_rule: "obvious_chitchat".into(),
             raw_response: String::new(),
             duration_ms: started.elapsed().as_millis() as i64,
+            usage: None,
         };
     }
 
-    let heuristic = |auto_merge_flag: bool, rule: &str, raw_err: String| {
+    let heuristic = |auto_merge_flag: bool, rule: &str, raw_err: String, usage: Option<TokenUsage>| {
         let fallback_ctx = TriageContext {
             auto_merge: auto_merge_flag,
             ..*ctx
@@ -2180,6 +2188,7 @@ pub fn triage_message_with_trace(
             matched_rule: rule.into(),
             raw_response: raw_err,
             duration_ms: started.elapsed().as_millis() as i64,
+            usage,
         }
     };
 
@@ -2188,7 +2197,7 @@ pub fn triage_message_with_trace(
         || settings.model.trim().is_empty()
         || (!is_local && api_key.trim().is_empty())
     {
-        return heuristic(ctx.auto_merge, "model_unconfigured", String::new());
+        return heuristic(ctx.auto_merge, "model_unconfigured", String::new(), None);
     }
 
     // Stage 1 分诊使用独立的较短超时与总 deadline，避免单条异常请求长时间占住轮询锁
@@ -2197,7 +2206,7 @@ pub fn triage_message_with_trace(
     let triage_deadline = Instant::now() + Duration::from_secs(60);
 
     let Ok(client) = ChatClient::new(&triage_settings, api_key.trim()) else {
-        return heuristic(false, "client_init_failed", String::new());
+        return heuristic(false, "client_init_failed", String::new(), None);
     };
 
     let proj_fmt = |ps: &[Project]| -> String {
@@ -2422,9 +2431,10 @@ pub fn triage_message_with_trace(
         parts
     };
 
-    let ask = |scope: &str,
-               projects: &[Project],
-               fallback_pass: bool|
+    let mut triage_usage: Option<TokenUsage> = None;
+    let mut ask = |scope: &str,
+                   projects: &[Project],
+                   fallback_pass: bool|
      -> std::result::Result<(TriageDecision, String), String> {
         let (sys, mut user) = build_prompts(scope, projects, fallback_pass);
         if !triage_image_parts.is_empty() {
@@ -2447,6 +2457,7 @@ pub fn triage_message_with_trace(
                 MAX_TRIAGE_RETRIES,
             )
             .map_err(|e| format!("分诊请求失败：{e}"))?;
+        triage_usage = TokenUsage::merge(triage_usage.take(), reply.usage);
         let raw = reply
             .message
             .get("content")
@@ -2464,7 +2475,7 @@ pub fn triage_message_with_trace(
     if bound_first {
         let (mut first, first_raw) = match ask("bound", ctx.bound_projects, false) {
             Ok(v) => v,
-            Err(err) => return heuristic(false, "ai_triage_failed_pass1", err),
+            Err(err) => return heuristic(false, "ai_triage_failed_pass1", err, triage_usage),
         };
         if matches!(first.action.as_str(), "ignore" | "ignore_closed") || !first.need_fallback {
             first.need_fallback = false;
@@ -2474,6 +2485,7 @@ pub fn triage_message_with_trace(
                 matched_rule: "ai_bound".into(),
                 raw_response: first_raw,
                 duration_ms: started.elapsed().as_millis() as i64,
+                usage: triage_usage,
             };
         }
         // 关联项目都不相关：第二轮开放全量项目库
@@ -2484,6 +2496,7 @@ pub fn triage_message_with_trace(
                     false,
                     "ai_triage_failed_pass2",
                     format!("pass1={first_raw}\npass2_err={err}"),
+                    triage_usage,
                 );
             }
         };
@@ -2499,6 +2512,7 @@ pub fn triage_message_with_trace(
             matched_rule: "ai_bound_then_fallback".into(),
             raw_response: format!("[pass1:bound]\n{first_raw}\n\n[pass2:all]\n{second_raw}"),
             duration_ms: started.elapsed().as_millis() as i64,
+            usage: triage_usage,
         };
     }
 
@@ -2518,7 +2532,7 @@ pub fn triage_message_with_trace(
     };
     let (mut decision, raw) = match ask(scope, projects, false) {
         Ok(v) => v,
-        Err(err) => return heuristic(false, "ai_triage_failed", err),
+        Err(err) => return heuristic(false, "ai_triage_failed", err, triage_usage),
     };
     decision.need_fallback = false;
     if !matches!(decision.action.as_str(), "ignore" | "ignore_closed")
@@ -2532,6 +2546,7 @@ pub fn triage_message_with_trace(
         matched_rule: format!("ai_{scope}"),
         raw_response: raw,
         duration_ms: started.elapsed().as_millis() as i64,
+        usage: triage_usage,
     }
 }
 
@@ -2779,7 +2794,7 @@ pub fn run_detection(
     .result
 }
 
-/// Stage 2（含审计轨迹）：无论成功、失败或取消，都返回已执行的轮数、工具轨迹、finish_reason 与原始输出。
+/// Stage 2（含审计轨迹）：无论成功、失败或取消，都返回已执行的轮数、工具轨迹、finish_reason、用量与原始输出。
 pub fn run_detection_with_trace(
     settings: &ModelSettings,
     api_key: &str,
@@ -2789,29 +2804,67 @@ pub fn run_detection_with_trace(
     allow_expand: bool,
     cancel: &AtomicBool,
 ) -> DetectionOutcome {
+    run_detection_with_progress(
+        settings,
+        api_key,
+        todo,
+        projects,
+        all_projects,
+        allow_expand,
+        cancel,
+        |_| {},
+    )
+}
+
+/// Stage 2（含逐轮 Token 用量回调）：每完成一轮模型请求后立即回调 `on_round_usage`，供宿主实时落库并推送界面更新。
+#[allow(clippy::too_many_arguments)]
+pub fn run_detection_with_progress<F>(
+    settings: &ModelSettings,
+    api_key: &str,
+    todo: &Todo,
+    projects: &[Project],
+    all_projects: &[Project],
+    allow_expand: bool,
+    cancel: &AtomicBool,
+    mut on_round_usage: F,
+) -> DetectionOutcome
+where
+    F: FnMut(&TokenUsage),
+{
     let mut trace: Vec<ToolTraceEntry> = Vec::new();
     let mut expanded = false;
     let mut rounds_used: u32 = 0;
     let mut last_finish_reason: Option<String> = None;
     let mut raw_output = String::new();
+    let mut run_usage: Option<TokenUsage> = None;
 
     let make_outcome = |res: Result<DetectionResult>,
                         rounds: u32,
                         finish_reason: Option<String>,
                         tool_trace: Vec<ToolTraceEntry>,
                         expanded: bool,
-                        raw_output: String| DetectionOutcome {
+                        raw_output: String,
+                        usage: Option<TokenUsage>| DetectionOutcome {
         result: res,
         rounds,
         finish_reason,
         tool_trace,
         expanded,
         raw_output,
+        usage,
     };
 
     let cancel_flag = Some(cancel);
     if is_cancelled(cancel_flag) {
-        return make_outcome(Err(CoreError::cancelled()), 0, None, trace, false, raw_output);
+        return make_outcome(
+            Err(CoreError::cancelled()),
+            0,
+            None,
+            trace,
+            false,
+            raw_output,
+            run_usage,
+        );
     }
     let settings = settings.clone().sanitized();
     if settings.base_url.is_empty() || settings.model.is_empty() {
@@ -2824,6 +2877,7 @@ pub fn run_detection_with_trace(
             trace,
             false,
             raw_output,
+            run_usage,
         );
     }
     let is_local = crate::model::is_loopback_base_url(&settings.base_url);
@@ -2837,16 +2891,17 @@ pub fn run_detection_with_trace(
             trace,
             false,
             raw_output,
+            run_usage,
         );
     }
 
     let mut toolbox = match MultiToolBox::from_projects(projects, &todo.project_path) {
         Ok(tb) => tb,
-        Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output),
+        Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output, run_usage),
     };
     let client = match ChatClient::new(&settings, api_key.trim()) {
         Ok(c) => c,
-        Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output),
+        Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output, run_usage),
     };
     let can_expand = allow_expand
         && all_projects
@@ -2884,6 +2939,7 @@ pub fn run_detection_with_trace(
                 trace,
                 expanded,
                 raw_output,
+                run_usage,
             );
         }
         if Instant::now() >= overall_deadline {
@@ -2894,6 +2950,7 @@ pub fn run_detection_with_trace(
                 trace,
                 expanded,
                 raw_output,
+                run_usage,
             );
         }
         // 接近轮数上限时先提醒模型收尾，最后一轮不再提供工具，强制输出结论
@@ -2925,9 +2982,14 @@ pub fn run_detection_with_trace(
                     trace,
                     expanded,
                     raw_output,
+                    run_usage,
                 );
             }
         };
+        if let Some(round_usage) = reply.usage {
+            on_round_usage(&round_usage);
+            run_usage = TokenUsage::merge(run_usage, Some(round_usage));
+        }
         if is_cancelled(cancel_flag) {
             return make_outcome(
                 Err(CoreError::cancelled()),
@@ -2936,6 +2998,7 @@ pub fn run_detection_with_trace(
                 trace,
                 expanded,
                 raw_output,
+                run_usage,
             );
         }
         last_finish_reason = reply.finish_reason.clone();
@@ -2969,6 +3032,7 @@ pub fn run_detection_with_trace(
                     trace,
                     expanded,
                     raw_output,
+                    run_usage,
                 );
             }
             if truncated_by_length && !has_reply_section_heading(&content) {
@@ -2981,6 +3045,7 @@ pub fn run_detection_with_trace(
                     trace,
                     expanded,
                     raw_output,
+                    run_usage,
                 );
             }
             let trace_copy = trace.clone();
@@ -2997,6 +3062,7 @@ pub fn run_detection_with_trace(
                 trace_copy,
                 expanded,
                 raw_output,
+                run_usage,
             );
         }
 
@@ -3020,6 +3086,7 @@ pub fn run_detection_with_trace(
                     trace,
                     expanded,
                     raw_output,
+                    run_usage,
                 );
             }
             let id = call
@@ -3116,6 +3183,7 @@ pub fn run_detection_with_trace(
                             trace,
                             expanded,
                             raw_output,
+                            run_usage,
                         );
                     }
                     Err(e) => format!("工具执行失败：{e}"),
@@ -3130,6 +3198,7 @@ pub fn run_detection_with_trace(
                     trace,
                     expanded,
                     raw_output,
+                    run_usage,
                 );
             }
             trace.push(ToolTraceEntry {
@@ -3181,6 +3250,7 @@ pub fn run_detection_with_trace(
         trace,
         expanded,
         raw_output,
+        run_usage,
     )
 }
 
@@ -3807,6 +3877,8 @@ mod tests {
             tool_trace: vec![],
             messages: vec![],
             duration_ms: None,
+            usage: None,
+            usage_model: String::new(),
             created_at: 1,
             updated_at: 1,
             copied_at: None,

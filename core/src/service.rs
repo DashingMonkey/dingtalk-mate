@@ -26,7 +26,7 @@ use crate::{
         AuditStats, AuditTodoExportInput, Binding, BindingInput, Bootstrap, ConversationInfo,
         DetectionRunEntry, FIXED_MAX_ROUNDS, ModelInfo, ModelProbe, ModelProbeInput,
         ModelSaveInput, ModelSettings, NewTodo, Project, ProjectInput, RemoteModelInfo, Settings,
-        SourceStatus, Todo, ToolTraceEntry, TriageLogEntry, now_ms,
+        SourceStatus, Todo, TokenUsage, ToolTraceEntry, TriageLogEntry, now_ms,
     },
     secrets::{MODEL_API_KEY, SecretVault},
     store::{AppStore, PrecedingMessage},
@@ -55,6 +55,7 @@ fn record_triage_audit(
     raw_response: &str,
     decision_json: &str,
     duration_ms: i64,
+    usage: Option<TokenUsage>,
 ) {
     if !audit_enabled {
         return;
@@ -89,6 +90,7 @@ fn record_triage_audit(
         raw_response: raw_response.to_string(),
         decision_json: decision_json.to_string(),
         duration_ms,
+        usage,
         created_at: now_ms(),
     };
     let _ = store.insert_triage_log(&entry);
@@ -938,6 +940,7 @@ impl Service {
                                             "",
                                             "",
                                             0,
+                                            None,
                                         );
                                         settle_batch(&mut inner, &batch);
                                         Some(true)
@@ -967,6 +970,7 @@ impl Service {
                                             "",
                                             "",
                                             0,
+                                            None,
                                         );
                                         settle_batch(&mut inner, &batch);
                                         Some(false)
@@ -996,6 +1000,7 @@ impl Service {
                                             "",
                                             "",
                                             0,
+                                            None,
                                         );
                                         settle_batch(&mut inner, &batch);
                                         Some(false)
@@ -1046,6 +1051,7 @@ impl Service {
                                                 "",
                                                 "",
                                                 0,
+                                                None,
                                             );
                                         }
                                         settle_batch(&mut inner, &batch);
@@ -1089,6 +1095,7 @@ impl Service {
                                                 "",
                                                 "",
                                                 0,
+                                                None,
                                             );
                                             settle_batch(&mut inner, &batch);
                                             FastPath::Handled(true)
@@ -1178,6 +1185,7 @@ impl Service {
                                 "",
                                 "",
                                 0,
+                                None,
                             );
                             settle_batch(&mut inner, &batch);
                             max_settled_ms = max_settled_ms.max(batch.last_time);
@@ -1224,6 +1232,7 @@ impl Service {
                                     "",
                                     "",
                                     0,
+                                    None,
                                 );
                                 settle_batch(&mut inner, &batch);
                                 max_settled_ms = max_settled_ms.max(batch.last_time);
@@ -1257,6 +1266,7 @@ impl Service {
                                     "",
                                     "",
                                     0,
+                                    None,
                                 );
                                 settle_batch(&mut inner, &batch);
                                 max_settled_ms = max_settled_ms.max(batch.last_time);
@@ -1347,6 +1357,13 @@ impl Service {
                         };
 
                         // 阶段 4：短持锁落库分诊结果
+                        let triage_model = if triage_outcome.stage == "ai_triage"
+                            || triage_outcome.usage.is_some()
+                        {
+                            model_settings.model.as_str()
+                        } else {
+                            ""
+                        };
                         let applied = {
                             let mut inner = self.lock();
                             let res = self.apply_triage_decision(
@@ -1363,6 +1380,8 @@ impl Service {
                                 &recent_closed,
                                 triage_outcome.decision,
                                 &preceding,
+                                triage_outcome.usage.as_ref(),
+                                triage_model,
                             )?;
                             record_triage_audit(
                                 &inner.store,
@@ -1376,14 +1395,11 @@ impl Service {
                                 res.outcome,
                                 &triage_outcome.matched_rule,
                                 res.target_todo_id,
-                                if triage_outcome.stage == "ai_triage" {
-                                    &model_settings.model
-                                } else {
-                                    ""
-                                },
+                                triage_model,
                                 &triage_outcome.raw_response,
                                 &decision_json,
                                 triage_outcome.duration_ms,
+                                triage_outcome.usage,
                             );
                             settle_batch(&mut inner, &batch);
                             res.changed
@@ -1534,6 +1550,8 @@ impl Service {
         recent_closed: &[Todo],
         decision: builtin::TriageDecision,
         preceding: &[PrecedingMessage],
+        triage_usage: Option<&TokenUsage>,
+        triage_model: &str,
     ) -> Result<AppliedTriage> {
         if decision.action == "append" {
             if let Some(target_id) = decision.target_task_id.as_deref() {
@@ -1554,6 +1572,13 @@ impl Service {
                         )
                     {
                         let requeued = Self::append_batch_to_todo(store, target_id, batch, true)?;
+                        if let Some(usage) = triage_usage {
+                            if let Err(err) = store.add_todo_usage(target_id, usage, triage_model) {
+                                eprintln!(
+                                    "[dingtalkmate] 写入追问分诊 Token 用量失败（todo={target_id}）：{err}"
+                                );
+                            }
+                        }
                         if requeued {
                             self.signal_cancel_with_reason(target_id, CANCEL_REASON_FOLLOWUP);
                         }
@@ -1677,6 +1702,12 @@ impl Service {
             created_at: now_ms(),
             custom_prompt: custom_prompt.to_string(),
             context_summary: decision.context_summary.trim().to_string(),
+            usage: triage_usage.cloned(),
+            usage_model: if triage_usage.is_some() {
+                triage_model.to_string()
+            } else {
+                String::new()
+            },
         };
 
         let Some(inserted) = store.insert_todo_with_first_message(
@@ -1962,11 +1993,11 @@ impl Service {
     }
 
     /// 取出一条 pending 任务置为 detecting 并运行只读分析；
-    /// `on_started` 在落库 `detecting` 且释放服务锁之后、进入耗时 AI 调用之前触发，
-    /// 供宿主立即向前端推送状态变更。
-    pub fn run_one_detection_with_hook<F>(&self, on_started: F) -> Result<bool>
+    /// `on_progress` 在落库 `detecting` 且释放服务锁之后触发，且每轮完成并累加 Token 用量后再次触发，
+    /// 供宿主实时向前端推送「分析中」状态与累计 Token 用量。
+    pub fn run_one_detection_with_hook<F>(&self, mut on_progress: F) -> Result<bool>
     where
-        F: FnOnce(),
+        F: FnMut(),
     {
         let (todo, status_version, settings, model_settings, target_projects, all_projects, cancel) = {
             let inner = self.lock();
@@ -2012,13 +2043,13 @@ impl Service {
         };
 
         // 锁已释放且状态已写入 detecting，先通知前端点亮「分析中」状态，再进入阻塞 AI 请求
-        on_started();
+        on_progress();
 
         let started = std::time::Instant::now();
         let outcome = match self.vault.get(MODEL_API_KEY) {
             Ok(api_key) => {
                 let api_key = api_key.unwrap_or_default();
-                builtin::run_detection_with_trace(
+                builtin::run_detection_with_progress(
                     &model_settings,
                     &api_key,
                     &todo,
@@ -2026,6 +2057,28 @@ impl Service {
                     &all_projects,
                     settings.fallback_all_projects,
                     &cancel,
+                    |round_usage| {
+                        let updated = {
+                            let inner = self.lock();
+                            match inner.store.add_todo_usage(
+                                &todo.id,
+                                round_usage,
+                                &model_settings.model,
+                            ) {
+                                Ok(changed) => changed,
+                                Err(err) => {
+                                    eprintln!(
+                                        "[dingtalkmate] 写入分析轮次 Token 用量失败（todo={}）：{err}",
+                                        todo.id
+                                    );
+                                    false
+                                }
+                            }
+                        };
+                        if updated {
+                            on_progress();
+                        }
+                    },
                 )
             }
             Err(err) => DetectionOutcome {
@@ -2035,6 +2088,7 @@ impl Service {
                 tool_trace: Vec::new(),
                 expanded: false,
                 raw_output: String::new(),
+                usage: None,
             },
         };
         let duration_ms = started.elapsed().as_millis() as i64;
@@ -2066,6 +2120,7 @@ impl Service {
                         finish_reason: outcome.finish_reason,
                         status: "ok".into(),
                         duration_ms,
+                        usage: outcome.usage,
                         tool_trace: tool_trace.clone(),
                         raw_output: outcome.raw_output,
                         report_md: Some(report_md.clone()),
@@ -2104,6 +2159,7 @@ impl Service {
                         finish_reason: outcome.finish_reason,
                         status: "cancelled".into(),
                         duration_ms,
+                        usage: outcome.usage,
                         tool_trace: outcome.tool_trace,
                         raw_output: outcome.raw_output,
                         report_md: None,
@@ -2134,6 +2190,7 @@ impl Service {
                         finish_reason: outcome.finish_reason,
                         status: "failed".into(),
                         duration_ms,
+                        usage: outcome.usage,
                         tool_trace: outcome.tool_trace,
                         raw_output: outcome.raw_output,
                         report_md: None,
@@ -3028,6 +3085,8 @@ mod tests {
             tool_trace: Vec::new(),
             messages: Vec::new(),
             duration_ms: None,
+            usage: None,
+            usage_model: String::new(),
             created_at: 1,
             updated_at: 1,
             copied_at: None,
@@ -3145,6 +3204,8 @@ mod tests {
                 created_at: 1_000,
                 custom_prompt: String::new(),
                 context_summary: String::new(),
+                usage: None,
+                usage_model: String::new(),
             })
             .unwrap()
             .unwrap();

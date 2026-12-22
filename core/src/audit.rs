@@ -14,7 +14,7 @@ use regex::Regex;
 use crate::{
     dingtalk::snapshot::ParsedMessage,
     model::{
-        AuditExportResult, DetectionRunEntry, ModelSettings, Project, Settings, Todo,
+        AuditExportResult, DetectionRunEntry, ModelSettings, Project, Settings, Todo, TokenUsage,
         TriageLogEntry,
     },
 };
@@ -472,6 +472,8 @@ pub fn render_audit_markdown(
     let mut run_cancelled = 0usize;
     let mut run_duration_sum = 0i64;
     let mut run_rounds_sum = 0i64;
+    let mut run_tokens_sum = 0u64;
+    let mut triage_tokens_sum = 0u64;
 
     for b in bundles {
         total_messages += b.messages.len();
@@ -480,12 +482,18 @@ pub fn render_audit_markdown(
         for log in &b.triage_logs {
             *stage_counts.entry(log.stage.as_str()).or_insert(0) += 1;
             *outcome_counts.entry(log.outcome.as_str()).or_insert(0) += 1;
+            if let Some(u) = &log.usage {
+                triage_tokens_sum = triage_tokens_sum.saturating_add(u.total_tokens);
+            }
         }
         for runs in b.detection_runs.values() {
             total_runs += runs.len();
             for r in runs {
                 run_duration_sum += r.duration_ms;
                 run_rounds_sum += r.rounds;
+                if let Some(u) = &r.usage {
+                    run_tokens_sum = run_tokens_sum.saturating_add(u.total_tokens);
+                }
                 match r.status.as_str() {
                     "ok" => run_ok += 1,
                     "cancelled" => run_cancelled += 1,
@@ -579,15 +587,24 @@ pub fn render_audit_markdown(
         if total_runs > 0 {
             let avg_ms = run_duration_sum / (total_runs as i64);
             let avg_rounds = (run_rounds_sum as f64) / (total_runs as f64);
+            let tokens_note = if run_tokens_sum > 0 {
+                format!(" · 累计 {run_tokens_sum} tokens")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 md,
-                "- **AI 分析运行**：成功 {} · 失败 {} · 停止 {} · 平均耗时 {:.1}s · 平均 {:.1} 轮",
+                "- **AI 分析运行**：成功 {} · 失败 {} · 停止 {} · 平均耗时 {:.1}s · 平均 {:.1} 轮{}",
                 run_ok,
                 run_failed,
                 run_cancelled,
                 (avg_ms as f64) / 1000.0,
-                avg_rounds
+                avg_rounds,
+                tokens_note
             );
+        }
+        if triage_tokens_sum > 0 {
+            let _ = writeln!(md, "- **分诊 Token 消耗**：累计 {triage_tokens_sum} tokens");
         }
         let _ = writeln!(md);
     }
@@ -976,16 +993,22 @@ fn render_triage_block(
     } else {
         String::new()
     };
+    let usage_note = log
+        .usage
+        .as_ref()
+        .map(|u| format!(" · {}", format_usage_brief(u)))
+        .unwrap_or_default();
 
     let _ = writeln!(
         md,
-        "  > **[AI 触发 / 分诊]** `{}` / `{}`（{}ms{}{}{}）→ **{}**",
+        "  > **[AI 触发 / 分诊]** `{}` / `{}`（{}ms{}{}{}{}）→ **{}**",
         log.stage,
         log.matched_rule,
         log.duration_ms,
         batch_note,
         outbound_note,
         model_note,
+        usage_note,
         outcome_zh
     );
     if !log.trigger.is_empty() && log.trigger != "none" {
@@ -1084,6 +1107,19 @@ fn render_todo_block(
     if let Some(done_at) = todo.completed_at {
         let _ = writeln!(md, "  > - 标记完成时间：{}", format_datetime(done_at));
     }
+    if let Some(usage) = todo.usage.as_ref().filter(|u| u.is_positive()) {
+        let model_suffix = if !todo.usage_model.trim().is_empty() {
+            format!("（模型 `{}`）", todo.usage_model.trim())
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            md,
+            "  > - 累计 Token 用量：{}{}",
+            format_usage_brief(usage),
+            model_suffix
+        );
+    }
 
     if let Some(runs) = runs.filter(|r| !r.is_empty()) {
         for run in runs {
@@ -1106,14 +1142,20 @@ fn render_todo_block(
                 .as_deref()
                 .map(|f| format!(" · finish=`{f}`"))
                 .unwrap_or_default();
+            let usage_note = run
+                .usage
+                .as_ref()
+                .map(|u| format!(" · {}", format_usage_brief(u)))
+                .unwrap_or_default();
             let _ = writeln!(
                 md,
-                "  > - **[AI 分析 #{}]** `{}`（thinking:`{}` · {:.1}s · {} 轮 · 状态:`{}`{}{} · 挂载：{}）",
+                "  > - **[AI 分析 #{}]** `{}`（thinking:`{}` · {:.1}s · {} 轮{} · 状态:`{}`{}{} · 挂载：{}）",
                 run.run_seq,
                 run.model,
                 run.thinking,
                 (run.duration_ms as f64) / 1000.0,
                 run.rounds,
+                usage_note,
                 run.status,
                 finish_note,
                 expand_note,
@@ -1236,6 +1278,28 @@ fn render_todo_block(
             let _ = writeln!(md, "  > - **建议回复草稿（历史任务，可能含手工编辑）**：");
             write_quoted_block(md, &redactor.text(draft.trim()), "  >   ");
         }
+    }
+}
+
+fn format_usage_brief(u: &TokenUsage) -> String {
+    if u.input_tokens > 0 || u.output_tokens > 0 {
+        let mut details = vec![format!("输入 {}", u.input_tokens)];
+        if let Some(cached) = u.cached_input_tokens.filter(|&v| v > 0) {
+            details.push(format!("缓存 {cached}"));
+        }
+        details.push(format!("输出 {}", u.output_tokens));
+        if let Some(reasoning) = u.reasoning_tokens.filter(|&v| v > 0) {
+            details.push(format!("推理 {reasoning}"));
+        }
+        let unsplit = u
+            .total_tokens
+            .saturating_sub(u.input_tokens.saturating_add(u.output_tokens));
+        if unsplit > 0 {
+            details.push(format!("未拆分 {unsplit}"));
+        }
+        format!("{} tokens（{}）", u.total_tokens, details.join(" / "))
+    } else {
+        format!("{} tokens", u.total_tokens)
     }
 }
 
@@ -1436,6 +1500,8 @@ mod tests {
                 auto_merged: false,
             }],
             duration_ms: Some(2500),
+            usage: None,
+            usage_model: String::new(),
             created_at: 1_700_000_011_000,
             updated_at: 1_700_000_050_000,
             copied_at: Some(1_700_000_040_000),
@@ -1468,6 +1534,7 @@ mod tests {
             raw_response: r#"{"action":"create"}"#.into(),
             decision_json: r#"{"action":"create","intent":"bug"}"#.into(),
             duration_ms: 820,
+            usage: None,
             created_at: 1_700_000_011_000,
         };
         let run = DetectionRunEntry {
@@ -1484,6 +1551,7 @@ mod tests {
             finish_reason: Some("stop".into()),
             status: "ok".into(),
             duration_ms: 2500,
+            usage: None,
             tool_trace: vec![ToolTraceEntry {
                 tool: "search_code".into(),
                 project: "OMS".into(),
@@ -1617,6 +1685,8 @@ mod tests {
             }],
             messages: vec![],
             duration_ms: None,
+            usage: None,
+            usage_model: String::new(),
             created_at: 1_700_000_012_000,
             updated_at: 1_700_000_012_000,
             copied_at: None,
@@ -1649,6 +1719,7 @@ mod tests {
             raw_response: String::new(),
             decision_json: r#"{"action":"ignore"}"#.into(),
             duration_ms: 120,
+            usage: None,
             created_at: 1_700_000_012_000,
         };
         let messages = vec![

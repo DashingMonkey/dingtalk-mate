@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Ban,
   CheckCircle2,
@@ -20,6 +20,7 @@ import {
 import { isTauriRuntime, rpc } from '../bridge';
 import {
   INTENT_META,
+  formatDateTime,
   formatDuration,
   formatRelativeTime,
   formatTime,
@@ -29,14 +30,19 @@ import {
   triggerLabel,
 } from '../lib';
 import { useApp } from '../state';
+import { normalizeUsage } from '../usage';
 import type { AuditExportResult, Todo } from '../../shared/api';
 import { MarkdownText } from './MarkdownText';
 import { ProjectPicker } from './ProjectPicker';
 import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
 import { StatusPill } from './StatusPill';
+import { TokenUsagePill } from './TokenUsagePill';
 
-export function TodoDetail({ todo }: { todo: Todo }) {
+const REPLY_DEFAULT_MIN_HEIGHT = 220;
+const REPLY_AUTO_MAX_HEIGHT = 440;
+
+export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const copyText = useApp((s) => s.copyText);
   const saveDraft = useApp((s) => s.saveDraft);
   const completeTodo = useApp((s) => s.completeTodo);
@@ -56,9 +62,34 @@ export function TodoDetail({ todo }: { todo: Todo }) {
   const [exportRedactProjects, setExportRedactProjects] = useState(false);
   const [exportingMode, setExportingMode] = useState<'save' | 'copy' | null>(null);
   const exportWrapRef = useRef<HTMLDivElement | null>(null);
+  const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastAutoHeightRef = useRef<number | null>(null);
+  const manuallyResizedRef = useRef(false);
   const dirtyRef = useRef(false);
   const draftRef = useRef(todo.replyDraft ?? '');
   const lastServerDraftRef = useRef(todo.replyDraft ?? '');
+  const [autoFitTick, setAutoFitTick] = useState(0);
+
+  const fitReplyHeight = useCallback(() => {
+    const el = replyTextareaRef.current;
+    if (!el || manuallyResizedRef.current) return;
+    if (
+      lastAutoHeightRef.current !== null &&
+      el.offsetHeight > 0 &&
+      Math.abs(el.offsetHeight - lastAutoHeightRef.current) > 4
+    ) {
+      manuallyResizedRef.current = true;
+      return;
+    }
+    el.style.height = 'auto';
+    const nextHeight = Math.min(REPLY_AUTO_MAX_HEIGHT, Math.max(REPLY_DEFAULT_MIN_HEIGHT, el.scrollHeight + 2));
+    el.style.height = `${nextHeight}px`;
+    lastAutoHeightRef.current = el.offsetHeight || nextHeight;
+  }, []);
+
+  useLayoutEffect(() => {
+    fitReplyHeight();
+  }, [todo.id, autoFitTick, fitReplyHeight]);
 
   useEffect(() => {
     const incoming = todo.replyDraft ?? '';
@@ -66,6 +97,7 @@ export function TodoDetail({ todo }: { todo: Todo }) {
       lastServerDraftRef.current = incoming;
       draftRef.current = incoming;
       setDraft(incoming);
+      setAutoFitTick((n) => n + 1);
     }
   }, [todo.replyDraft]);
 
@@ -127,6 +159,7 @@ export function TodoDetail({ todo }: { todo: Todo }) {
   const intentMeta = INTENT_META[todo.intent] ?? INTENT_META.general;
   const active = isActiveStatus(todo.status);
   const running = isRunningStatus(todo.status);
+  const usage = normalizeUsage(todo.usage);
   const imageCount = new Set([...(todo.images ?? []), ...todo.messages.flatMap((m) => m.images ?? [])]).size;
   useEffect(() => {
     setTraceOpen(false);
@@ -219,10 +252,26 @@ export function TodoDetail({ todo }: { todo: Todo }) {
             )}
             <span>·</span>
             <span>{sourceLabel(todo)}</span>
+            {usage && (
+              <TokenUsagePill
+                usage={usage}
+                toolCalls={todo.toolTrace.length}
+                model={todo.usageModel || undefined}
+                live={todo.status === 'detecting'}
+              />
+            )}
             {todo.durationMs ? (
               <>
                 <span>·</span>
                 <span>分析耗时 {formatDuration(todo.durationMs)}</span>
+              </>
+            ) : null}
+            {todo.status === 'done' && todo.completedAt ? (
+              <>
+                <span>·</span>
+                <span title={formatDateTime(todo.completedAt)}>
+                  完成于 {formatRelativeTime(todo.completedAt, nowMs)}
+                </span>
               </>
             ) : null}
           </div>
@@ -371,12 +420,14 @@ export function TodoDetail({ todo }: { todo: Todo }) {
           </div>
 
           <textarea
+            ref={replyTextareaRef}
             className="reply-textarea"
             value={draft}
             onChange={(e) => {
               dirtyRef.current = true;
               draftRef.current = e.target.value;
               setDraft(e.target.value);
+              fitReplyHeight();
             }}
             onBlur={() => void flushDraft()}
             placeholder={
@@ -390,7 +441,7 @@ export function TodoDetail({ todo }: { todo: Todo }) {
 
           {todo.copiedAt && (
             <div className="hero-card-foot">
-              <span>上次复制于 {formatRelativeTime(todo.copiedAt)}</span>
+              <span title={formatDateTime(todo.copiedAt)}>上次复制于 {formatRelativeTime(todo.copiedAt, nowMs)}</span>
             </div>
           )}
         </div>
