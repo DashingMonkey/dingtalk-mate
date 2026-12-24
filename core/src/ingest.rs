@@ -11,6 +11,8 @@ use crate::{
 
 /// 群聊未 @我 的后续讨论放行时间窗（30 分钟）。
 pub const FOLLOWUP_WINDOW_MS: i64 = 30 * 60 * 1000;
+/// 群聊未 @我 的后续讨论相对任务首条消息的硬总跨度上限（45 分钟），防止误归并无限滚雪球续命。
+pub const FOLLOWUP_MAX_SPAN_MS: i64 = 45 * 60 * 1000;
 /// 入站静默期防抖窗口（10 秒）：等待同一发送人连发结束再合批分诊。
 pub const COALESCE_QUIET_MS: i64 = 10 * 1000;
 /// 单批最长等待时间（30 秒）：避免持续输入导致任务久不出现。
@@ -21,6 +23,10 @@ pub const COALESCE_GAP_MS: i64 = 15 * 1000;
 pub const DIRECT_FAST_MERGE_WINDOW_MS: i64 = 3 * 60 * 1000;
 /// 对话轮次切分间隔（15 分钟）：超过此静默视为新一轮对话。
 pub const SESSION_GAP_MS: i64 = 15 * 60 * 1000;
+/// 发起方回溯查询窗口（60 分钟）：大于 SESSION_GAP_MS，避免 15 分钟硬截断把上一轮尾声误判为本轮发起人。
+pub const OUTBOUND_LOOKBACK_MS: i64 = 60 * 60 * 1000;
+/// 实时乒乓人工接管判定窗（15 分钟内我方多次回复即视为正在实时同步沟通）。
+pub const LIVE_TAKEOVER_WINDOW_MS: i64 = 15 * 60 * 1000;
 /// 本机时钟与钉钉服务端时间戳的允许漂移容差（5 秒）。
 pub const CLOCK_SKEW_TOLERANCE_MS: i64 = 5 * 1000;
 /// 任务完成后收尾确认短句的静默冷却窗（15 分钟）。
@@ -78,6 +84,123 @@ pub struct IncomingCandidate {
 }
 
 /// 同一会话、同一发送人在短间隔内连发消息合并后的入站批次。
+/// 拆分钉钉引用回复（`contentType=1200` 富文本 `> 原文\n#### 回复` / `原文\n\n#### 回复` 或普通 `>` 引用块）
+/// 为 `(被引用前缀, 实际回复正文)`。
+/// 保证短句确认/寒暄/关键词门禁只检查对方的真实回复，不被我方被引用提问或图片 URL 误伤；
+/// 同时排除普通 Markdown 文档（含 `#`/`##`/`###` 标题或代码块），避免误删正文。
+pub fn split_quote_and_reply(text: &str) -> (String, String) {
+    let lines: Vec<&str> = text.lines().collect();
+    if let Some(first_h4) = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("#### "))
+    {
+        if first_h4 > 0 {
+            let prefix_lines = &lines[..first_h4];
+            let has_md_doc_syntax = prefix_lines.iter().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("```")
+                    || t.starts_with("# ")
+                    || t.starts_with("## ")
+                    || t.starts_with("### ")
+            });
+            let reply_has_non_h4_heading = lines[first_h4..].iter().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("```")
+                    || t.starts_with("# ")
+                    || t.starts_with("## ")
+                    || t.starts_with("### ")
+            });
+            let first_non_empty_prefix = prefix_lines.iter().find(|l| !l.trim().is_empty());
+            let prefix_has_gt = prefix_lines.iter().any(|l| l.trim_start().starts_with('>'));
+            let mixed_prose_before_gt = prefix_has_gt
+                && first_non_empty_prefix
+                    .map(|l| !l.trim_start().starts_with('>'))
+                    .unwrap_or(false);
+            if !has_md_doc_syntax && !reply_has_non_h4_heading && !mixed_prose_before_gt {
+                let quoted = prefix_lines
+                    .iter()
+                    .map(|l| {
+                        let t = l.trim();
+                        t.strip_prefix("> ")
+                            .or_else(|| t.strip_prefix('>'))
+                            .unwrap_or(t)
+                            .trim()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let reply = lines[first_h4..]
+                    .iter()
+                    .map(|l| {
+                        let t = l.trim();
+                        t.strip_prefix("#### ").unwrap_or(t).trim()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !quoted.is_empty() && !reply.is_empty() {
+                    return (quoted, reply);
+                }
+            }
+        }
+    }
+    let first_non_quote = lines.iter().position(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('>')
+    });
+    if let Some(idx) = first_non_quote {
+        let has_leading_quote = lines[..idx].iter().any(|l| l.trim().starts_with('>'));
+        if has_leading_quote {
+            let quoted = lines[..idx]
+                .iter()
+                .map(|l| {
+                    let t = l.trim();
+                    t.strip_prefix("> ")
+                        .or_else(|| t.strip_prefix('>'))
+                        .unwrap_or(t)
+                        .trim()
+                })
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let reply = lines[idx..]
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !reply.is_empty() {
+                return (quoted, reply);
+            }
+        }
+    }
+    (String::new(), text.trim().to_string())
+}
+
+/// 提取消息中剔除钉钉引用原文后的实际回复正文。
+pub fn extract_reply_body(text: &str) -> String {
+    split_quote_and_reply(text).1
+}
+
+/// 提取钉钉引用消息中的被引用原文（非引用消息返回空串）。
+pub fn extract_quoted_prefix(text: &str) -> String {
+    split_quote_and_reply(text).0
+}
+
+/// 逐条提取合批消息的实际回复正文并拼接（避免后一条 1200 引用把前一条正常提问当成引用前缀吞掉）。
+pub fn extract_batch_reply_body(batch: &MessageBatch) -> String {
+    if batch.messages.is_empty() {
+        return extract_reply_body(&batch.combined_text);
+    }
+    batch
+        .messages
+        .iter()
+        .map(|m| extract_reply_body(&m.text))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Debug, Clone)]
 pub struct MessageBatch {
     pub cid: String,
@@ -87,6 +210,7 @@ pub struct MessageBatch {
     pub combined_text: String,
     pub images: Vec<String>,
     pub mentions_me: bool,
+    pub mentions_others: bool,
     pub quote_mid: Option<i64>,
     pub first_time: i64,
     pub last_time: i64,
@@ -102,6 +226,7 @@ impl MessageBatch {
         let combined_text = msg.text.clone();
         let images = msg.images.clone();
         let mentions_me = msg.mentions_me;
+        let mentions_others = msg.mentions_others;
         let quote_mid = msg.quote_mid;
         let first_time = msg.created_at;
         let last_time = msg.created_at;
@@ -115,6 +240,7 @@ impl MessageBatch {
             combined_text,
             images,
             mentions_me,
+            mentions_others,
             quote_mid,
             first_time,
             last_time,
@@ -134,6 +260,7 @@ impl MessageBatch {
             }
         }
         self.mentions_me |= msg.mentions_me;
+        self.mentions_others |= msg.mentions_others;
         if self.quote_mid.is_none() {
             self.quote_mid = msg.quote_mid;
         }
@@ -159,6 +286,7 @@ impl MessageBatch {
             images: self.images.clone(),
             mentions_me: self.mentions_me,
             mentions_all: self.messages.iter().any(|m| m.mentions_all),
+            mentions_others: self.mentions_others,
             is_mine: false,
             is_system: false,
             creator_type: first.creator_type,
@@ -199,7 +327,11 @@ fn is_relevant_group_followup(
     active_task: &Todo,
     projects: &[Project],
 ) -> bool {
-    // 1) 必须在活跃任务最后一条消息时间之后的 30 分钟时间窗内
+    // 0) 群聊未 @我 但明确 @了其他同事：大概率是原发起人在群里找别人聊其他事，直接拦截防串台
+    if !msg.mentions_me && msg.mentions_others {
+        return false;
+    }
+    // 1) 必须在活跃任务最后一条消息之后的 30 分钟空闲窗内，且总跨度不超过 45 分钟（防止误归并滚雪球续命）
     // 锚点用消息时间而非建库墙钟 updated_at，避免回补批次中旧消息/新消息差值失真
     let anchor = active_task
         .messages
@@ -210,18 +342,25 @@ fn is_relevant_group_followup(
     if msg.created_at < anchor || msg.created_at - anchor > FOLLOWUP_WINDOW_MS {
         return false;
     }
+    if active_task.msg_time > 0 && msg.created_at - active_task.msg_time > FOLLOWUP_MAX_SPAN_MS {
+        return false;
+    }
+    // 纯礼貌确认/短回执（无附图）在群里未 @我 时无需唤醒 AI 分诊
+    if msg.images.is_empty() && is_short_non_actionable_ack(&msg.text) {
+        return false;
+    }
     // 2) 原任务发起人继续补充，直接放行给分诊判断是否为追问（且后续只允许 append、绝不 create）
     if msg.sender_id == active_task.sender_id {
         return true;
     }
     // 3) 群里其他人发言，必须命中项目名/别名才放行，避免无关闲聊持续触发分诊
-    let lower = msg.text.to_lowercase();
+    let reply_body = extract_reply_body(&msg.text);
     for pid in &active_task.project_ids {
         if let Some(p) = projects.iter().find(|p| &p.id == pid) {
-            if lower.contains(&p.name.to_lowercase())
+            if matches_project_keyword(&reply_body, &p.name)
                 || p.aliases
                     .iter()
-                    .any(|a| !a.is_empty() && lower.contains(&a.to_lowercase()))
+                    .any(|a| !a.is_empty() && matches_project_keyword(&reply_body, a))
             {
                 return true;
             }
@@ -292,12 +431,87 @@ pub fn match_incoming(
     }
 }
 
-/// 检测当前消息是否属于「我方主动发起对话后的对方回复」。
-/// `recent_conv_msgs` 需为按时间升序排列的会话近期非系统消息；`reached_limit` 表示查询条数已触及上限（可能截断）。
+/// 检测当前消息是否属于「我方主动发起对话后的对方回复」（兼容旧调用签名）。
 pub fn is_outbound_initiated_reply(
     conv_type: &str,
     batch_first_time: i64,
     quote_mid: Option<i64>,
+    recent_conv_msgs: &[ParsedMessage],
+    reached_limit: bool,
+    has_active_task: bool,
+) -> bool {
+    is_outbound_initiated_reply_with_quote(
+        conv_type,
+        batch_first_time,
+        quote_mid,
+        "",
+        &[],
+        recent_conv_msgs,
+        reached_limit,
+        has_active_task,
+    )
+}
+
+/// 提取钉钉引用块首行中类似「张三：原文」的发言人前缀（仅接受短人名，排除 URL/JSON/代码）。
+fn extract_quote_speaker(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let (sep_idx, _) = trimmed
+        .char_indices()
+        .find(|&(_, ch)| ch == '：' || ch == ':')?;
+    let speaker = trimmed[..sep_idx].trim();
+    let count = speaker.chars().count();
+    if count == 0 || count > 12 {
+        return None;
+    }
+    if speaker.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(c, '/' | '\\' | '[' | ']' | '>' | '<' | '"' | '\'' | '(' | ')')
+    }) {
+        return None;
+    }
+    if speaker.eq_ignore_ascii_case("http") || speaker.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    Some(speaker)
+}
+
+fn quote_prefix_matches_mine(
+    quoted: &str,
+    self_names: &[String],
+    prior: &[&ParsedMessage],
+) -> bool {
+    let first_qline = quoted.lines().next().unwrap_or("").trim();
+    if first_qline.is_empty() {
+        return false;
+    }
+    if let Some(speaker) = extract_quote_speaker(first_qline) {
+        if speaker == "我" || self_names.iter().any(|s| s.trim() == speaker) {
+            return true;
+        }
+        // 明确引用了另一位同事的发言（「张辽：...」），不要回退做模糊子串匹配
+        return false;
+    }
+    let q_core = first_qline.trim_end_matches(['.', '…']).trim();
+    // 要求引用片段和历史我方消息均至少 6 个字符，避免 1~2 字历史消息（「好」「对」「1」）误命中
+    if q_core.chars().count() < 6 {
+        return false;
+    }
+    prior.iter().rev().any(|m| {
+        if !m.is_mine {
+            return false;
+        }
+        let mt = m.text.trim();
+        let mt_len = mt.chars().count();
+        mt_len >= 6 && (mt.contains(q_core) || q_core.contains(mt))
+    })
+}
+
+/// 批量消息版本：逐条检查 `quote_mid` 与钉钉 1200 引用头，避免合批文本误吞前序消息。
+#[allow(clippy::too_many_arguments)]
+pub fn is_batch_outbound_initiated_reply(
+    conv_type: &str,
+    batch: &MessageBatch,
+    self_names: &[String],
     recent_conv_msgs: &[ParsedMessage],
     reached_limit: bool,
     has_active_task: bool,
@@ -307,18 +521,38 @@ pub fn is_outbound_initiated_reply(
     }
     let prior: Vec<&ParsedMessage> = recent_conv_msgs
         .iter()
-        .filter(|m| m.created_at < batch_first_time && !m.is_system && !m.text.trim().is_empty())
+        .filter(|m| {
+            m.created_at < batch.first_time
+                && !m.is_system
+                && (!m.text.trim().is_empty() || !m.images.is_empty())
+        })
         .collect();
     if prior.is_empty() {
         return false;
     }
 
+    if let Some(qmid) = batch.quote_mid {
+        if prior.iter().any(|m| m.mid == qmid && m.is_mine) {
+            return true;
+        }
+    }
+    for m in &batch.messages {
+        if let Some(qmid) = m.quote_mid {
+            if prior.iter().any(|p| p.mid == qmid && p.is_mine) {
+                return true;
+            }
+        }
+        let quoted = extract_quoted_prefix(&m.text);
+        if !quoted.is_empty() && quote_prefix_matches_mine(&quoted, self_names, &prior) {
+            return true;
+        }
+    }
+
     if conv_type == "single" {
         let last = prior[prior.len() - 1];
-        if batch_first_time.saturating_sub(last.created_at) > SESSION_GAP_MS {
+        if batch.first_time.saturating_sub(last.created_at) > SESSION_GAP_MS {
             return false;
         }
-        // 回溯找到本轮对话（相邻间隔 <= SESSION_GAP_MS）的第一条消息
         let mut start_idx = prior.len() - 1;
         let mut found_boundary = false;
         while start_idx > 0 {
@@ -331,21 +565,78 @@ pub fn is_outbound_initiated_reply(
             }
             start_idx -= 1;
         }
-        // 若回溯到窗口首条仍未遇到断层且拉取条数已达上限，说明可能被截断，保守返回 false 避免误判
         if start_idx == 0 && !found_boundary && reached_limit {
             return false;
         }
         return prior[start_idx].is_mine;
     }
 
-    if conv_type == "group" {
-        // 群聊仅在对方明确引用了我方消息时才视为对我方发言的回复，避免误伤同事的新 @我 请求
-        if let Some(qmid) = quote_mid {
-            if prior.iter().any(|m| m.mid == qmid && m.is_mine) {
-                return true;
-            }
+    false
+}
+
+/// 兼容单文本调用版本。
+#[allow(clippy::too_many_arguments)]
+pub fn is_outbound_initiated_reply_with_quote(
+    conv_type: &str,
+    batch_first_time: i64,
+    quote_mid: Option<i64>,
+    batch_text: &str,
+    self_names: &[String],
+    recent_conv_msgs: &[ParsedMessage],
+    reached_limit: bool,
+    has_active_task: bool,
+) -> bool {
+    if has_active_task {
+        return false;
+    }
+    let prior: Vec<&ParsedMessage> = recent_conv_msgs
+        .iter()
+        .filter(|m| {
+            m.created_at < batch_first_time
+                && !m.is_system
+                && (!m.text.trim().is_empty() || !m.images.is_empty())
+        })
+        .collect();
+    if prior.is_empty() {
+        return false;
+    }
+
+    // 1) 显式 quote_mid 命中我方消息（单聊/群聊均生效，即使超过 15 分钟）
+    if let Some(qmid) = quote_mid {
+        if prior.iter().any(|m| m.mid == qmid && m.is_mine) {
+            return true;
         }
     }
+
+    // 2) 钉钉 1200 引用块文本匹配我方姓名或我方近期发言
+    let quoted = extract_quoted_prefix(batch_text);
+    if !quoted.is_empty() && quote_prefix_matches_mine(&quoted, self_names, &prior) {
+        return true;
+    }
+
+    if conv_type == "single" {
+        let last = prior[prior.len() - 1];
+        if batch_first_time.saturating_sub(last.created_at) > SESSION_GAP_MS {
+            return false;
+        }
+        let mut start_idx = prior.len() - 1;
+        let mut found_boundary = false;
+        while start_idx > 0 {
+            let gap = prior[start_idx]
+                .created_at
+                .saturating_sub(prior[start_idx - 1].created_at);
+            if gap > SESSION_GAP_MS {
+                found_boundary = true;
+                break;
+            }
+            start_idx -= 1;
+        }
+        if start_idx == 0 && !found_boundary && reached_limit {
+            return false;
+        }
+        return prior[start_idx].is_mine;
+    }
+
     false
 }
 
@@ -369,9 +660,10 @@ fn contains_request_or_problem_signal(text: &str) -> bool {
 }
 
 /// 我方发起对话后，对方回复是否明显只是普通回答/进度同步（无需调 AI 也不建单）。
-/// 仅拦截较短且不含问题/请求信号的常规回复，拿不准的较长回复交给 AI 分诊判断。
+/// 先剥离钉钉引用块只看实际回复正文，避免被我方自己的问句或图片 URL 撑爆字数/触发问号信号。
 pub fn is_likely_outbound_answer_only(text: &str) -> bool {
-    let trimmed = text.trim();
+    let body = extract_reply_body(text);
+    let trimmed = body.trim();
     if trimmed.is_empty() {
         return true;
     }
@@ -379,6 +671,176 @@ pub fn is_likely_outbound_answer_only(text: &str) -> bool {
         return false;
     }
     !contains_request_or_problem_signal(trimmed)
+}
+
+/// 批量版本：逐条剥离引用头后再判定，避免合批中后一条引用吞掉前一条正常提问。
+pub fn is_batch_likely_outbound_answer_only(batch: &MessageBatch) -> bool {
+    let body = extract_batch_reply_body(batch);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().count() > 24 {
+        return false;
+    }
+    !contains_request_or_problem_signal(trimmed)
+}
+
+/// 剥离引用头后，判断是否仅为无新排查价值的简短确认/回执（如「好的」「收到」「对的」「配置好了」「弄好了」）。
+/// 刻意排除带业务是非回答语义的「有/没有」，把拿不准的边界交给独立轻量 AI 裁判。
+pub fn is_short_non_actionable_ack(text: &str) -> bool {
+    let body = extract_reply_body(text);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_closing_remark(trimmed) {
+        return true;
+    }
+    if trimmed.chars().count() > 16 || contains_request_or_problem_signal(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    let stripped = lower.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '!' | '！' | '.' | '。' | ',' | '，' | '~' | '～' | '、' | ';' | '；' | ':' | '：'
+            )
+    });
+    const SHORT_ACKS: &[&str] = &[
+        "对", "对的", "是的", "没错", "可以", "可以的", "可以了", "嗯嗯可以", "嗯嗯可以的",
+        "嗯可以", "嗯好的", "嗯，好的", "嗯,好的", "弄好了", "好了", "配好了", "配置好了",
+        "改好了", "已修改", "已完成", "已处理", "我反馈下", "我确认下", "我在确认下",
+    ];
+    SHORT_ACKS.contains(&stripped)
+}
+
+/// 批量版本：只有当批次不含附图且**每一条**原始消息都是纯确认短句时才返回 `true`。
+pub fn is_batch_short_non_actionable_ack(batch: &MessageBatch) -> bool {
+    if !batch.images.is_empty() {
+        return false;
+    }
+    if batch.messages.is_empty() {
+        return is_short_non_actionable_ack(&batch.combined_text);
+    }
+    batch
+        .messages
+        .iter()
+        .all(|m| is_short_non_actionable_ack(&m.text))
+}
+
+/// 批量版本：逐条剥离引用头后再判定是否属于已完成任务后的收尾确认。
+pub fn is_batch_closing_remark(batch: &MessageBatch) -> bool {
+    if !batch.images.is_empty() {
+        return false;
+    }
+    if batch.messages.is_empty() {
+        return is_closing_remark(&batch.combined_text);
+    }
+    let body = extract_batch_reply_body(batch);
+    if body.trim().is_empty() {
+        return true;
+    }
+    batch
+        .messages
+        .iter()
+        .all(|m| m.text.trim().is_empty() || is_closing_remark(&m.text))
+        && is_closing_remark(&body)
+}
+
+/// 判断我方在钉钉里发出的回复是否属于「仍在追问/延迟查看」（此时仍需要 AI 继续分析），
+/// 与「已直接给出结论/处置」区分开，避免误刹车。
+pub fn is_human_deferral_or_question(text: &str) -> bool {
+    let body = extract_reply_body(text);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('?') || trimmed.contains('？') {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    const DEFERRALS: &[&str] = &[
+        "先看", "我看", "看下", "看一下", "查下", "查一下", "稍等", "等我", "等一下", "等会儿",
+        "看看", "再试试", "试试", "发我", "截图", "还是", "吗", "呢",
+    ];
+    DEFERRALS.iter().any(|k| lower.contains(k))
+}
+
+/// 判断我方在任务 `pending` 时是否已直接给出零歧义的确定性答复或已动手修复（如「对」「正常的」「不用」「我刚改好了，刷新一下就行」），
+/// 用于人工接管 0ms 自动刹车；刻意排除「好的/好/行/可以」等“收到马上查”类礼貌回应，避免误暂停。
+pub fn is_human_instant_direct_answer(text: &str) -> bool {
+    let body = extract_reply_body(text);
+    let trimmed = body.trim();
+    if trimmed.is_empty() || is_human_deferral_or_question(trimmed) {
+        return false;
+    }
+    let char_len = trimmed.chars().count();
+    let lower = trimmed.to_lowercase();
+    let stripped = lower.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '!' | '！' | '.' | '。' | ',' | '，' | '~' | '～' | '、' | ';' | '；' | ':' | '：'
+            )
+    });
+    const DIRECT_ANSWERS: &[&str] = &[
+        "对", "对的", "是的", "正常", "正常的", "没问题", "不用", "不需要", "不用了", "改好了",
+        "已处理", "已解决", "解决了", "已修复", "修复了", "不改了", "先这样",
+    ];
+    if char_len <= 24 && DIRECT_ANSWERS.contains(&stripped) {
+        return true;
+    }
+    if char_len <= 80 {
+        const NEGATIONS: &[&str] = &["没改好", "没修好", "未修复", "未解决", "没解决", "还没"];
+        if NEGATIONS.iter().any(|n| lower.contains(n)) {
+            return false;
+        }
+        const RESOLUTION_MARKERS: &[&str] = &[
+            "改好了", "修好了", "已修复", "修复了", "已解决", "解决了", "已处理", "处理好了",
+            "已更新", "更新好了", "已补上", "补上了", "配好了", "配置好了", "已发布", "已重启",
+            "搞定了",
+        ];
+        if RESOLUTION_MARKERS.iter().any(|m| lower.contains(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断我方发出的消息是否值得交给独立轻量 AI 裁判，以确认我方是否已经一次性完整答复/结案：
+/// 排除纯延迟/追问、纯寒暄短句（「好的」「收到」），仅对含实质信息的非问句触发轻量裁判。
+pub fn needs_mine_supervisor_check(text: &str) -> bool {
+    let body = extract_reply_body(text);
+    let trimmed = body.trim();
+    if trimmed.chars().count() < 4 {
+        return false;
+    }
+    if is_human_deferral_or_question(trimmed) || is_short_non_actionable_ack(trimmed) {
+        return false;
+    }
+    true
+}
+
+/// 判断活跃任务是否已进入「我方正在钉钉实时乒乓沟通」状态（Chatwoot Human Takeover 模式）：
+/// 任务触发后近 15 分钟内我方已发出 ≥ 2 条消息且至少包含 1 条非延迟/非追问的实质回复。
+pub fn is_live_human_takeover(todo: &Todo, now_ms: i64) -> bool {
+    let mut my_count = 0usize;
+    let mut has_substantive = false;
+    for m in &todo.messages {
+        if !m.is_mine || m.msg_time < todo.msg_time {
+            continue;
+        }
+        if now_ms.saturating_sub(m.msg_time) > LIVE_TAKEOVER_WINDOW_MS {
+            continue;
+        }
+        my_count += 1;
+        if !is_human_deferral_or_question(&m.content) {
+            has_substantive = true;
+        }
+    }
+    my_count >= 2 && has_substantive
 }
 
 fn contains_ascii_word(lower: &str, word: &str) -> bool {
@@ -397,9 +859,10 @@ fn contains_ascii_word(lower: &str, word: &str) -> bool {
     false
 }
 
-/// 已完成任务后的收尾确认/致谢短句（严格排除否定、故障与单字子串误伤）。
+/// 已完成任务后的收尾确认/致谢短句（严格排除否定、故障与单字子串误伤，先剥离钉钉引用原文）。
 pub fn is_closing_remark(text: &str) -> bool {
-    let trimmed = text.trim();
+    let body = extract_reply_body(text);
+    let trimmed = body.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 28 {
         return false;
     }
@@ -475,6 +938,7 @@ fn mentions_other_project(text: &str, existing_project_ids: &[String], projects:
 }
 
 /// 单聊中若已有尚未审阅的活跃任务（pending/detecting），同人短间隔续发直接归并。
+/// 排除：纯确认/寒暄短句、我方已介入回复后的乒乓对话、切换话题或提及新项目。
 pub fn should_fast_merge_direct(
     batch: &MessageBatch,
     active_todo: &Todo,
@@ -484,6 +948,17 @@ pub fn should_fast_merge_direct(
         return false;
     }
     if batch.sender_id != active_todo.sender_id {
+        return false;
+    }
+    // 若最后一条是我方已介入回复，或已进入人工实时乒乓，绝不走快速归并盲目重跑
+    if active_todo.messages.last().is_some_and(|m| m.is_mine) {
+        return false;
+    }
+    if is_live_human_takeover(active_todo, batch.last_time) {
+        return false;
+    }
+    // 纯确认/寒暄短句（无附图、逐条检查）不触发快速归并重跑
+    if is_batch_short_non_actionable_ack(batch) {
         return false;
     }
     // 统一使用钉钉消息时间戳对比，避免本机时钟与服务端时钟混用产生偏差
@@ -498,12 +973,13 @@ pub fn should_fast_merge_direct(
     if batch.first_time - last_msg_time > DIRECT_FAST_MERGE_WINDOW_MS {
         return false;
     }
-    let lower = batch.combined_text.to_lowercase();
+    let reply_body = extract_batch_reply_body(batch);
+    let lower = reply_body.to_lowercase();
     const SWITCH_PHRASES: &[&str] = &["另起一个", "换个问题", "另外问个", "顺便问个别的", "新问题"];
     if SWITCH_PHRASES.iter().any(|p| lower.contains(p)) {
         return false;
     }
-    if mentions_other_project(&batch.combined_text, &active_todo.project_ids, projects) {
+    if mentions_other_project(&reply_body, &active_todo.project_ids, projects) {
         return false;
     }
     true
@@ -566,6 +1042,7 @@ mod tests {
             is_system: false,
             mentions_me,
             mentions_all: false,
+            mentions_others: false,
             content_type: 1,
             creator_type: 0,
             quote_mid: None,
@@ -866,5 +1343,198 @@ mod tests {
         assert!(matches_project_keyword("OA审批流报错", "oa"));
         assert!(matches_project_keyword("OMS 接口 500", "oms"));
         assert!(matches_project_keyword("请看下订单中心日志", "订单中心"));
+    }
+
+    #[test]
+    fn quote_1200_reply_body_splitting_and_outbound_quote_matching() {
+        let q1 = "> 物料里允不允许ERP编码重复\n\n\n#### 嗯嗯，不允许";
+        let (quoted, reply) = split_quote_and_reply(q1);
+        assert_eq!(quoted, "物料里允不允许ERP编码重复");
+        assert_eq!(reply, "嗯嗯，不允许");
+        assert!(is_likely_outbound_answer_only(q1));
+
+        let q_img = "> ![FromImage](https://down.dingtalk.com/ddmedia/abc1234567890.png_720x720q90.jpg_.webp)\n\n#### 我反馈下。";
+        assert_eq!(extract_reply_body(q_img), "我反馈下。");
+        assert!(is_likely_outbound_answer_only(q_img));
+        assert!(is_short_non_actionable_ack(q_img));
+
+        let q_self_prefix = "许继中：测试发现，只要提交审批后，主表内容都被快照暂存了\n\n#### 哦，再想想办法吧。";
+        assert_eq!(extract_reply_body(q_self_prefix), "哦，再想想办法吧。");
+        assert!(is_likely_outbound_answer_only(q_self_prefix));
+
+        // 超过 15 分钟但显式引用我方提问时，仍应判定为我方主动发起后回复
+        let mut my_q = sample_msg(1000, "物料里允不允许ERP编码重复", false, 100_000);
+        my_q.cid = "1000:2000".into();
+        my_q.is_mine = true;
+        my_q.mid = 10;
+        assert!(is_outbound_initiated_reply_with_quote(
+            "single",
+            100_000 + 25 * 60 * 1000,
+            None,
+            q1,
+            &["许继中".into()],
+            &[my_q.clone()],
+            false,
+            false
+        ));
+        assert!(is_outbound_initiated_reply_with_quote(
+            "single",
+            100_000 + 25 * 60 * 1000,
+            None,
+            q_self_prefix,
+            &["许继中".into()],
+            &[my_q],
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn group_followup_blocks_mentions_others_and_enforces_hard_span() {
+        let conv = sample_group();
+        let mut active = sample_todo(2000, 1_000_000, vec!["p1".into()]);
+        active.msg_time = 1_000_000;
+        active.messages = vec![crate::model::TaskMessage {
+            id: "m1".into(),
+            task_id: "t1".into(),
+            msg_key: "g1:1".into(),
+            sender_id: 2000,
+            sender_name: "周玉先".into(),
+            is_mine: false,
+            content: "物资编码以ERP为准".into(),
+            images: vec![],
+            msg_time: 1_000_000 + 25 * 60 * 1000,
+            auto_merged: false,
+        }];
+
+        // 原发起人在群里 @其他同事 → 直接拦截
+        let mut at_other = sample_msg(2000, "@赵国兴 数据不完整吧", false, 1_000_000 + 26 * 60 * 1000);
+        at_other.mentions_others = true;
+        assert!(match_incoming(&at_other, &conv, &[], &[], true, Some(&active)).is_none());
+
+        // 即使距上一条消息 < 30min，但相对任务首条消息超过 45min 硬上限 → 不再续命
+        let beyond_span = sample_msg(2000, "再看下", false, 1_000_000 + FOLLOWUP_MAX_SPAN_MS + 1);
+        assert!(match_incoming(&beyond_span, &conv, &[], &[], true, Some(&active)).is_none());
+    }
+
+    #[test]
+    fn fast_merge_blocks_short_acks_and_live_human_takeover() {
+        let mut active = sample_todo(2000, 100_000, vec!["p1".into()]);
+        active.status = "detecting".into();
+        active.msg_time = 100_000;
+        active.messages = vec![crate::model::TaskMessage {
+            id: "m1".into(),
+            task_id: "t1".into(),
+            msg_key: "c:1".into(),
+            sender_id: 2000,
+            sender_name: "施泰龙".into(),
+            is_mine: false,
+            content: "点哪里看？".into(),
+            images: vec![],
+            msg_time: 100_000,
+            auto_merged: false,
+        }];
+
+        // 短确认词（含 1200 引用后的 "#### 对的"）不走 direct_fast_merge；
+        // 但含业务是非回答语义的 "有的" 不再全局静默，以及合批中前条正常提问+后条引用短确认绝不被误吞
+        let ack1 = MessageBatch::from_single(sample_msg(2000, "好的", false, 120_000));
+        assert!(!should_fast_merge_direct(&ack1, &active, &[]));
+        let ack2 = MessageBatch::from_single(sample_msg(
+            2000,
+            "现场流程设计的任务监听里有这个吗\n\n#### 对的",
+            false,
+            125_000,
+        ));
+        assert!(!should_fast_merge_direct(&ack2, &active, &[]));
+
+        let mut mixed_batch = MessageBatch::from_single(sample_msg(
+            2000,
+            "导出接口报 500 了，帮忙查下",
+            false,
+            126_000,
+        ));
+        mixed_batch.push(sample_msg(
+            2000,
+            "> 昨天那个单子\n\n#### 好的",
+            false,
+            127_000,
+        ));
+        assert!(!is_batch_short_non_actionable_ack(&mixed_batch));
+        assert!(extract_batch_reply_body(&mixed_batch).contains("导出接口报 500"));
+        assert!(should_fast_merge_direct(&mixed_batch, &active, &[]));
+
+        // 1 字历史我方消息「好」绝不能触发模糊引用误判；引用其他同事也不误判为我方发起
+        let mut short_mine = sample_msg(1000, "好", false, 100_000);
+        short_mine.is_mine = true;
+        assert!(!is_outbound_initiated_reply_with_quote(
+            "group",
+            120_000,
+            None,
+            "> 今天天气很好啊大家注意防晒\n\n#### 收到",
+            &["许继中".into()],
+            &[short_mine],
+            false,
+            false,
+        ));
+        let mut long_mine = sample_msg(1000, "这个流程节点审批规则已经调整好了", false, 100_000);
+        long_mine.is_mine = true;
+        assert!(!is_outbound_initiated_reply_with_quote(
+            "group",
+            120_000,
+            None,
+            "张辽：这个流程节点审批规则已经调整好了\n\n#### 明白",
+            &["许继中".into()],
+            &[long_mine],
+            false,
+            false,
+        ));
+
+        // 延迟查看/追问及礼貌回应「好的」不应触发直接答复刹车，而明确结论短答会触发
+        assert!(!is_human_instant_direct_answer("我先看一下 OrderService"));
+        assert!(!is_human_instant_direct_answer("第一次提交还是驳回后提交"));
+        assert!(!is_human_instant_direct_answer("好的"));
+        assert!(!is_human_instant_direct_answer("行"));
+        assert!(is_human_instant_direct_answer("正常的"));
+        assert!(is_human_instant_direct_answer("对"));
+        assert!(needs_mine_supervisor_check("这个字段在表里是按区域维度的，你在页面直接选运行部就行"));
+        assert!(!needs_mine_supervisor_check("好的"));
+        assert!(!needs_mine_supervisor_check("我先看一下"));
+
+        // 我方介入回复后，不走 direct_fast_merge，且 ≥2 条实质回复判定为实时人工接管
+        active.messages.push(crate::model::TaskMessage {
+            id: "m2".into(),
+            task_id: "t1".into(),
+            msg_key: "c:2".into(),
+            sender_id: 1000,
+            sender_name: "我".into(),
+            is_mine: true,
+            content: "任务监听".into(),
+            images: vec![],
+            msg_time: 130_000,
+            auto_merged: true,
+        });
+        let q = MessageBatch::from_single(sample_msg(2000, "具体改哪里？", false, 140_000));
+        assert!(!should_fast_merge_direct(&q, &active, &[]));
+        assert!(!is_live_human_takeover(&active, 140_000));
+
+        active.messages.push(crate::model::TaskMessage {
+            id: "m3".into(),
+            task_id: "t1".into(),
+            msg_key: "c:3".into(),
+            sender_id: 1000,
+            sender_name: "我".into(),
+            is_mine: true,
+            content: "先点一个节点，然后新增任务监听".into(),
+            images: vec![],
+            msg_time: 145_000,
+            auto_merged: true,
+        });
+        assert!(is_live_human_takeover(&active, 150_000));
+
+        // 延迟查看/追问不应触发直接答复刹车，而明确结论短答会触发
+        assert!(!is_human_instant_direct_answer("我先看一下 OrderService"));
+        assert!(!is_human_instant_direct_answer("第一次提交还是驳回后提交"));
+        assert!(is_human_instant_direct_answer("正常的"));
+        assert!(is_human_instant_direct_answer("对"));
     }
 }

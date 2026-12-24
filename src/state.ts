@@ -140,7 +140,7 @@ const DEFAULT_MODEL: ModelInfo = {
   baseUrl: 'https://api.deepseek.com',
   model: 'deepseek-flash',
   thinking: 'default',
-  maxRounds: 48,
+  maxRounds: 24,
   timeoutSecs: 120,
   hasKey: false,
   requiresKey: true,

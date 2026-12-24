@@ -72,8 +72,8 @@ impl Settings {
     }
 }
 
-/// 单次分析的工具调用轮数上限（对齐 Collate，固定不可配置）。
-pub const FIXED_MAX_ROUNDS: u32 = 48;
+/// 单次分析的工具调用轮数上限（结合目录预加载与并行调用，收敛为 24 轮防止上下文爆炸）。
+pub const FIXED_MAX_ROUNDS: u32 = 24;
 
 /// 内置只读模型的连接配置（参考 Collate Provider 配置；API Key 单独加密存本地凭据库）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -179,7 +179,7 @@ impl ModelSettings {
         if !THINKING_MODES.contains(&self.thinking.as_str()) {
             self.thinking = "default".into();
         }
-        // 固定 48 轮，不允许通过配置修改
+        // 固定 24 轮，不允许通过配置修改
         self.max_rounds = FIXED_MAX_ROUNDS;
         self.timeout_secs = self.timeout_secs.clamp(15, 600);
         self
@@ -753,6 +753,9 @@ pub struct AuditExportInput {
     pub redact_projects: bool,
     #[serde(default)]
     pub include_bots: bool,
+    /// 精简复盘模式：仅保留有任务/分诊流水的会话，且每个会话只导出任务/分诊前后 15 分钟窗口内的聊天
+    #[serde(default)]
+    pub compact: bool,
 }
 
 fn default_audit_days() -> u32 {

@@ -354,7 +354,7 @@ ORDER BY total_received DESC;`,
     baseUrl: 'https://api.deepseek.com',
     model: 'deepseek-flash',
     thinking: 'default',
-    maxRounds: 48,
+    maxRounds: 24,
     timeoutSecs: 120,
     hasKey: true,
     requiresKey: true,
@@ -686,7 +686,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         baseUrl: input.baseUrl,
         model: input.model,
         thinking: input.thinking,
-        maxRounds: 48,
+        maxRounds: 24,
         timeoutSecs: input.timeoutSecs,
         hasKey: input.clearKey ? false : Boolean(input.apiKey) || state.model.hasKey,
         requiresKey: !isLoopbackBaseUrl(input.baseUrl),
@@ -750,7 +750,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     case 'audit.exportMarkdown': {
       const input = p as unknown as AuditExportInput;
       const selected = state.conversations.filter((c) => (input.cids ?? []).includes(c.cid));
-      const md = `# DingTalkMate 聊天与 AI 审计复盘导出（浏览器预览）\n\n- 选中会话：${selected.length} 个\n- 脱敏：${input.redact ? '已开启' : '未开启'}\n`;
+      const md = `# DingTalkMate 聊天与 AI 审计复盘导出（浏览器预览）\n\n- 选中会话：${selected.length} 个\n- 脱敏：${input.redact ? '已开启' : '未开启'}\n- 精简复盘模式：${input.compact ? '已开启' : '未开启'}\n`;
       if (input.mode === 'copy') {
         void navigator.clipboard?.writeText(md).catch(() => {});
       }

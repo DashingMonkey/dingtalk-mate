@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
     },
 };
 
@@ -157,12 +157,17 @@ impl Inner {
 
 const CANCEL_REASON_STOPPED: &str = "已停止分析";
 const CANCEL_REASON_FOLLOWUP: &str = "因新追问消息归并重新分析";
+const CANCEL_REASON_HUMAN_TAKEOVER: &str = "我方已在钉钉实时回复，已自动暂停分析";
+const CANCEL_REASON_RESOLVED_BY_SENDER: &str = "对方确认问题已解决，已自动停止分析";
+const CANCEL_REASON_RECALLED: &str = "原消息已被对方撤回";
 
-/// 当前正在进行的分析任务及其停止信号。
+/// 当前正在进行的分析任务及其停止信号与运行中追问注入通道（OpenClaw `steer` 模式）。
 struct ActiveDetection {
     todo_id: String,
     cancel: Arc<AtomicBool>,
     reason: Option<&'static str>,
+    rounds_completed: Arc<AtomicU32>,
+    steer_state: Arc<Mutex<builtin::SteerState>>,
 }
 
 /// 明文快照生命周期守卫：无论正常返回、`?` 早退还是 panic，离开作用域时都清理临时库。
@@ -677,7 +682,63 @@ impl Service {
         )?;
         let conversations = snapshot.conversations_info();
         let (message_count, latest_message_at) = snapshot.stats();
+        let self_names = snapshot.self_names();
         let mut new_count = 0usize;
+
+        // 撤回消息联动：若仍处于 pending / detecting 的待办所有对方消息都已在钉钉里撤回，自动取消并归入已过滤（不触发 voided 冷却）
+        {
+            let active_targets: Vec<(String, Vec<(String, i64)>)> = {
+                let inner = self.lock();
+                inner
+                    .store
+                    .list_unfinished_todos()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| matches!(t.status.as_str(), "pending" | "detecting"))
+                    .map(|t| {
+                        let mut incoming: Vec<(String, i64)> = t
+                            .messages
+                            .iter()
+                            .filter(|m| !m.is_mine)
+                            .filter_map(|m| {
+                                let (cid_part, mid_part) = m.msg_key.rsplit_once(':')?;
+                                let mid = mid_part.parse::<i64>().ok()?;
+                                Some((cid_part.to_string(), mid))
+                            })
+                            .collect();
+                        if incoming.is_empty() {
+                            incoming.push((t.cid.clone(), t.msg_id));
+                        }
+                        (t.id, incoming)
+                    })
+                    .collect()
+            };
+            if !active_targets.is_empty() {
+                let pairs: Vec<(String, i64)> = active_targets
+                    .iter()
+                    .flat_map(|(_, msgs)| msgs.iter().cloned())
+                    .collect();
+                let recalled = snapshot.recalled_msg_keys(&pairs);
+                if !recalled.is_empty() {
+                    let inner = self.lock();
+                    for (tid, incoming) in active_targets {
+                        if incoming
+                            .iter()
+                            .all(|(cid, mid)| recalled.contains(&format!("{cid}:{mid}")))
+                        {
+                            if inner
+                                .store
+                                .ignore_todo_if_active(&tid, CANCEL_REASON_RECALLED)
+                                .unwrap_or(false)
+                            {
+                                self.signal_cancel_with_reason(&tid, CANCEL_REASON_RECALLED);
+                                new_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 启动/恢复监听时最多回补最近 1 小时：首次启动不再完全跳过历史，
         // 关闭较久也不再倒灌 1 小时之前的旧消息。
@@ -827,32 +888,212 @@ impl Service {
                 match event {
                     PollEvent::Mine(message) => {
                         let msg_key = format!("{}:{}", message.cid, message.mid);
-                        let mut inner = self.lock();
-                        if !message.is_system
-                            && (!message.text.trim().is_empty() || !message.images.is_empty())
+                        let conv_info = snapshot.conversation(&message.cid);
+                        let is_single = conv_info
+                            .map(|c| c.conv_type == "single")
+                            .unwrap_or(false);
+                        let conv_type_str = conv_info
+                            .map(|c| c.conv_type.as_str())
+                            .unwrap_or("single");
+                        let conv_title_str = conv_info
+                            .map(|c| c.title.as_str())
+                            .unwrap_or("");
+
+                        let mut supervisor_target: Option<Todo> = None;
                         {
-                            if let Some(active) =
-                                inner.store.latest_unfinished_todo_in_conv(&message.cid)?
+                            let mut inner = self.lock();
+                            if !message.is_system
+                                && (!message.text.trim().is_empty() || !message.images.is_empty())
                             {
-                                // 仅把任务创建之后的本人消息追加到时间线；更早的消息由新建任务时按发起前文统一补齐
-                                if message.created_at >= active.msg_time {
-                                    let _ = inner.store.append_task_message_with_images(
-                                        &active.id,
-                                        &msg_key,
-                                        message.sender_id,
-                                        "我",
-                                        true,
-                                        &message.text,
-                                        message.created_at,
-                                        true,
-                                        false,
-                                        &message.images,
+                                // 群聊优先按显式 quote_mid 定位被回复的任务，避免大群回复另一位同事时误刹车当前任务
+                                let quoted_target = if let Some(qmid) = message.quote_mid {
+                                    inner
+                                        .store
+                                        .find_todo_by_msg_id(&message.cid, qmid)?
+                                        .filter(|t| {
+                                            matches!(
+                                                t.status.as_str(),
+                                                "pending"
+                                                    | "detecting"
+                                                    | "reviewing"
+                                                    | "failed"
+                                                    | "stopped"
+                                            )
+                                        })
+                                } else {
+                                    None
+                                };
+                                let is_explicit_quote = quoted_target.is_some();
+                                let active_opt = if quoted_target.is_some() {
+                                    quoted_target
+                                } else {
+                                    inner.store.latest_unfinished_todo_in_conv(&message.cid)?
+                                };
+                                if let Some(active) = active_opt {
+                                    let last_msg_time = active
+                                        .messages
+                                        .last()
+                                        .map(|m| m.msg_time)
+                                        .unwrap_or(active.msg_time);
+                                    let mentions_task_sender = !active.sender_name.is_empty()
+                                        && message
+                                            .text
+                                            .contains(&format!("@{}", active.sender_name));
+                                    let group_attach_ok = is_single
+                                        || is_explicit_quote
+                                        || mentions_task_sender
+                                        || (!message.mentions_others
+                                            && message
+                                                .created_at
+                                                .saturating_sub(last_msg_time)
+                                                <= ingest::LIVE_TAKEOVER_WINDOW_MS);
+                                    // 仅把任务创建之后的本人消息追加到时间线；更早的消息由新建任务时按发起前文统一补齐
+                                    if message.created_at >= active.msg_time && group_attach_ok {
+                                        if let Ok(updated) =
+                                            inner.store.append_task_message_with_images(
+                                                &active.id,
+                                                &msg_key,
+                                                message.sender_id,
+                                                "我",
+                                                true,
+                                                &message.text,
+                                                message.created_at,
+                                                true,
+                                                false,
+                                                &message.images,
+                                            )
+                                        {
+                                            // 人工接管刹车（单聊默认启用；群聊需明确引用或 @原发起人，防止大群误刹车）：
+                                            // 1) 0ms 规则：pending + 零歧义确定性短答/已修复；或 15 分钟内我方实时乒乓 ≥2 条；
+                                            // 2) 独立轻量 AI 裁判：pending/detecting 期间我方发出实质回复时，判断是否已一次性完整答复。
+                                            let takeover_eligible =
+                                                is_single || is_explicit_quote || mentions_task_sender;
+                                            if takeover_eligible
+                                                && matches!(
+                                                    updated.status.as_str(),
+                                                    "pending" | "detecting"
+                                                )
+                                            {
+                                                let live_takeover = ingest::is_live_human_takeover(
+                                                    &updated,
+                                                    message.created_at,
+                                                );
+                                                let instant_answer = updated.status == "pending"
+                                                    && ingest::is_human_instant_direct_answer(
+                                                        &message.text,
+                                                    );
+                                                if instant_answer || live_takeover {
+                                                    if inner
+                                                        .store
+                                                        .stop_todo_if_active(
+                                                            &updated.id,
+                                                            Some(CANCEL_REASON_HUMAN_TAKEOVER),
+                                                        )
+                                                        .unwrap_or(false)
+                                                    {
+                                                        self.signal_cancel_with_reason(
+                                                            &updated.id,
+                                                            CANCEL_REASON_HUMAN_TAKEOVER,
+                                                        );
+                                                    }
+                                                } else if ingest::needs_mine_supervisor_check(
+                                                    &message.text,
+                                                ) {
+                                                    supervisor_target = Some(updated);
+                                                }
+                                            }
+                                        }
+                                        new_count += 1;
+                                    }
+                                }
+                            }
+                            inner.mark_settled(msg_key);
+                        }
+
+                        // 在锁外执行独立轻量 AI 裁判（<1s，无工具，关 thinking），判断我方是否已直接完成答复
+                        if let Some(target_todo) = supervisor_target {
+                            let reply_body = ingest::extract_reply_body(&message.text);
+                            let sup_ctx = builtin::FollowupSupervisionContext {
+                                conv_type: conv_type_str,
+                                conv_title: conv_title_str,
+                                active_todo: &target_todo,
+                                new_sender_is_mine: true,
+                                new_sender_name: "我",
+                                new_text: &reply_body,
+                                new_images: &message.images,
+                            };
+                            let sup = builtin::supervise_followup_with_trace(
+                                &model_settings,
+                                &api_key,
+                                &sup_ctx,
+                            );
+                            let sup_json = if settings.audit_enabled {
+                                serde_json::to_string(&sup.decision).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let inner = self.lock();
+                            if let Some(ref usage) = sup.usage {
+                                let _ = inner.store.add_todo_usage(
+                                    &target_todo.id,
+                                    usage,
+                                    &model_settings.model,
+                                );
+                            }
+                            let mut outcome_label = "append_silent";
+                            if sup.decision.action == "stop_resolved" {
+                                let stop_reason = if sup.decision.reason.trim().is_empty() {
+                                    CANCEL_REASON_HUMAN_TAKEOVER.to_string()
+                                } else {
+                                    format!(
+                                        "{}（{}）",
+                                        CANCEL_REASON_HUMAN_TAKEOVER,
+                                        sup.decision.reason.trim()
+                                    )
+                                };
+                                if inner
+                                    .store
+                                    .stop_todo_if_active(&target_todo.id, Some(&stop_reason))
+                                    .unwrap_or(false)
+                                {
+                                    self.signal_cancel_with_reason(
+                                        &target_todo.id,
+                                        CANCEL_REASON_HUMAN_TAKEOVER,
                                     );
+                                    outcome_label = "stop_resolved";
                                     new_count += 1;
                                 }
                             }
+                            let mine_batch = ingest::MessageBatch::from_single(message.clone());
+                            record_triage_audit(
+                                &inner.store,
+                                settings.audit_enabled,
+                                &mine_batch,
+                                conv_type_str,
+                                conv_title_str,
+                                "mine",
+                                false,
+                                "ai_supervisor",
+                                outcome_label,
+                                if sup.fallback_used {
+                                    "mine_supervisor_fallback"
+                                } else if outcome_label == "stop_resolved" {
+                                    "mine_supervisor_stop"
+                                } else {
+                                    "mine_supervisor_continue"
+                                },
+                                Some(target_todo.id),
+                                &sup_json,
+                                &sup.raw_response,
+                                if sup.usage.is_some() {
+                                    model_settings.model.as_str()
+                                } else {
+                                    ""
+                                },
+                                sup.duration_ms,
+                                sup.usage,
+                            );
                         }
-                        inner.mark_settled(msg_key);
                         max_settled_ms = max_settled_ms.max(message.created_at);
                     }
                     PollEvent::Batch(batch) => {
@@ -884,9 +1125,16 @@ impl Service {
                             }
                         };
 
-                        // 阶段 2.8：纯规则快速通道（引用回复强绑定 / 门禁 / 单聊未审阅快速归并）
+                        // 阶段 2.8：纯规则快速通道（引用回复强绑定 / 门禁 / 单聊活跃任务轻量 AI 裁判）
                         enum FastPath {
                             Handled(bool),
+                            NeedsSupervision {
+                                target: Todo,
+                                trigger: String,
+                                fallback_cand: Option<ingest::IncomingCandidate>,
+                                unfinished: Vec<Todo>,
+                                recent_closed: Vec<Todo>,
+                            },
                             NeedsTriage {
                                 cand: ingest::IncomingCandidate,
                                 has_active: bool,
@@ -898,7 +1146,7 @@ impl Service {
                         let fast = {
                             let mut inner = self.lock();
                             // 1) 钉钉原生引用强绑定（群聊需满足 @我 或原发起人，防止大群无关同事引用闲聊劫持任务）
-                            let quote_handled = if let Some(qmid) = batch.quote_mid {
+                            let quote_fast: Option<FastPath> = if let Some(qmid) = batch.quote_mid {
                                 if let Some(quoted_todo) =
                                     inner.store.find_todo_by_msg_id(&batch.cid, qmid)?
                                 {
@@ -913,41 +1161,87 @@ impl Service {
                                         && settings.auto_merge_followups
                                         && group_quote_allowed
                                     {
-                                        if Self::append_batch_to_todo(
-                                            &inner.store,
-                                            &quoted_todo.id,
-                                            &batch,
-                                            true,
-                                        )? {
-                                            self.signal_cancel_with_reason(
-                                                &quoted_todo.id,
-                                                CANCEL_REASON_FOLLOWUP,
-                                            );
-                                        }
-                                        record_triage_audit(
-                                            &inner.store,
-                                            settings.audit_enabled,
-                                            &batch,
-                                            &conv.conv_type,
-                                            &conv.title,
-                                            "quote",
-                                            false,
-                                            "fast_path",
-                                            "append",
-                                            "quote_active_todo",
-                                            Some(quoted_todo.id.clone()),
-                                            "",
-                                            "",
-                                            "",
-                                            0,
-                                            None,
+                                        let is_ack =
+                                            ingest::is_batch_short_non_actionable_ack(&batch);
+                                        let paused_by_live_chat = matches!(
+                                            quoted_todo.status.as_str(),
+                                            "stopped" | "reviewing"
+                                        ) && ingest::is_live_human_takeover(
+                                            &quoted_todo,
+                                            batch.last_time,
                                         );
-                                        settle_batch(&mut inner, &batch);
-                                        Some(true)
+                                        if is_ack || paused_by_live_chat {
+                                            let _ = Self::append_batch_silent(
+                                                &inner.store,
+                                                &quoted_todo.id,
+                                                &batch,
+                                            )?;
+                                            record_triage_audit(
+                                                &inner.store,
+                                                settings.audit_enabled,
+                                                &batch,
+                                                &conv.conv_type,
+                                                &conv.title,
+                                                "quote",
+                                                false,
+                                                "fast_path",
+                                                "append_silent",
+                                                if is_ack {
+                                                    "quote_active_ack_silent"
+                                                } else {
+                                                    "quote_live_takeover_silent"
+                                                },
+                                                Some(quoted_todo.id.clone()),
+                                                "",
+                                                "",
+                                                "",
+                                                0,
+                                                None,
+                                            );
+                                            settle_batch(&mut inner, &batch);
+                                            Some(FastPath::Handled(false))
+                                        } else if matches!(
+                                            quoted_todo.status.as_str(),
+                                            "pending" | "detecting"
+                                        ) {
+                                            Some(FastPath::NeedsSupervision {
+                                                target: quoted_todo,
+                                                trigger: "quote".to_string(),
+                                                fallback_cand: None,
+                                                unfinished: Vec::new(),
+                                                recent_closed: Vec::new(),
+                                            })
+                                        } else {
+                                            let changed = self.append_and_steer_or_requeue(
+                                                &inner.store,
+                                                &quoted_todo.id,
+                                                &batch,
+                                                true,
+                                            )?;
+                                            record_triage_audit(
+                                                &inner.store,
+                                                settings.audit_enabled,
+                                                &batch,
+                                                &conv.conv_type,
+                                                &conv.title,
+                                                "quote",
+                                                false,
+                                                "fast_path",
+                                                "append",
+                                                "quote_active_todo",
+                                                Some(quoted_todo.id.clone()),
+                                                "",
+                                                "",
+                                                "",
+                                                0,
+                                                None,
+                                            );
+                                            settle_batch(&mut inner, &batch);
+                                            Some(FastPath::Handled(changed))
+                                        }
                                     } else if quoted_todo.status == "done"
                                         && group_quote_allowed
-                                        && batch.images.is_empty()
-                                        && ingest::is_closing_remark(&batch.combined_text)
+                                        && ingest::is_batch_closing_remark(&batch)
                                     {
                                         Self::append_batch_to_closed_todo(
                                             &inner.store,
@@ -973,7 +1267,7 @@ impl Service {
                                             None,
                                         );
                                         settle_batch(&mut inner, &batch);
-                                        Some(false)
+                                        Some(FastPath::Handled(false))
                                     } else if quoted_todo.status == "voided"
                                         && ((conv.conv_type != "single" && !batch.mentions_me)
                                             || ingest::should_block_by_voided_cooldown(
@@ -1003,7 +1297,7 @@ impl Service {
                                             None,
                                         );
                                         settle_batch(&mut inner, &batch);
-                                        Some(false)
+                                        Some(FastPath::Handled(false))
                                     } else {
                                         None
                                     }
@@ -1014,8 +1308,8 @@ impl Service {
                                 None
                             };
 
-                            if let Some(changed) = quote_handled {
-                                FastPath::Handled(changed)
+                            if let Some(res) = quote_fast {
+                                res
                             } else {
                                 let active_in_conv = inner
                                     .store
@@ -1058,27 +1352,31 @@ impl Service {
                                         FastPath::Handled(false)
                                     }
                                     Some(cand) => {
+                                        // 单聊已有近期未完成任务（在延续窗口内）时，对方发来的纯确认/回执短句（逐条校验、无图）
+                                        // 仅静默挂进时间线（不刷新 updated_at），绝不触发打断重跑或噪音分诊
+                                        let active_in_ack_window =
+                                            active_in_conv.as_ref().is_some_and(|a| {
+                                                let last_t = a
+                                                    .messages
+                                                    .last()
+                                                    .map(|m| m.msg_time)
+                                                    .unwrap_or(a.msg_time);
+                                                a.sender_id == batch.sender_id
+                                                    && batch.first_time >= last_t
+                                                    && batch.first_time - last_t
+                                                        <= ingest::FOLLOWUP_WINDOW_MS
+                                            });
                                         if matches!(cand.trigger.as_str(), "direct")
-                                            && settings.auto_merge_followups
-                                            && active_in_conv.as_ref().is_some_and(|a| {
-                                                ingest::should_fast_merge_direct(
-                                                    &batch, a, &projects,
-                                                )
-                                            })
+                                            && active_in_ack_window
+                                            && ingest::is_batch_short_non_actionable_ack(&batch)
                                         {
                                             let active_id =
                                                 active_in_conv.as_ref().unwrap().id.clone();
-                                            if Self::append_batch_to_todo(
+                                            let _ = Self::append_batch_silent(
                                                 &inner.store,
                                                 &active_id,
                                                 &batch,
-                                                true,
-                                            )? {
-                                                self.signal_cancel_with_reason(
-                                                    &active_id,
-                                                    CANCEL_REASON_FOLLOWUP,
-                                                );
-                                            }
+                                            )?;
                                             record_triage_audit(
                                                 &inner.store,
                                                 settings.audit_enabled,
@@ -1087,9 +1385,9 @@ impl Service {
                                                 &conv.title,
                                                 &cand.trigger,
                                                 false,
-                                                "fast_path",
-                                                "append",
-                                                "direct_fast_merge",
+                                                "rule_filter",
+                                                "append_silent",
+                                                "active_ack_silent",
                                                 Some(active_id),
                                                 "",
                                                 "",
@@ -1098,7 +1396,38 @@ impl Service {
                                                 None,
                                             );
                                             settle_batch(&mut inner, &batch);
-                                            FastPath::Handled(true)
+                                            FastPath::Handled(false)
+                                        } else if matches!(cand.trigger.as_str(), "direct")
+                                            && settings.auto_merge_followups
+                                            && active_in_conv.as_ref().is_some_and(|a| {
+                                                ingest::should_fast_merge_direct(
+                                                    &batch, a, &projects,
+                                                )
+                                            })
+                                        {
+                                            // 交给独立轻量 AI 裁判决定：append_silent / append_steer / stop_resolved / new_task
+                                            let target = active_in_conv.unwrap();
+                                            let unfinished = inner
+                                                .store
+                                                .list_unfinished_todos()
+                                                .unwrap_or_default();
+                                            let closed_since = now
+                                                .saturating_sub(ingest::CLOSED_CONTEXT_WINDOW_MS);
+                                            let recent_closed = inner
+                                                .store
+                                                .recent_closed_todos_in_conv(
+                                                    &batch.cid,
+                                                    closed_since,
+                                                    2,
+                                                )
+                                                .unwrap_or_default();
+                                            FastPath::NeedsSupervision {
+                                                target,
+                                                trigger: cand.trigger.clone(),
+                                                fallback_cand: Some(cand),
+                                                unfinished,
+                                                recent_closed,
+                                            }
                                         } else {
                                             let unfinished = inner
                                                 .store
@@ -1134,6 +1463,172 @@ impl Service {
                                 max_settled_ms = max_settled_ms.max(batch.last_time);
                                 continue;
                             }
+                            FastPath::NeedsSupervision {
+                                target,
+                                trigger,
+                                fallback_cand,
+                                unfinished,
+                                recent_closed,
+                            } => {
+                                // 在锁外执行独立轻量 AI 后续裁判（<1s，无工具，关 thinking）
+                                let reply_body = ingest::extract_batch_reply_body(&batch);
+                                let sup_ctx = builtin::FollowupSupervisionContext {
+                                    conv_type: &conv.conv_type,
+                                    conv_title: &conv.title,
+                                    active_todo: &target,
+                                    new_sender_is_mine: false,
+                                    new_sender_name: &batch.sender_name,
+                                    new_text: &reply_body,
+                                    new_images: &batch.images,
+                                };
+                                let sup = builtin::supervise_followup_with_trace(
+                                    &model_settings,
+                                    &api_key,
+                                    &sup_ctx,
+                                );
+                                let sup_json = if settings.audit_enabled {
+                                    serde_json::to_string(&sup.decision).unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                let sup_model = if sup.usage.is_some() {
+                                    model_settings.model.as_str()
+                                } else {
+                                    ""
+                                };
+
+                                if sup.decision.action == "new_task" && fallback_cand.is_some() {
+                                    // 裁判认定彻底切换了无关新问题 → 不动原查询，交由常规新建分诊流程
+                                    let inner = self.lock();
+                                    record_triage_audit(
+                                        &inner.store,
+                                        settings.audit_enabled,
+                                        &batch,
+                                        &conv.conv_type,
+                                        &conv.title,
+                                        &trigger,
+                                        false,
+                                        "ai_supervisor",
+                                        "skip",
+                                        "supervisor_new_task_reroute",
+                                        Some(target.id.clone()),
+                                        &sup_json,
+                                        &sup.raw_response,
+                                        sup_model,
+                                        sup.duration_ms,
+                                        sup.usage,
+                                    );
+                                    (fallback_cand.unwrap(), true, unfinished, recent_closed)
+                                } else {
+                                    let mut inner = self.lock();
+                                    if let Some(ref usage) = sup.usage {
+                                        let _ = inner.store.add_todo_usage(
+                                            &target.id,
+                                            usage,
+                                            &model_settings.model,
+                                        );
+                                    }
+                                    let (outcome_label, matched_rule, changed) =
+                                        match sup.decision.action.as_str() {
+                                            "append_silent" => {
+                                                let _ = Self::append_batch_silent(
+                                                    &inner.store,
+                                                    &target.id,
+                                                    &batch,
+                                                )?;
+                                                (
+                                                    "append_silent",
+                                                    "supervisor_append_silent",
+                                                    false,
+                                                )
+                                            }
+                                            "stop_resolved" => {
+                                                let _ = Self::append_batch_silent(
+                                                    &inner.store,
+                                                    &target.id,
+                                                    &batch,
+                                                )?;
+                                                let stop_reason = if sup
+                                                    .decision
+                                                    .reason
+                                                    .trim()
+                                                    .is_empty()
+                                                {
+                                                    CANCEL_REASON_RESOLVED_BY_SENDER.to_string()
+                                                } else {
+                                                    format!(
+                                                        "{}（{}）",
+                                                        CANCEL_REASON_RESOLVED_BY_SENDER,
+                                                        sup.decision.reason.trim()
+                                                    )
+                                                };
+                                                let stopped = inner
+                                                    .store
+                                                    .stop_todo_if_active(
+                                                        &target.id,
+                                                        Some(&stop_reason),
+                                                    )
+                                                    .unwrap_or(false);
+                                                if stopped {
+                                                    self.signal_cancel_with_reason(
+                                                        &target.id,
+                                                        CANCEL_REASON_RESOLVED_BY_SENDER,
+                                                    );
+                                                }
+                                                (
+                                                    "stop_resolved",
+                                                    "supervisor_stop_resolved",
+                                                    stopped,
+                                                )
+                                            }
+                                            _ => {
+                                                let changed = self.append_and_steer_or_requeue(
+                                                    &inner.store,
+                                                    &target.id,
+                                                    &batch,
+                                                    true,
+                                                )?;
+                                                (
+                                                    "append",
+                                                    if sup.fallback_used {
+                                                        "supervisor_fallback_steer"
+                                                    } else {
+                                                        "supervisor_append_steer"
+                                                    },
+                                                    changed,
+                                                )
+                                            }
+                                        };
+                                    record_triage_audit(
+                                        &inner.store,
+                                        settings.audit_enabled,
+                                        &batch,
+                                        &conv.conv_type,
+                                        &conv.title,
+                                        &trigger,
+                                        false,
+                                        if sup.fallback_used {
+                                            "fast_path"
+                                        } else {
+                                            "ai_supervisor"
+                                        },
+                                        outcome_label,
+                                        matched_rule,
+                                        Some(target.id),
+                                        &sup_json,
+                                        &sup.raw_response,
+                                        sup_model,
+                                        sup.duration_ms,
+                                        sup.usage,
+                                    );
+                                    settle_batch(&mut inner, &batch);
+                                    if changed {
+                                        new_count += 1;
+                                    }
+                                    max_settled_ms = max_settled_ms.max(batch.last_time);
+                                    continue;
+                                }
+                            }
                             FastPath::NeedsTriage {
                                 cand,
                                 has_active,
@@ -1142,21 +1637,22 @@ impl Service {
                             } => (cand, has_active, unfinished, recent_closed),
                         };
 
-                        // 阶段 2.9：从只读 Snapshot 拉取该会话近 15 分钟最多 24 条前置原始消息（零 AI 成本）
-                        const RECENT_LOOKBACK_LIMIT: usize = 24;
+                        // 阶段 2.9：从只读 Snapshot 拉取该会话近 60 分钟最多 40 条前置原始消息（零 AI 成本），
+                        // 配合 SESSION_GAP_MS 断层切分，消除 15 分钟硬截断导致把上一轮尾声误判为本轮发起人的 Bug
+                        const RECENT_LOOKBACK_LIMIT: usize = 40;
                         let recent_raw = snapshot
                             .recent_messages_in_conv(
                                 &batch.cid,
                                 batch.first_time.saturating_sub(1),
-                                ingest::SESSION_GAP_MS,
+                                ingest::OUTBOUND_LOOKBACK_MS,
                                 RECENT_LOOKBACK_LIMIT,
                             )
                             .unwrap_or_default();
                         let reached_limit = recent_raw.len() >= RECENT_LOOKBACK_LIMIT;
-                        let is_outbound_reply = ingest::is_outbound_initiated_reply(
+                        let is_outbound_reply = ingest::is_batch_outbound_initiated_reply(
                             &conv.conv_type,
-                            batch.first_time,
-                            batch.quote_mid,
+                            &batch,
+                            &self_names,
                             &recent_raw,
                             reached_limit,
                             has_active,
@@ -1166,7 +1662,7 @@ impl Service {
                         if is_outbound_reply
                             && conv.conv_type == "single"
                             && batch.images.is_empty()
-                            && ingest::is_likely_outbound_answer_only(&batch.combined_text)
+                            && ingest::is_batch_likely_outbound_answer_only(&batch)
                         {
                             let mut inner = self.lock();
                             record_triage_audit(
@@ -1200,7 +1696,6 @@ impl Service {
                                 || batch.sender_id == latest_done.sender_id
                                 || batch.mentions_me;
                             if sender_ok
-                                && batch.images.is_empty()
                                 && now >= latest_done.updated_at
                                 && now - latest_done.updated_at <= ingest::DONE_COOLDOWN_MS
                                 && batch.first_time >= latest_done.msg_time
@@ -1208,7 +1703,7 @@ impl Service {
                                     >= latest_done
                                         .updated_at
                                         .saturating_sub(ingest::CLOCK_SKEW_TOLERANCE_MS)
-                                && ingest::is_closing_remark(&batch.combined_text)
+                                && ingest::is_batch_closing_remark(&batch)
                             {
                                 let mut inner = self.lock();
                                 let _ = Self::append_batch_to_closed_todo(
@@ -1330,6 +1825,7 @@ impl Service {
                             conv_title: &conv.title,
                             sender_name: &batch.sender_name,
                             content: &batch.combined_text,
+                            trigger: &cand.trigger,
                             now_ms: now,
                             history: &history,
                             images: &batch.images,
@@ -1474,6 +1970,7 @@ impl Service {
 
     /// 将合批消息写入任务时间线；当 `requeue_last` 为 true 且批次内至少有一条新消息成功写入时，
     /// 统一执行一次重入队（`status = 'pending'`、`status_version + 1`）并返回 `true`。
+    #[cfg(test)]
     fn append_batch_to_todo(
         store: &AppStore,
         task_id: &str,
@@ -1534,6 +2031,138 @@ impl Service {
         Ok(())
     }
 
+    /// 静默将批次消息追加进任务时间线（不刷新 `updated_at`、不改状态、不重入队），返回是否实际写入新消息。
+    fn append_batch_silent(
+        store: &AppStore,
+        task_id: &str,
+        batch: &ingest::MessageBatch,
+    ) -> Result<bool> {
+        let mut any_inserted = false;
+        for m in &batch.messages {
+            let msg_key = format!("{}:{}", m.cid, m.mid);
+            let sender_name = if m.sender_name.is_empty() {
+                batch.sender_name.as_str()
+            } else {
+                m.sender_name.as_str()
+            };
+            if store.insert_task_message_silent_with_images(
+                task_id,
+                &msg_key,
+                m.sender_id,
+                sender_name,
+                false,
+                &m.text,
+                m.created_at,
+                true,
+                &m.images,
+            )? {
+                any_inserted = true;
+            }
+        }
+        Ok(any_inserted)
+    }
+
+    /// 尝试把新追问直接注入正在深度运行（已完成 ≥ 1 轮）的分析循环（OpenClaw `steer` 模式）。
+    /// 严格校验任务仍处于 `detecting` 且未收到取消信号，仅推送本次新增的消息子集。
+    fn try_steer_active_detection(
+        &self,
+        store: &AppStore,
+        todo_id: &str,
+        inserted_msgs: &[&crate::dingtalk::snapshot::ParsedMessage],
+        fallback_sender: &str,
+    ) -> bool {
+        if inserted_msgs.is_empty() {
+            return false;
+        }
+        let is_detecting = store
+            .get_todo(todo_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "detecting");
+        if !is_detecting {
+            return false;
+        }
+        let Ok(slot) = self.active_detection.lock() else {
+            return false;
+        };
+        let Some(active) = slot.as_ref() else {
+            return false;
+        };
+        if active.todo_id != todo_id
+            || active.cancel.load(Ordering::SeqCst)
+            || active.rounds_completed.load(Ordering::SeqCst) == 0
+        {
+            return false;
+        }
+        let Ok(mut steer) = active.steer_state.lock() else {
+            return false;
+        };
+        if !steer.accepting {
+            return false;
+        }
+        for m in inserted_msgs {
+            let sender_name = if m.sender_name.is_empty() {
+                fallback_sender.to_string()
+            } else {
+                m.sender_name.clone()
+            };
+            steer.queue.push(builtin::SteerMessage {
+                sender_name,
+                msg_time: m.created_at,
+                content: m.text.clone(),
+                images: m.images.clone(),
+            });
+        }
+        true
+    }
+
+    /// 写入追问消息并决定是「中途注入（steer）」、「重入队+取消旧运行」还是「仅静默追加时间线」。
+    fn append_and_steer_or_requeue(
+        &self,
+        store: &AppStore,
+        task_id: &str,
+        batch: &ingest::MessageBatch,
+        allow_requeue: bool,
+    ) -> Result<bool> {
+        if !allow_requeue {
+            let _ = Self::append_batch_silent(store, task_id, batch)?;
+            return Ok(false);
+        }
+        let mut inserted_msgs: Vec<&crate::dingtalk::snapshot::ParsedMessage> = Vec::new();
+        for m in &batch.messages {
+            let msg_key = format!("{}:{}", m.cid, m.mid);
+            let sender_name = if m.sender_name.is_empty() {
+                batch.sender_name.as_str()
+            } else {
+                m.sender_name.as_str()
+            };
+            if store.insert_task_message_with_images(
+                task_id,
+                &msg_key,
+                m.sender_id,
+                sender_name,
+                false,
+                &m.text,
+                m.created_at,
+                true,
+                &m.images,
+            )? {
+                inserted_msgs.push(m);
+            }
+        }
+        if inserted_msgs.is_empty() {
+            return Ok(false);
+        }
+        if self.try_steer_active_detection(store, task_id, &inserted_msgs, &batch.sender_name) {
+            return Ok(true);
+        }
+        let requeued = store.requeue_todo_for_followup(task_id)?;
+        if requeued {
+            self.signal_cancel_with_reason(task_id, CANCEL_REASON_FOLLOWUP);
+        }
+        Ok(requeued)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_triage_decision(
         &self,
@@ -1553,7 +2182,10 @@ impl Service {
         triage_usage: Option<&TokenUsage>,
         triage_model: &str,
     ) -> Result<AppliedTriage> {
-        if decision.action == "append" {
+        if matches!(
+            decision.action.as_str(),
+            "append" | "append_silent" | "stop_resolved"
+        ) {
             if let Some(target_id) = decision.target_task_id.as_deref() {
                 if let Some(target) = store.get_todo(target_id)? {
                     let is_unfinished = matches!(
@@ -1564,14 +2196,14 @@ impl Service {
                         resolve_project_refs(&decision.project_ids, all_projects);
                     if target.cid == batch.cid
                         && is_unfinished
-                        && append_project_compatible(
-                            &target,
-                            &batch.combined_text,
-                            &decision_project_ids,
-                            all_projects,
-                        )
+                        && (decision.action != "append"
+                            || append_project_compatible(
+                                &target,
+                                &batch.combined_text,
+                                &decision_project_ids,
+                                all_projects,
+                            ))
                     {
-                        let requeued = Self::append_batch_to_todo(store, target_id, batch, true)?;
                         if let Some(usage) = triage_usage {
                             if let Err(err) = store.add_todo_usage(target_id, usage, triage_model) {
                                 eprintln!(
@@ -1579,12 +2211,59 @@ impl Service {
                                 );
                             }
                         }
-                        if requeued {
-                            self.signal_cancel_with_reason(target_id, CANCEL_REASON_FOLLOWUP);
+                        if decision.action == "stop_resolved" {
+                            let _ = Self::append_batch_silent(store, target_id, batch)?;
+                            let stop_reason = if decision.routing_reason.trim().is_empty() {
+                                CANCEL_REASON_RESOLVED_BY_SENDER.to_string()
+                            } else {
+                                format!(
+                                    "{}（{}）",
+                                    CANCEL_REASON_RESOLVED_BY_SENDER,
+                                    decision.routing_reason.trim()
+                                )
+                            };
+                            let stopped = store
+                                .stop_todo_if_active(target_id, Some(&stop_reason))
+                                .unwrap_or(false);
+                            if stopped {
+                                self.signal_cancel_with_reason(
+                                    target_id,
+                                    CANCEL_REASON_RESOLVED_BY_SENDER,
+                                );
+                            }
+                            return Ok(AppliedTriage {
+                                changed: stopped,
+                                outcome: "stop_resolved",
+                                target_todo_id: Some(target_id.to_string()),
+                            });
                         }
+                        if decision.action == "append_silent" {
+                            let _ = Self::append_batch_silent(store, target_id, batch)?;
+                            return Ok(AppliedTriage {
+                                changed: false,
+                                outcome: "append_silent",
+                                target_todo_id: Some(target_id.to_string()),
+                            });
+                        }
+                        // 纯确认短句或已进入人工实时乒乓暂停态的任务：仅静默记入时间线，不反复重启 AI
+                        let is_ack = ingest::is_batch_short_non_actionable_ack(batch);
+                        let paused_by_live_chat =
+                            matches!(target.status.as_str(), "stopped" | "reviewing")
+                                && ingest::is_live_human_takeover(&target, batch.last_time);
+                        let allow_requeue = !is_ack && !paused_by_live_chat;
+                        let changed = self.append_and_steer_or_requeue(
+                            store,
+                            target_id,
+                            batch,
+                            allow_requeue,
+                        )?;
                         return Ok(AppliedTriage {
-                            changed: requeued,
-                            outcome: "append",
+                            changed,
+                            outcome: if allow_requeue {
+                                "append"
+                            } else {
+                                "append_silent"
+                            },
                             target_todo_id: Some(target_id.to_string()),
                         });
                     }
@@ -1639,7 +2318,11 @@ impl Service {
             }
         }
         let explicit_unassigned = decision.routing_mode == "unassigned";
-        if valid_project_ids.is_empty() && !explicit_unassigned {
+        // 当会话明确单绑定了 1 个项目、且全量兜底也没命中任何其他项目时，保留该单绑定项目，
+        // 避免仅因模块别名未录入（如“二级仓库/仓库管理”）就把同事需求误判为 unassigned 停跑
+        let preserve_single_bound =
+            valid_project_ids.is_empty() && decision.action != "ignore" && bound_projects.len() == 1;
+        if valid_project_ids.is_empty() && (!explicit_unassigned || preserve_single_bound) {
             for p in bound_projects {
                 if !valid_project_ids.contains(&p.id) {
                     valid_project_ids.push(p.id.clone());
@@ -1650,10 +2333,12 @@ impl Service {
         // 根据实际选中的项目计算路由模式，避免模型自报的 routingMode 与真实结果不一致
         let bound_ids: Vec<&str> = bound_projects.iter().map(|p| p.id.as_str()).collect();
         let (routing_mode, routing_reason) = if decision.action == "ignore" {
-            (
-                decision.routing_mode.clone(),
-                decision.routing_reason.clone(),
-            )
+            let mode = if !bound_projects.is_empty() {
+                "bound"
+            } else {
+                "fallback"
+            };
+            (mode.to_string(), decision.routing_reason.clone())
         } else if valid_project_ids.is_empty() {
             let reason = if decision.routing_reason.trim().is_empty() {
                 "未匹配到合适的项目，请手动选择关联项目后点击「重新分析」".to_string()
@@ -1666,7 +2351,24 @@ impl Service {
                 .iter()
                 .all(|pid| bound_ids.contains(&pid.as_str()));
             let mode = if all_bound { "bound" } else { "fallback" };
-            (mode.to_string(), decision.routing_reason.clone())
+            let mut reason = decision.routing_reason.clone();
+            if preserve_single_bound {
+                if !reason.is_empty() {
+                    reason.push('；');
+                }
+                if fallback_all && explicit_unassigned {
+                    reason.push_str(&format!(
+                        "全量项目库未命中其他项目，已回退保留本会话唯一绑定项目「{}」",
+                        bound_projects[0].name
+                    ));
+                } else {
+                    reason.push_str(&format!(
+                        "已回退保留本会话唯一绑定项目「{}」",
+                        bound_projects[0].name
+                    ));
+                }
+            }
+            (mode.to_string(), reason)
         };
 
         let primary_path = valid_project_ids
@@ -1896,6 +2598,9 @@ impl Service {
                         active.reason = Some(reason);
                     }
                     active.cancel.store(true, Ordering::SeqCst);
+                    if let Ok(mut steer) = active.steer_state.lock() {
+                        steer.accepting = false;
+                    }
                 }
             }
         }
@@ -1999,7 +2704,17 @@ impl Service {
     where
         F: FnMut(),
     {
-        let (todo, status_version, settings, model_settings, target_projects, all_projects, cancel) = {
+        let (
+            todo,
+            status_version,
+            settings,
+            model_settings,
+            target_projects,
+            all_projects,
+            cancel,
+            rounds_completed,
+            steer_state,
+        ) = {
             let inner = self.lock();
             // 未添加项目或未配置 AI 时，不消费 pending 队列（保留待配置完成后再分析）
             if self.listening_block_reason(&inner).is_some() {
@@ -2024,11 +2739,15 @@ impl Service {
                 }
             }
             let cancel = Arc::new(AtomicBool::new(false));
+            let rounds_completed = Arc::new(AtomicU32::new(0));
+            let steer_state = Arc::new(Mutex::new(builtin::SteerState::default()));
             if let Ok(mut slot) = self.active_detection.lock() {
                 *slot = Some(ActiveDetection {
                     todo_id: todo.id.clone(),
                     cancel: cancel.clone(),
                     reason: None,
+                    rounds_completed: rounds_completed.clone(),
+                    steer_state: steer_state.clone(),
                 });
             }
             (
@@ -2039,6 +2758,8 @@ impl Service {
                 matched,
                 all_projects,
                 cancel,
+                rounds_completed,
+                steer_state,
             )
         };
 
@@ -2049,7 +2770,7 @@ impl Service {
         let outcome = match self.vault.get(MODEL_API_KEY) {
             Ok(api_key) => {
                 let api_key = api_key.unwrap_or_default();
-                builtin::run_detection_with_progress(
+                builtin::run_detection_with_steer(
                     &model_settings,
                     &api_key,
                     &todo,
@@ -2057,6 +2778,8 @@ impl Service {
                     &all_projects,
                     settings.fallback_all_projects,
                     &cancel,
+                    Some(&rounds_completed),
+                    Some(&steer_state),
                     |round_usage| {
                         let updated = {
                             let inner = self.lock();
@@ -2104,6 +2827,7 @@ impl Service {
                 sql_snippet,
                 tool_trace,
                 expanded,
+                accessed_files,
             }) => {
                 if audit_enabled {
                     let _ = inner.store.insert_detection_run(&DetectionRunEntry {
@@ -2140,7 +2864,13 @@ impl Service {
                     duration_ms,
                 )?;
                 if applied && expanded {
-                    apply_escalation_update(&inner.store, &todo, &tool_trace, &all_projects);
+                    apply_escalation_update(
+                        &inner.store,
+                        &todo,
+                        &accessed_files,
+                        &report_md,
+                        &all_projects,
+                    );
                 }
             }
             Err(err) if err.is_cancelled() => {
@@ -2551,6 +3281,7 @@ impl Service {
                 redact: input.redact,
                 redact_projects: input.redact_projects,
                 include_bots: input.include_bots,
+                compact: input.compact,
                 snapshot_available,
                 focus_todo_id: None,
                 self_names: &self_names,
@@ -2728,6 +3459,7 @@ impl Service {
                 redact: input.redact,
                 redact_projects: input.redact_projects,
                 include_bots: false,
+                compact: false,
                 snapshot_available,
                 focus_todo_id: Some(&todo_id_copy),
                 self_names: &self_names,
@@ -2813,6 +3545,7 @@ fn fallback_messages_from_todos(todos: &[Todo]) -> Vec<ParsedMessage> {
                 images: tm.images.clone(),
                 mentions_me: !tm.is_mine && tm.msg_key == t.msg_key && t.trigger == "mention",
                 mentions_all: !tm.is_mine && tm.msg_key == t.msg_key && t.trigger == "mention_all",
+                mentions_others: false,
                 is_mine: tm.is_mine,
                 is_system: false,
                 creator_type: 1,
@@ -2995,17 +3728,89 @@ fn binding_candidates_for(
     candidates
 }
 
-/// 分析过程中升级到全量项目库后，把实际检索到资料的新项目并入任务路由并标记为兜底命中。
+fn is_generic_escalation_filename(fname_lower: &str) -> bool {
+    matches!(
+        fname_lower,
+        "pom.xml"
+            | "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "cargo.toml"
+            | "cargo.lock"
+            | "tsconfig.json"
+            | "readme.md"
+            | "agents.md"
+            | "claude.md"
+            | "index.ts"
+            | "index.js"
+            | "main.ts"
+            | "main.js"
+            | "main.rs"
+            | "application.yml"
+            | "application.yaml"
+            | "application.properties"
+    )
+}
+
+fn report_cites_project_positively(report_md: &str, project_name: &str) -> bool {
+    let needle = project_name.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    const NEGATIVES: &[&str] = &[
+        "未发现", "未找到", "无关", "排除", "不含", "不存在", "没有相关", "未命中", "不包含",
+    ];
+    report_md.lines().any(|line| {
+        let lower = line.to_lowercase();
+        lower.contains(&needle) && !NEGATIVES.iter().any(|neg| lower.contains(neg))
+    })
+}
+
+/// 分析过程中升级到全量项目库后，仅把**基于未截断工具命中路径产出实质代码依据且在最终报告中被引用的**新项目并入任务路由，
+/// 过滤 `pom.xml`/`package.json` 等通用文件名与否定排查语句，避免无关同框架项目污染任务关联。
 fn apply_escalation_update(
     store: &AppStore,
     todo: &Todo,
-    trace: &[ToolTraceEntry],
+    accessed_files: &[(String, String)],
+    report_md: &str,
     all_projects: &[Project],
 ) {
-    let used = trace_project_ids(trace, all_projects);
+    let report_lower = report_md.to_lowercase();
+    let mut non_generic_by_proj: HashMap<&str, Vec<String>> = HashMap::new();
+    for (proj_name, rel_path) in accessed_files {
+        let fname = rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_path)
+            .trim()
+            .to_lowercase();
+        if fname.len() < 5 || !fname.contains('.') || is_generic_escalation_filename(&fname) {
+            continue;
+        }
+        non_generic_by_proj
+            .entry(proj_name.as_str())
+            .or_default()
+            .push(fname);
+    }
+
+    let mut cited_ids: Vec<String> = Vec::new();
+    for (proj_name, files) in non_generic_by_proj {
+        let Some(p) = all_projects.iter().find(|p| p.name == proj_name) else {
+            continue;
+        };
+        if todo.project_ids.contains(&p.id) || cited_ids.contains(&p.id) {
+            continue;
+        }
+        let file_cited = files.iter().any(|fname| report_lower.contains(fname));
+        let positive_name_cited = report_cites_project_positively(report_md, &p.name);
+        if file_cited || positive_name_cited {
+            cited_ids.push(p.id.clone());
+        }
+    }
     let mut merged = todo.project_ids.clone();
     let mut added_names: Vec<String> = Vec::new();
-    for pid in used {
+    for pid in cited_ids {
         if !merged.contains(&pid) {
             if let Some(p) = all_projects.iter().find(|p| p.id == pid) {
                 merged.push(pid.clone());
@@ -3226,6 +4031,7 @@ mod tests {
             images: Vec::new(),
             mentions_me: false,
             mentions_all: false,
+            mentions_others: false,
             is_mine: false,
             is_system: false,
             creator_type: 0,

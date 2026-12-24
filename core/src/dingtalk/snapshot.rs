@@ -158,6 +158,8 @@ pub struct ParsedMessage {
     pub images: Vec<String>,
     pub mentions_me: bool,
     pub mentions_all: bool,
+    /// 是否明确 @了除本人与 @所有人 之外的其他同事（用于群聊 followup 防串台）
+    pub mentions_others: bool,
     pub is_mine: bool,
     pub is_system: bool,
     pub creator_type: i64,
@@ -185,6 +187,7 @@ pub struct Snapshot {
     tables: Vec<String>,
     images_by_mid: HashMap<i64, Vec<CachedImage>>,
     allowed_image_roots: Vec<PathBuf>,
+    self_names_cache: Vec<String>,
 }
 
 fn media_key_from_url(url: &str) -> Option<String> {
@@ -495,14 +498,19 @@ fn json_positive_i64(v: &Value) -> Option<i64> {
     }
 }
 
-fn find_mid_in_object(obj: &Value) -> Option<i64> {
+fn find_mid_in_object(obj: &Value, depth: u8) -> Option<i64> {
     const KEYS: &[&str] = &[
         "quoteMsgId",
         "replyMsgId",
+        "repliedMsgId",
         "originMid",
         "originMsgId",
         "quoteMid",
         "referenceMsgId",
+        "refMsgId",
+        "srcMsgId",
+        "quoteMessageId",
+        "replyMessageId",
         "mid",
         "msgId",
         "messageId",
@@ -512,11 +520,74 @@ fn find_mid_in_object(obj: &Value) -> Option<i64> {
             return Some(id);
         }
     }
-    for nested in ["quote", "reply", "origin", "extension"] {
-        if let Some(sub) = obj.get(nested) {
-            if sub.is_object() {
-                for key in KEYS {
-                    if let Some(id) = sub.get(*key).and_then(json_positive_i64) {
+    if depth == 0 {
+        return None;
+    }
+    for nested in [
+        "quote",
+        "reply",
+        "origin",
+        "extension",
+        "data",
+        "payload",
+        "payloadV2",
+    ] {
+        let Some(sub) = obj.get(nested) else {
+            continue;
+        };
+        if sub.is_object() {
+            if let Some(id) = find_mid_in_object(sub, depth - 1) {
+                return Some(id);
+            }
+        } else if let Some(raw) = sub.as_str() {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(id) = find_mid_in_object(&parsed, depth - 1) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_explicit_quote_mid(obj: &Value, depth: u8) -> Option<i64> {
+    const EXPLICIT_KEYS: &[&str] = &[
+        "quoteMsgId",
+        "replyMsgId",
+        "repliedMsgId",
+        "originMid",
+        "originMsgId",
+        "quoteMid",
+        "referenceMsgId",
+        "refMsgId",
+        "srcMsgId",
+        "quoteMessageId",
+        "replyMessageId",
+    ];
+    for key in EXPLICIT_KEYS {
+        if let Some(id) = obj.get(*key).and_then(json_positive_i64) {
+            return Some(id);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    for nested in ["quote", "reply", "origin", "extension", "data", "payload", "payloadV2"] {
+        let Some(sub) = obj.get(nested) else {
+            continue;
+        };
+        if sub.is_object() {
+            if let Some(id) = find_explicit_quote_mid(sub, depth - 1) {
+                return Some(id);
+            }
+        } else if let Some(raw) = sub.as_str() {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(id) = find_explicit_quote_mid(&parsed, depth - 1) {
                         return Some(id);
                     }
                 }
@@ -527,56 +598,112 @@ fn find_mid_in_object(obj: &Value) -> Option<i64> {
 }
 
 fn extract_quote_mid(content_type: i64, content: &Value, att_raw: &str) -> Option<i64> {
-    const EXPLICIT_KEYS: &[&str] = &[
-        "quoteMsgId",
-        "replyMsgId",
-        "originMid",
-        "originMsgId",
-        "quoteMid",
-        "referenceMsgId",
-    ];
-    for key in EXPLICIT_KEYS {
-        if let Some(id) = content.get(*key).and_then(json_positive_i64) {
-            return Some(id);
-        }
+    if let Some(id) = find_explicit_quote_mid(content, 2) {
+        return Some(id);
     }
+    let is_rich_or_quote = matches!(content_type, 1200..=1202 | 3100);
+    let scan_attachment = |item: &Value| -> Option<i64> {
+        let ext = item.get("extension")?;
+        let owned;
+        let target = if ext.is_object() {
+            ext
+        } else {
+            let raw = ext.as_str()?;
+            owned = serde_json::from_str::<Value>(raw).ok()?;
+            &owned
+        };
+        if is_rich_or_quote {
+            find_explicit_quote_mid(target, 2).or_else(|| find_mid_in_object(target, 2))
+        } else {
+            find_explicit_quote_mid(target, 2)
+        }
+    };
     if let Some(items) = content.get("attachments").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(ext) = item.get("extension") {
-                if content_type == 3100 {
-                    if let Some(id) = find_mid_in_object(ext) {
-                        return Some(id);
-                    }
-                } else {
-                    for key in EXPLICIT_KEYS {
-                        if let Some(id) = ext.get(*key).and_then(json_positive_i64) {
-                            return Some(id);
-                        }
-                    }
-                }
+            if let Some(id) = scan_attachment(item) {
+                return Some(id);
             }
         }
     }
     if !att_raw.trim().is_empty() {
         if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(att_raw) {
             for item in items {
-                if let Some(ext) = item.get("extension") {
-                    if content_type == 3100 {
-                        if let Some(id) = find_mid_in_object(ext) {
-                            return Some(id);
-                        }
-                    } else {
-                        for key in EXPLICIT_KEYS {
-                            if let Some(id) = ext.get(*key).and_then(json_positive_i64) {
-                                return Some(id);
-                            }
-                        }
-                    }
+                if let Some(id) = scan_attachment(&item) {
+                    return Some(id);
                 }
             }
         }
     }
     None
+}
+
+/// 仅检查回复正文（剥离钉钉 1200 引用块）里是否明确 `@了其他中文同事`，
+/// 避免把 Java 注解（`@Override`）或邮箱（`a@b.com`）误判为 @他人。
+fn reply_body_mentions_other_person(text: &str, self_names: &[String]) -> bool {
+    let body = crate::ingest::extract_reply_body(text);
+    let chars: Vec<char> = body.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    while i < len {
+        if chars[i] == '@' {
+            let prev_ok = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+            if prev_ok && i + 1 < len {
+                let mut j = i + 1;
+                while j < len
+                    && !chars[j].is_whitespace()
+                    && !matches!(
+                        chars[j],
+                        ',' | '，' | '.' | '。' | ':' | '：' | ';' | '；' | '!' | '！' | '?' | '？' | '(' | ')' | '（' | '）' | '@'
+                    )
+                {
+                    j += 1;
+                }
+                let token: String = chars[i + 1..j].iter().collect();
+                let has_non_ascii = !token.is_ascii();
+                let is_domain_like = token.contains('.');
+                let is_self_token = token == "所有人"
+                    || token == "我"
+                    || self_names
+                        .iter()
+                        .any(|s| !s.is_empty() && (token == *s || token.starts_with(s.as_str())));
+                if has_non_ascii && !is_domain_like && !is_self_token {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn collect_self_names(
+    my_uid: i64,
+    users: &HashMap<i64, User>,
+    group_nicks: &HashMap<(String, i64), String>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    if my_uid == 0 {
+        return names;
+    }
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !names.iter().any(|x| x == trimmed) {
+            names.push(trimmed.to_string());
+        }
+    };
+    if let Some(user) = users.get(&my_uid) {
+        push_unique(&user.real_name);
+        push_unique(&user.nick);
+    }
+    let mut g_nicks: Vec<&String> = group_nicks
+        .iter()
+        .filter_map(|((_, uid), nick)| (*uid == my_uid).then_some(nick))
+        .collect();
+    g_nicks.sort();
+    for nick in g_nicks {
+        push_unique(nick);
+    }
+    names
 }
 
 impl Snapshot {
@@ -718,6 +845,7 @@ impl Snapshot {
             .map(|c| (c.cid.clone(), c.clone()))
             .collect();
         let images_by_mid = load_cached_images(&conn);
+        let self_names_cache = collect_self_names(my_uid, &users, &group_nicks);
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -730,6 +858,7 @@ impl Snapshot {
             tables,
             images_by_mid,
             allowed_image_roots,
+            self_names_cache,
         })
     }
 
@@ -758,30 +887,7 @@ impl Snapshot {
 
     /// 返回当前登录账号本人的全部已知名称（realName、nick 与所有群昵称），供脱敏时统一替换为「我」。
     pub fn self_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        if self.my_uid == 0 {
-            return names;
-        }
-        let mut push_unique = |raw: &str| {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !names.iter().any(|x| x == trimmed) {
-                names.push(trimmed.to_string());
-            }
-        };
-        if let Some(user) = self.users.get(&self.my_uid) {
-            push_unique(&user.real_name);
-            push_unique(&user.nick);
-        }
-        let mut group_nicks: Vec<&String> = self
-            .group_nicks
-            .iter()
-            .filter_map(|((_, uid), nick)| (*uid == self.my_uid).then_some(nick))
-            .collect();
-        group_nicks.sort();
-        for nick in group_nicks {
-            push_unique(nick);
-        }
-        names
+        self.self_names_cache.clone()
     }
 
     /// 为指定参与者集合返回每人对应的全部名称变体（realName、nick、群昵称），确保脱敏时同一人的不同称呼映射到同一代号。
@@ -1030,17 +1136,23 @@ impl Snapshot {
 
         let mut mentions_me = false;
         let mut mentions_all = false;
+        let mut mentions_others = false;
         let mut at_pairs: Vec<(String, String)> = Vec::new();
         if !at_raw.trim().is_empty() {
             if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&at_raw) {
                 let me = self.my_uid.to_string();
                 for (k, v) in map {
                     let name = json_string(&v);
-                    if self.my_uid != 0 && k == me {
+                    let is_all = k == "-1" || name == "所有人" || name.eq_ignore_ascii_case("all");
+                    let is_me = self.my_uid != 0 && k == me;
+                    if is_me {
                         mentions_me = true;
                     }
-                    if k == "-1" || name == "所有人" || name.eq_ignore_ascii_case("all") {
+                    if is_all {
                         mentions_all = true;
+                    }
+                    if !is_me && !is_all {
+                        mentions_others = true;
                     }
                     at_pairs.push((k, name));
                 }
@@ -1064,6 +1176,11 @@ impl Snapshot {
             text = format!("{} [文件: {}]", text.trim(), names.join(", "));
         }
         let text = text.trim().to_string();
+        if !mentions_others && !mentions_all && text.contains('@') {
+            if reply_body_mentions_other_person(&text, &self.self_names_cache) {
+                mentions_others = true;
+            }
+        }
 
         let quote_mid = extract_quote_mid(content_type, &content, &att_raw).filter(|&q| q != mid);
 
@@ -1092,11 +1209,52 @@ impl Snapshot {
             images,
             mentions_me,
             mentions_all,
+            mentions_others,
             is_mine,
             is_system,
             creator_type,
             quote_mid,
         }
+    }
+
+    /// 检查给定 `(cid, mid)` 列表中哪些消息已在钉钉里被撤回（`recallStatus != 0`）。
+    /// 按每张分表 `mid IN (...)` 批量查询（400 条/批），避免 `表数 × 目标数` 逐条全表扫描。
+    pub fn recalled_msg_keys(&self, targets: &[(String, i64)]) -> HashSet<String> {
+        let mut recalled = HashSet::new();
+        if targets.is_empty() {
+            return recalled;
+        }
+        let target_set: HashSet<(String, i64)> = targets.iter().cloned().collect();
+        let mut unique_mids: Vec<i64> = target_set.iter().map(|(_, mid)| *mid).collect();
+        unique_mids.sort_unstable();
+        unique_mids.dedup();
+
+        for table in &self.tables {
+            for chunk in unique_mids.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT cid, mid FROM \"{table}\" WHERE recallStatus != 0 AND mid IN ({placeholders})"
+                );
+                let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                    continue;
+                };
+                let params_vec: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|&m| rusqlite::types::Value::Integer(m))
+                    .collect();
+                let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+                    Ok((val_string(&r.get_ref(0)?), val_i64(&r.get_ref(1)?)))
+                }) else {
+                    continue;
+                };
+                for (cid, mid) in rows.flatten() {
+                    if target_set.contains(&(cid.clone(), mid)) {
+                        recalled.insert(format!("{cid}:{mid}"));
+                    }
+                }
+            }
+        }
+        recalled
     }
 
     /// 返回 (消息总数, 最新消息时间 ms)。
@@ -1392,5 +1550,27 @@ mod tests {
             serde_json::json!({ "blurredPath": outside_img.to_string_lossy(), "contentType": 2 });
         let blocked = select_image_paths(&[], 2, &evil_content, &[root]);
         assert!(blocked.is_empty(), "目录边界外的 blurredPath 必须被拒绝");
+    }
+
+    #[test]
+    fn extract_quote_mid_handles_1200_nested_payload_and_reply_mentions_others() {
+        let raw = r#"{"attachments":[{"extension":"{\"markdown\":\"> 物料编码重复吗\\n#### @赵国兴 先群里反馈下\",\"payloadV2\":\"{\\\"quote\\\":{\\\"repliedMsgId\\\":\\\"987654\\\"}}\"}"}],"contentType":1200}"#;
+        let content = normalize_content(serde_json::from_str::<Value>(raw).unwrap());
+        assert_eq!(extract_quote_mid(1200, &content, ""), Some(987654));
+
+        // 回复正文 @其他中文同事命中，但 @自己、@所有人、邮箱或 Java 注解不误判
+        let self_names = vec!["许继中".to_string()];
+        assert!(reply_body_mentions_other_person(
+            "> @周玉先 正式接口只有14条\n\n#### @赵国兴 先群里反馈下",
+            &self_names
+        ));
+        assert!(!reply_body_mentions_other_person(
+            "> @赵国兴 昨天的接口\n\n#### @许继中 帮看下这个",
+            &self_names
+        ));
+        assert!(!reply_body_mentions_other_person(
+            "请联系 test@example.com 或看 @Override 注解",
+            &self_names
+        ));
     }
 }

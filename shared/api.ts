@@ -250,6 +250,7 @@ export interface AuditExportInput {
   redact: boolean;
   redactProjects: boolean;
   includeBots: boolean;
+  compact?: boolean;
   mode?: 'save' | 'copy';
 }
 

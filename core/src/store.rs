@@ -1212,6 +1212,43 @@ impl AppStore {
         Ok(false)
     }
 
+    /// 静默插入一条任务消息（`INSERT OR IGNORE` 去重），不刷新 `todos.updated_at` 与 `status_version`，
+    /// 用于纯确认/旁白消息归档，避免把陈旧未完成任务顶回列表顶部。
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_task_message_silent_with_images(
+        &self,
+        task_id: &str,
+        msg_key: &str,
+        sender_id: i64,
+        sender_name: &str,
+        is_mine: bool,
+        content: &str,
+        msg_time: i64,
+        auto_merged: bool,
+        images: &[String],
+    ) -> Result<bool> {
+        let id = Uuid::new_v4().to_string();
+        let images_json = serde_json::to_string(images)?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO task_messages \
+             (id, task_id, msg_key, sender_id, sender_name, is_mine, content, msg_time, auto_merged, images_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                task_id,
+                msg_key,
+                sender_id,
+                sender_name,
+                if is_mine { 1 } else { 0 },
+                content,
+                msg_time,
+                if auto_merged { 1 } else { 0 },
+                images_json
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
     /// 将收到新追问消息的任务重新置为 `pending` 并递增 `status_version`，返回是否命中记录。
     pub fn requeue_todo_for_followup(&self, task_id: &str) -> Result<bool> {
         let now = now_ms();
@@ -1710,6 +1747,18 @@ impl AppStore {
         self.require_todo(id)
     }
 
+    /// 原子条件过滤：仅当任务仍处于 `pending` / `detecting` 时置为 `ignored`（避免撤回联动覆盖已完成的任务）。
+    pub fn ignore_todo_if_active(&self, id: &str, reason: &str) -> Result<bool> {
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE todos SET status = 'ignored', intent = 'chitchat', routing_reason = ?2, \
+             error = NULL, updated_at = ?3, status_version = status_version + 1 \
+             WHERE id = ?1 AND status IN ('pending', 'detecting')",
+            params![id, reason, now],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// 还原已完成/已作废/已过滤任务：有分析结果的回到待回复（保留报告与草稿），
     /// 尚无结果且已有关联项目的回到待分析队列，未关联项目的置为 stopped 等待人工选择项目；
     /// 同时撤销过滤时写入的 chitchat 意图。
@@ -1759,6 +1808,27 @@ impl AppStore {
             params![id, now],
         )?;
         self.require_todo(id)
+    }
+
+    /// 原子条件停止并记录原因（如人工接管自动刹车或对方已自行解决）：仅在 `pending` / `detecting` 时生效。
+    pub fn stop_todo_if_active(&self, id: &str, reason: Option<&str>) -> Result<bool> {
+        let now = now_ms();
+        let changed = if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn.execute(
+                "UPDATE todos SET status = 'stopped', error = NULL, routing_reason = ?2, \
+                 updated_at = ?3, status_version = status_version + 1 \
+                 WHERE id = ?1 AND status IN ('pending', 'detecting')",
+                params![id, r, now],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE todos SET status = 'stopped', error = NULL, updated_at = ?2, \
+                 status_version = status_version + 1 \
+                 WHERE id = ?1 AND status IN ('pending', 'detecting')",
+                params![id, now],
+            )?
+        };
+        Ok(changed > 0)
     }
 
     /// 取消竞态兜底：仅当任务仍在 detecting 且状态版本未变化时置为 stopped。

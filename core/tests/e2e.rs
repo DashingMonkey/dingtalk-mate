@@ -47,23 +47,23 @@ fn start_mock_llm_server() -> String {
                     break;
                 }
                 req.extend_from_slice(&buf[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let headers = String::from_utf8_lossy(&req[..pos]);
-                        for line in headers.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
+                if header_end.is_none()
+                    && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&req[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
                         }
                     }
                 }
-                if let Some(end) = header_end {
-                    if req.len() >= end + content_len {
-                        break;
-                    }
+                if let Some(end) = header_end
+                    && req.len() >= end + content_len
+                {
+                    break;
                 }
             }
             let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
@@ -727,7 +727,7 @@ fn service_saves_model_settings_and_keeps_key_out_of_settings() {
     assert!(saved.has_key);
     assert_eq!(saved.base_url, "https://api.deepseek.com");
     assert_eq!(saved.thinking, "medium");
-    assert_eq!(saved.max_rounds, 48);
+    assert_eq!(saved.max_rounds, 24);
     assert_eq!(saved.timeout_secs, 15);
 
     // 不传 apiKey 时保留已有 Key
@@ -1343,6 +1343,7 @@ fn audit_records_and_exports_interleaved_markdown_with_post_done_replies() {
             redact: true,
             redact_projects: false,
             include_bots: false,
+            compact: false,
         })
         .unwrap();
     assert_eq!(exported.conversation_count, 2);
@@ -1446,23 +1447,23 @@ fn followup_during_detecting_cancels_stale_run_keeps_pending_and_reruns() {
                         break;
                     }
                     req.extend_from_slice(&buf[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let headers = String::from_utf8_lossy(&req[..pos]);
-                            for line in headers.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
                             }
                         }
                     }
-                    if let Some(end) = header_end {
-                        if req.len() >= end + content_len {
-                            break;
-                        }
+                    if let Some(end) = header_end
+                        && req.len() >= end + content_len
+                    {
+                        break;
                     }
                 }
                 let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
@@ -1662,4 +1663,1155 @@ fn followup_during_detecting_cancels_stale_run_keeps_pending_and_reruns() {
             .unwrap_or("")
             .contains("NullPointerException")
     );
+}
+
+#[test]
+fn followup_during_deep_detection_steers_in_place_without_cancel() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    let text_content = |s: &str| serde_json::json!({ "text": s }).to_string();
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+
+    let (round2_tx, round2_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let detect_calls = Arc::new(AtomicUsize::new(0));
+    let detect_calls_srv = detect_calls.clone();
+
+    // 本地 mock LLM：
+    // - Round 1：返回 list_dir tool_call（推进 rounds_completed >= 1）
+    // - Round 2：通知 round2_tx 并等待主线程注入新追问，随后返回初步结论；
+    //   run_detection_with_steer 应在落库前拦截并把注入追问喂给 Round 3，全程不取消不重跑！
+    // - Round 3：收到包含新追问内容的上下文，返回最终结论。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release_for_srv = release_rx.clone();
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let round2_tx = round2_tx.clone();
+            let release_rx = release_for_srv.clone();
+            let calls = detect_calls_srv.clone();
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && req.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
+                let body_text = String::from_utf8_lossy(body_bytes);
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                let is_detection = parsed.get("tools").is_some();
+                let (status, body) = if !is_detection {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"fallback to heuristic"}}"#.to_string(),
+                    )
+                } else {
+                    let seq = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seq == 1 {
+                        (
+                            "200 OK",
+                            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"list_dir","arguments":"{}"}}]}}],"usage":{"prompt_tokens":1000,"completion_tokens":80,"total_tokens":1080}}"#
+                                .to_string(),
+                        )
+                    } else if seq == 2 {
+                        let _ = round2_tx.send(());
+                        if let Ok(rx) = release_rx.lock() {
+                            let _ = rx.recv_timeout(Duration::from_secs(6));
+                        }
+                        (
+                            "200 OK",
+                            r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 初步结论\n## 建议回复\n初步回复"}}],"usage":{"prompt_tokens":1200,"completion_tokens":100,"total_tokens":1300}}"###
+                                .to_string(),
+                        )
+                    } else {
+                        assert!(
+                            body_text.contains("只在 prod 分支复现"),
+                            "Round 3 必须收到中途注入的新追问：{body_text}"
+                        );
+                        (
+                            "200 OK",
+                            r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 已结合中途追问确认仅在 prod 分支复现。\n## 建议回复\n已核实 prod 分支差异，马上补丁修复。"}}],"usage":{"prompt_tokens":1500,"completion_tokens":120,"total_tokens":1620}}"###
+                                .to_string(),
+                        )
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("followup_steer_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let now = now_ms();
+    let t0 = now - 60_000;
+    let plain_path = root.path().join("plain_steer.db");
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 2, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (601, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0, text_content("导出报表接口报 500 了，帮排查下")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let repo_dir = root.path().join("repo-report");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("ReportService.java"), "class ReportService {}").unwrap();
+
+    let service = Arc::new(Service::new(&data_dir, "0.3.0").unwrap());
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            audit_enabled: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("compatible".into()),
+            base_url: format!("http://{addr}/v1"),
+            model: "mock-steer-model".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(15),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    let proj = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "报表系统".into(),
+            aliases: vec!["report".into()],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2000".into(),
+            target_name: "张三".into(),
+            project_ids: vec![proj.id],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    assert!(service.poll_source(true).unwrap());
+    let svc_for_detect = service.clone();
+    let detect_handle = thread::spawn(move || svc_for_detect.run_one_detection().unwrap());
+    round2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("应已完成第 1 轮并进入第 2 轮");
+
+    // 第 2 轮进行中：对方发补充追问，应走 steer 中途注入而非 cancel + restart
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (602, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 20_000, text_content("再补个线索：只在 prod 分支复现")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+
+    // 放行 Round 2，让 run_detection_with_steer 吸收追问并在同一次运行里完成 Round 3
+    let _ = release_tx.send(());
+    assert!(detect_handle.join().unwrap());
+
+    let todos = service.list_todos().unwrap();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].status, "reviewing");
+    assert_eq!(todos[0].messages.len(), 2);
+    assert!(
+        todos[0]
+            .report_md
+            .as_deref()
+            .unwrap_or("")
+            .contains("prod 分支")
+    );
+    // 关键验证：全程只产生 1 条 AI 分析运行记录（0 次取消重启）
+    assert_eq!(service.audit_stats().unwrap().detection_run_count, 1);
+    assert_eq!(detect_calls.load(Ordering::SeqCst), 3);
+
+    // 分析完成进入 reviewing 后，对方发短礼貌确认「好的」→ 静默归并，不重排 pending
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (603, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 40_000, text_content("好的")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(!service.poll_source(true).unwrap());
+    let after_ack = service.list_todos().unwrap();
+    assert_eq!(after_ack[0].status, "reviewing");
+    assert_eq!(after_ack[0].messages.len(), 3);
+}
+
+#[test]
+fn human_takeover_pauses_pending_and_recalled_message_auto_ignores_without_cooldown() {
+    let text_content = |s: &str| serde_json::json!({ "text": s }).to_string();
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("takeover_recall_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let now = now_ms();
+    let t0 = now - 90_000;
+    let plain_path = root.path().join("plain_takeover.db");
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0), (2001, 'ls', '李四', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 2, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2001', 1, '', 2, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        // 会话 A（张三）：提出明确问题 → 待办 1
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (701, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0, text_content("导出按钮怎么灰了，帮查下代码")],
+        )
+        .unwrap();
+        // 会话 B（李四）：提出明确问题 → 待办 2
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (711, '1000:2001', 2001, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 2_000, text_content("报表接口报 500 了，查下什么原因")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let repo_dir = root.path().join("repo-takeover");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let mock_url = start_mock_llm_server();
+    let service = Service::new(&data_dir, "0.3.0").unwrap();
+    configure_mock_model(&service, &mock_url);
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            audit_enabled: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    let proj = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "核心业务系统".into(),
+            aliases: vec!["core".into()],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2000".into(),
+            target_name: "张三".into(),
+            project_ids: vec![proj.id.clone()],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2001".into(),
+            target_name: "李四".into(),
+            project_ids: vec![proj.id],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    assert!(service.poll_source(true).unwrap());
+    let initial = service.list_todos().unwrap();
+    assert_eq!(initial.len(), 2);
+    assert!(initial.iter().all(|t| t.status == "pending"));
+
+    // 1) 人工秒回直接解答（会话 A）→ 自动暂停；人工敷衍拖延「我看看」（会话 B）→ 保持 pending
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (702, '1000:2000', 1000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![
+                t0 + 15_000,
+                text_content("我刚改好了，是按钮权限码漏配了，刷新一下页面就行")
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (712, '1000:2001', 1000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 16_000, text_content("我看看")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+
+    let after_mine = service.list_todos().unwrap();
+    let todo_a = after_mine.iter().find(|t| t.cid == "1000:2000").unwrap();
+    let todo_b = after_mine.iter().find(|t| t.cid == "1000:2001").unwrap();
+    assert_eq!(todo_a.status, "stopped", "本人已直接给出完整回复应自动暂停分析");
+    assert_eq!(todo_b.status, "pending", "「我看看」等拖延话术不应误暂停分析");
+
+    // 2) 会话 B 对方撤回原消息 711 → 自动归入 ignored，且不触发 voided 冷却
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute("UPDATE tbmsg_000 SET recallStatus = 1 WHERE mid = 711", [])
+            .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+
+    let after_recall = service.list_todos().unwrap();
+    let recalled_b = after_recall.iter().find(|t| t.id == todo_b.id).unwrap();
+    assert_eq!(recalled_b.status, "ignored");
+    assert!(recalled_b.routing_reason.contains("撤回"));
+
+    // 3) 撤回后 10 秒内对方重发更正后的提问 → 不受 voided 冷却拦截，正常新建 pending 任务
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (713, '1000:2001', 2001, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![
+                t0 + 30_000,
+                text_content("刚才发错了，是月结统计报表报 500 了，帮忙查下")
+            ],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+
+    let after_resend = service.list_todos().unwrap();
+    let resent_b = after_resend
+        .iter()
+        .find(|t| t.cid == "1000:2001" && t.status == "pending")
+        .expect("撤回后重发的修正消息应正常建新任务");
+    assert!(resent_b.content.contains("月结统计报表"));
+}
+
+#[test]
+fn single_bound_project_preserved_and_compact_audit_export_works() {
+    let text_content = |s: &str| serde_json::json!({ "text": s }).to_string();
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+
+    // Mock LLM：分诊故意返回 projectIds=[] + routingMode="unassigned"（复现单绑定会话误丢项目场景）
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&req[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && req.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
+            let parsed: serde_json::Value =
+                serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+            let is_detection = parsed.get("tools").is_some();
+            let body = if is_detection {
+                r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 定位完成。\n## 建议回复\n已核实。"}}]}"###
+                    .to_string()
+            } else {
+                // 校验分诊请求强制关闭了思考模式（本地回环地址由 sanitized 归入 compatible 方言 → reasoning_effort="none"）
+                assert_eq!(
+                    parsed.get("reasoning_effort").and_then(|v| v.as_str()),
+                    Some("none"),
+                    "阶段 1 分诊应强制关闭思考模式"
+                );
+                let decision = serde_json::json!({
+                    "action": "create",
+                    "targetTaskId": null,
+                    "intent": "bug",
+                    "title": "表单保存报错",
+                    "projectIds": [],
+                    "needFallback": false,
+                    "contextSummary": "",
+                    "routingMode": "unassigned",
+                    "routingReason": "消息未显式写项目名"
+                });
+                serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": decision.to_string() }
+                    }],
+                    "usage": { "prompt_tokens": 300, "completion_tokens": 60, "total_tokens": 360 }
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("bound_compact_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let now = now_ms();
+    let t_old = now - 5 * 60 * 60 * 1000; // 5 小时前闲聊（超出精简导出 ±15 分钟窗口）
+    let t_task = now - 60_000;
+    let plain_path = root.path().join("plain_bound.db");
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0), (2001, 'ls', '李四', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('1000:2000', 1, '', 2, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('g_idle', 2, '纯闲聊静默群', 5, 1, ?1, 0, 0, 1000, 0, '{}', 1)",
+            params![now],
+        )
+        .unwrap();
+        // 5 小时前的历史闲聊（仅在非精简导出中可见）
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (801, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t_old, text_content("很久之前的午饭闲聊")],
+        )
+        .unwrap();
+        // 近期任务消息（未提项目名）
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (802, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t_task, text_content("这里表单保存直接报错了，帮查下")],
+        )
+        .unwrap();
+        // 纯静默群消息（0 任务、0 分诊）
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (803, 'g_idle', 2001, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t_old, text_content("今天天气不错")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let repo_dir = root.path().join("repo-single");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let service = Service::new(&data_dir, "0.3.0").unwrap();
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            audit_enabled: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("deepseek".into()),
+            base_url: format!("http://{addr}/v1"),
+            model: "deepseek-flash".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(15),
+            api_key: Some("sk-test".into()),
+            clear_key: false,
+        })
+        .unwrap();
+    let proj = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "单一绑定项目".into(),
+            aliases: vec!["single".into()],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    service
+        .save_binding(BindingInput {
+            id: None,
+            kind: "direct".into(),
+            target_id: "2000".into(),
+            target_name: "张三".into(),
+            project_ids: vec![proj.id.clone()],
+            hint: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    assert!(service.poll_source(true).unwrap());
+    let todos = service.list_todos().unwrap();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(
+        todos[0].project_ids,
+        vec![proj.id],
+        "仅绑定单一项目的会话，即使分诊返回空项目也应保留唯一绑定项目"
+    );
+    assert!(
+        todos[0].routing_reason.contains("消息未显式写项目名"),
+        "应验证真实走了 AI 分诊而非启发式兜底：{}",
+        todos[0].routing_reason
+    );
+    assert_eq!(todos[0].status, "pending");
+
+    // 精简导出 vs 全量导出对比
+    let compact = service
+        .export_audit_markdown(&AuditExportInput {
+            cids: vec!["1000:2000".into(), "g_idle".into()],
+            days: 30,
+            redact: false,
+            redact_projects: false,
+            include_bots: false,
+            compact: true,
+        })
+        .unwrap();
+    assert!(compact.markdown.contains("这里表单保存直接报错了"));
+    assert!(
+        !compact.markdown.contains("很久之前的午饭闲聊"),
+        "精简导出应折叠距任务超过 15 分钟的无关消息"
+    );
+    assert!(
+        !compact.markdown.contains("## 会话 2：纯闲聊静默群"),
+        "精简导出应跳过 0 任务且 0 分诊的静默会话正文"
+    );
+
+    let full = service
+        .export_audit_markdown(&AuditExportInput {
+            cids: vec!["1000:2000".into(), "g_idle".into()],
+            days: 30,
+            redact: false,
+            redact_projects: false,
+            include_bots: false,
+            compact: false,
+        })
+        .unwrap();
+    assert!(full.markdown.contains("很久之前的午饭闲聊"));
+    assert!(full.markdown.contains("今天天气不错"));
+
+    // 精简模式下单独勾选 1 个 0 任务会话查漏触发时，仍必须完整展示其聊天正文
+    let single_idle_compact = service
+        .export_audit_markdown(&AuditExportInput {
+            cids: vec!["g_idle".into()],
+            days: 30,
+            redact: false,
+            redact_projects: false,
+            include_bots: false,
+            compact: true,
+        })
+        .unwrap();
+    assert!(
+        single_idle_compact.markdown.contains("今天天气不错"),
+        "单选 0 任务会话在精简模式下不应清空全部聊天正文"
+    );
+}
+
+#[test]
+fn ai_supervisor_handles_silent_append_steer_and_human_resolved_stop() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    let text_content = |s: &str| serde_json::json!({ "text": s }).to_string();
+    let write_encrypted = |plain_path: &Path, account_dir: &Path| {
+        let plain = fs::read(plain_path).unwrap();
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let encrypted = encrypt_pages(&plain, &key);
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypted).unwrap();
+    };
+
+    let (r2_a_tx, r2_a_rx) = mpsc::channel::<()>();
+    let (rel_a_tx, rel_a_rx) = mpsc::channel::<()>();
+    let rel_a_rx = Arc::new(std::sync::Mutex::new(rel_a_rx));
+
+    let (r1_b_tx, r1_b_rx) = mpsc::channel::<()>();
+    let (rel_b_tx, rel_b_rx) = mpsc::channel::<()>();
+    let rel_b_rx = Arc::new(std::sync::Mutex::new(rel_b_rx));
+
+    let detect_a_calls = Arc::new(AtomicUsize::new(0));
+    let detect_a_calls_srv = detect_a_calls.clone();
+
+    // Mock LLM 同时处理：
+    // 1) 独立轻量裁判（system prompt 包含 "轻量裁判"）：
+    //    - 对方旁白「不着急，你忙完再看就行」→ append_silent（不动原查询）
+    //    - 对方补充「OrderLine表金额精度溢出」→ append_steer（热塞入 Round 3）
+    //    - 本人完整答复「按运行部维度聚合的，你在页面切换部门筛选就能看到」→ stop_resolved（立刻停掉 detecting）
+    //    - 对方自愈「重启一下已经恢复了不用查了」→ stop_resolved（停掉 pending）
+    // 2) Stage 2 深度查询：分别驱动任务 A（验证静默旁白 + steer 热注入）和任务 B（验证本人完整回复触发裁判即时停掉 detecting）。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rel_a_srv = rel_a_rx.clone();
+    let rel_b_srv = rel_b_rx.clone();
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let r2_a_tx = r2_a_tx.clone();
+            let rel_a_rx = rel_a_srv.clone();
+            let r1_b_tx = r1_b_tx.clone();
+            let rel_b_rx = rel_b_srv.clone();
+            let detect_a_calls = detect_a_calls_srv.clone();
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && req.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
+                let body_text = String::from_utf8_lossy(body_bytes);
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                let is_detection = parsed.get("tools").is_some();
+                let sys_prompt = parsed
+                    .pointer("/messages/0/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let user_prompt = parsed
+                    .pointer("/messages/1/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+
+                let (status, body) = if !is_detection && sys_prompt.contains("轻量裁判") {
+                    assert_eq!(
+                        parsed.get("reasoning_effort").and_then(|v| v.as_str()),
+                        Some("none"),
+                        "独立轻量裁判应强制关闭思考模式"
+                    );
+                    let new_msg_part = user_prompt
+                        .split("【刚刚收到的新消息】")
+                        .nth(1)
+                        .unwrap_or(user_prompt);
+                    let decision = if new_msg_part.contains("不着急，你忙完再看就行") {
+                        serde_json::json!({ "action": "append_silent", "reason": "仅礼貌催促旁白，无新线索" })
+                    } else if new_msg_part.contains("OrderLine表金额精度溢出") {
+                        serde_json::json!({ "action": "append_steer", "reason": "补充具体报错表与精度线索" })
+                    } else if new_msg_part.contains("按运行部维度聚合") {
+                        serde_json::json!({ "action": "stop_resolved", "reason": "本人已直接给出完整解答" })
+                    } else if new_msg_part.contains("已经恢复了不用查了") {
+                        serde_json::json!({ "action": "stop_resolved", "reason": "对方确认已自行恢复" })
+                    } else {
+                        serde_json::json!({ "action": "append_silent", "reason": "默认静默" })
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "role": "assistant", "content": decision.to_string() }
+                            }],
+                            "usage": { "prompt_tokens": 220, "completion_tokens": 30, "total_tokens": 250 }
+                        })
+                        .to_string(),
+                    )
+                } else if !is_detection {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"fallback to heuristic"}}"#.to_string(),
+                    )
+                } else if body_text.contains("结算单金额算错") {
+                    let seq = detect_a_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seq == 1 {
+                        (
+                            "200 OK",
+                            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"list_dir","arguments":"{}"}}]}}],"usage":{"prompt_tokens":800,"completion_tokens":60,"total_tokens":860}}"#
+                                .to_string(),
+                        )
+                    } else if seq == 2 {
+                        let _ = r2_a_tx.send(());
+                        if let Ok(rx) = rel_a_rx.lock() {
+                            let _ = rx.recv_timeout(Duration::from_secs(8));
+                        }
+                        (
+                            "200 OK",
+                            r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 初步结论\n## 建议回复\n初步回复"}}],"usage":{"prompt_tokens":1000,"completion_tokens":80,"total_tokens":1080}}"###
+                                .to_string(),
+                        )
+                    } else {
+                        assert!(
+                            body_text.contains("OrderLine表金额精度溢出"),
+                            "Round 3 必须收到裁判放行注入的新线索：{body_text}"
+                        );
+                        assert!(
+                            !body_text.contains("不着急，你忙完再看就行"),
+                            "被裁判判为 append_silent 的旁白绝不应塞入原查询上下文：{body_text}"
+                        );
+                        (
+                            "200 OK",
+                            r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 已结合 OrderLine表金额精度溢出 完成定位。\n## 建议回复\n已定位 OrderLine 精度问题，马上修复。"}}],"usage":{"prompt_tokens":1100,"completion_tokens":90,"total_tokens":1190}}"###
+                                .to_string(),
+                        )
+                    }
+                } else {
+                    // 任务 B：阻塞等待本人发完整答复触发裁判 stop_resolved 立即打断
+                    let _ = r1_b_tx.send(());
+                    if let Ok(rx) = rel_b_rx.lock() {
+                        let _ = rx.recv_timeout(Duration::from_secs(8));
+                    }
+                    (
+                        "200 OK",
+                        r###"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"## 定位结论\n- 不应到达\n## 建议回复\n不应到达"}}]}"###
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("supervisor_e2e_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    let user_config = format!("{{\"salt\":\"{SALT}\"}}");
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(user_config),
+    )
+    .unwrap();
+
+    let now = now_ms();
+    let t0 = now - 120_000;
+    let plain_path = root.path().join("plain_sup.db");
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0), (2001, 'ls', '李四', 0), (2002, 'ww', '王五', 0)",
+            [],
+        )
+        .unwrap();
+        for cid in ["1000:2000", "1000:2001", "1000:2002"] {
+            conn.execute(
+                "INSERT INTO tbconversation VALUES (?1, 1, '', 2, 1, ?2, 0, 0, 1000, 0, '{}', 1)",
+                params![cid, now],
+            )
+            .unwrap();
+        }
+        // 任务 A（张三）：最早，先进入 detecting
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (901, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0, text_content("结算单金额算错了，帮忙排查一下代码")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+
+    let data_dir = root.path().join("app-data");
+    let repo_dir = root.path().join("repo-sup");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(repo_dir.join("OrderLine.java"), "class OrderLine {}").unwrap();
+
+    let service = Arc::new(Service::new(&data_dir, "0.3.0").unwrap());
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: MY_UID.to_string(),
+            audit_enabled: true,
+            ..Settings::default()
+        })
+        .unwrap();
+    service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("deepseek".into()),
+            base_url: format!("http://{addr}/v1"),
+            model: "deepseek-flash".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(15),
+            api_key: Some("sk-test".into()),
+            clear_key: false,
+        })
+        .unwrap();
+    let proj = service
+        .save_project(ProjectInput {
+            id: None,
+            name: "结算中台".into(),
+            aliases: vec!["order".into()],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    for (uid, name) in [("2000", "张三"), ("2001", "李四"), ("2002", "王五")] {
+        service
+            .save_binding(BindingInput {
+                id: None,
+                kind: "direct".into(),
+                target_id: uid.into(),
+                target_name: name.into(),
+                project_ids: vec![proj.id.clone()],
+                hint: String::new(),
+                enabled: true,
+            })
+            .unwrap();
+    }
+
+    // 1) 启动任务 A 深度查询，进入 Round 2
+    assert!(service.poll_source(true).unwrap());
+    let svc_a = service.clone();
+    let handle_a = thread::spawn(move || svc_a.run_one_detection().unwrap());
+    r2_a_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("任务 A 应进入第 2 轮");
+
+    // 1a) 对方发无新线索的长旁白 → 独立轻量裁判判 append_silent：仅记入对话流，不动原查询
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (902, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 10_000, text_content("不着急，你忙完再看就行")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(!service.poll_source(true).unwrap());
+
+    // 1b) 对方发实质新线索 → 独立轻量裁判判 append_steer：热注入当前进程
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (903, '1000:2000', 2000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 20_000, text_content("补充报错：OrderLine表金额精度溢出")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+
+    let _ = rel_a_tx.send(());
+    assert!(handle_a.join().unwrap());
+    let todo_a = service
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.cid == "1000:2000")
+        .unwrap();
+    assert_eq!(todo_a.status, "reviewing");
+    assert_eq!(todo_a.messages.len(), 3, "旁白与新线索都应保留在任务对话流中");
+    assert!(
+        todo_a
+            .report_md
+            .as_deref()
+            .unwrap_or("")
+            .contains("OrderLine表金额精度溢出")
+    );
+    assert_eq!(detect_a_calls.load(Ordering::SeqCst), 3);
+
+    // 2) 任务 B（李四）进入 detecting 后，本人发出一条完整专业答复（无固定「改好了」关键词）→
+    //    独立轻量裁判判 stop_resolved，立刻取消并停止正在运行的 detecting！
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (911, '1000:2001', 2001, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 30_000, text_content("库存报表按什么维度汇总的，查下代码")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+
+    let svc_b = service.clone();
+    let handle_b = thread::spawn(move || svc_b.run_one_detection().unwrap());
+    r1_b_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("任务 B 应进入 detecting");
+
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (912, '1000:2001', 1000, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![
+                t0 + 40_000,
+                text_content("这个字段是按运行部维度聚合的，你在页面切换部门筛选就能看到")
+            ],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    let stop_started = Instant::now();
+    assert!(service.poll_source(true).unwrap());
+    assert!(handle_b.join().unwrap());
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(4),
+        "轻量裁判判 stop_resolved 后应迅速中止正在跑的 detecting"
+    );
+    let _ = rel_b_tx.send(());
+
+    let todo_b = service
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.cid == "1000:2001")
+        .unwrap();
+    assert_eq!(todo_b.status, "stopped");
+    assert!(todo_b.routing_reason.contains("本人已直接给出完整解答"));
+
+    // 3) 任务 C（王五）处于 pending 时，对方自己表示「重启一下已经恢复了不用查了」→
+    //    独立轻量裁判判 stop_resolved，自动停掉 pending 任务
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (921, '1000:2002', 2002, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 50_000, text_content("登录接口一直报 502，帮看下什么情况")],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (922, '1000:2002', 2002, ?1, 1, ?2, 0, '{}', '[]', 0)",
+            params![
+                t0 + 60_000,
+                text_content("没事了刚才看错了，重启一下已经恢复了不用查了")
+            ],
+        )
+        .unwrap();
+    }
+    write_encrypted(&plain_path, &account_dir);
+    assert!(service.poll_source(true).unwrap());
+    let todo_c = service
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.cid == "1000:2002")
+        .unwrap();
+    assert_eq!(todo_c.status, "stopped");
+    assert!(todo_c.routing_reason.contains("对方确认已自行恢复"));
+
+    // 校验审计报告完整输出 ai_supervisor 与 append_silent / stop_resolved 统计
+    let exported = service
+        .export_audit_markdown(&AuditExportInput {
+            cids: vec!["1000:2000".into(), "1000:2001".into(), "1000:2002".into()],
+            days: 30,
+            redact: false,
+            redact_projects: false,
+            include_bots: false,
+            compact: false,
+        })
+        .unwrap();
+    assert!(exported.markdown.contains("ai_supervisor="));
+    assert!(exported.markdown.contains("append_silent="));
+    assert!(exported.markdown.contains("stop_resolved="));
+    assert!(exported.markdown.contains("静默记入对话流（不动查询）"));
+    assert!(exported.markdown.contains("判定已解决并停止后台查询"));
 }

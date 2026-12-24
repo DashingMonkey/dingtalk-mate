@@ -39,6 +39,7 @@ export function AuditExportModal() {
   const [includeBots, setIncludeBots] = useState(false);
   const [redact, setRedact] = useState(true);
   const [redactProjects, setRedactProjects] = useState(false);
+  const [compact, setCompact] = useState(true);
 
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -169,6 +170,7 @@ export function AuditExportModal() {
         redact,
         redactProjects: redact && redactProjects,
         includeBots,
+        compact,
         mode,
       });
       if (res.cancelled) return;
@@ -355,6 +357,13 @@ export function AuditExportModal() {
           <label className="audit-opt-check" title="默认跳过钉钉机器人推送消息以减少噪音">
             <input type="checkbox" checked={includeBots} onChange={(e) => setIncludeBots(e.target.checked)} />
             <span>包含机器人消息</span>
+          </label>
+          <label
+            className="audit-opt-check"
+            title="跳过无任务/无分诊的纯聊天会话，且只保留任务与分诊前后 15 分钟聊天，大幅缩小导出体积便于 AI 完整复盘"
+          >
+            <input type="checkbox" checked={compact} onChange={(e) => setCompact(e.target.checked)} />
+            <span>精简复盘模式（仅任务前后窗口）</span>
           </label>
         </div>
 

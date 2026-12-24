@@ -46,6 +46,8 @@ pub struct RenderAuditOptions<'a> {
     pub redact: bool,
     pub redact_projects: bool,
     pub include_bots: bool,
+    /// 精简复盘模式：仅输出含任务/分诊流水的会话，且只保留任务/分诊前后 15 分钟窗口内的聊天
+    pub compact: bool,
     pub snapshot_available: bool,
     pub focus_todo_id: Option<&'a str>,
     /// 本人已知名称（realName / nick / 群昵称），脱敏时统一替换为「我」
@@ -543,14 +545,15 @@ pub fn render_audit_markdown(
     let _ = writeln!(md, "- 脱敏模式：{redact_desc}");
     let _ = writeln!(
         md,
-        "- 当前引擎配置：`{}` / `{}`（thinking: `{}`）| 全量项目兜底：{} | 自动归并：{} | 过滤寒暄：{} | 包含机器人：{}",
+        "- 当前引擎配置：`{}` / `{}`（thinking: `{}`）| 全量项目兜底：{} | 自动归并：{} | 过滤寒暄：{} | 包含机器人：{} | 精简模式：{}",
         opts.model_settings.preset_id,
         opts.model_settings.model,
         opts.model_settings.thinking,
         yn(opts.settings.fallback_all_projects),
         yn(opts.settings.auto_merge_followups),
         yn(opts.settings.filter_chitchat),
-        yn(opts.include_bots)
+        yn(opts.include_bots),
+        yn(opts.compact)
     );
     if !opts.snapshot_available {
         let _ = writeln!(
@@ -567,17 +570,20 @@ pub fn render_audit_markdown(
         if total_triages > 0 {
             let _ = writeln!(
                 md,
-                "- **分诊阶段分布**：fast_path={} · rule_filter={} · ai_triage={} · heuristic_fallback={}",
+                "- **分诊阶段分布**：fast_path={} · rule_filter={} · ai_triage={} · ai_supervisor={} · heuristic_fallback={}",
                 stage_counts.get("fast_path").copied().unwrap_or(0),
                 stage_counts.get("rule_filter").copied().unwrap_or(0),
                 stage_counts.get("ai_triage").copied().unwrap_or(0),
+                stage_counts.get("ai_supervisor").copied().unwrap_or(0),
                 stage_counts.get("heuristic_fallback").copied().unwrap_or(0),
             );
             let _ = writeln!(
                 md,
-                "- **分诊动作分布**：create={} · append={} · append_closed={} · ignore={} · ignore_closed={} · skip={}",
+                "- **分诊动作分布**：create={} · append={} · append_silent={} · stop_resolved={} · append_closed={} · ignore={} · ignore_closed={} · skip={}",
                 outcome_counts.get("create").copied().unwrap_or(0),
                 outcome_counts.get("append").copied().unwrap_or(0),
+                outcome_counts.get("append_silent").copied().unwrap_or(0),
+                outcome_counts.get("stop_resolved").copied().unwrap_or(0),
                 outcome_counts.get("append_closed").copied().unwrap_or(0),
                 outcome_counts.get("ignore").copied().unwrap_or(0),
                 outcome_counts.get("ignore_closed").copied().unwrap_or(0),
@@ -651,8 +657,13 @@ pub fn render_audit_markdown(
         let _ = writeln!(md);
     }
 
-    // 逐会话输出交织时间线
+    // 逐会话输出交织时间线（精简模式下跳过既无任务也无分诊流水的纯聊天会话）
+    let mut skipped_idle_convs = 0usize;
     for (idx, b) in bundles.iter().enumerate() {
+        if opts.compact && bundles.len() > 1 && b.todos.is_empty() && b.triage_logs.is_empty() {
+            skipped_idle_convs += 1;
+            continue;
+        }
         let _ = writeln!(md, "---");
         let _ = writeln!(md);
         let conv_name = redactor.conv_label(&b.cid, &b.title);
@@ -683,6 +694,8 @@ pub fn render_audit_markdown(
         }
         let _ = writeln!(md);
 
+        let use_compact_timeline =
+            opts.compact && (!b.todos.is_empty() || !b.triage_logs.is_empty());
         render_conversation_timeline(
             &mut md,
             b,
@@ -690,6 +703,13 @@ pub fn render_audit_markdown(
             &todo_tag_by_id,
             &proj_name_by_id,
             opts.focus_todo_id,
+            use_compact_timeline,
+        );
+    }
+    if skipped_idle_convs > 0 {
+        let _ = writeln!(
+            md,
+            "---\n\n> 精简复盘模式已跳过 {skipped_idle_convs} 个既无任务也无分诊流水的纯聊天会话（会话统计见上方总览表）。\n"
         );
     }
 
@@ -721,6 +741,7 @@ pub fn render_audit_markdown(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_conversation_timeline(
     md: &mut String,
     bundle: &AuditConversationBundle,
@@ -728,6 +749,7 @@ fn render_conversation_timeline(
     todo_tag_by_id: &HashMap<String, String>,
     proj_name_by_id: &HashMap<&str, &str>,
     focus_todo_id: Option<&str>,
+    compact: bool,
 ) {
     let msg_key_set: HashSet<String> = bundle
         .messages
@@ -806,16 +828,61 @@ fn render_conversation_timeline(
         return;
     }
 
+    const COMPACT_CONTEXT_WINDOW_MS: i64 = 15 * 60 * 1000;
+    let compact_anchors: Vec<i64> = if compact {
+        let mut pts = Vec::new();
+        for t in &bundle.todos {
+            pts.push(t.msg_time);
+            if let Some(done_at) = t.completed_at {
+                pts.push(done_at);
+            }
+            for tm in &t.messages {
+                pts.push(tm.msg_time);
+            }
+        }
+        for l in &bundle.triage_logs {
+            pts.push(l.first_msg_time);
+            pts.push(l.last_msg_time);
+        }
+        pts
+    } else {
+        Vec::new()
+    };
+
     let focus_todo = focus_todo_id.and_then(|id| todos_by_id.get(id).copied());
     let mut rendered_todos: HashSet<String> = HashSet::new();
     let mut current_date = String::new();
+    let mut skipped_msgs = 0usize;
 
     for (ts, _, item) in items {
+        if compact {
+            if let TimelineItem::Message(m) = item {
+                let msg_key = format!("{}:{}", m.cid, m.mid);
+                let has_attachment = triages_by_anchor.contains_key(&msg_key)
+                    || legacy_todos_by_anchor.contains_key(&msg_key);
+                let near_anchor = compact_anchors
+                    .iter()
+                    .any(|&a| m.created_at.abs_diff(a) <= COMPACT_CONTEXT_WINDOW_MS as u64);
+                if !has_attachment && !near_anchor {
+                    skipped_msgs += 1;
+                    continue;
+                }
+            }
+        }
+
         let date_str = format_date(ts);
         if date_str != current_date {
+            if skipped_msgs > 0 {
+                let _ = writeln!(md, "- *（精简模式已省略 {skipped_msgs} 条非任务窗口聊天）*");
+                let _ = writeln!(md);
+                skipped_msgs = 0;
+            }
             current_date = date_str;
             let _ = writeln!(md, "### {current_date}");
             let _ = writeln!(md);
+        } else if skipped_msgs > 0 {
+            let _ = writeln!(md, "- *（精简模式已省略 {skipped_msgs} 条非任务窗口聊天）*");
+            skipped_msgs = 0;
         }
 
         match item {
@@ -828,6 +895,9 @@ fn render_conversation_timeline(
                 }
                 if m.mentions_all {
                     badges.push("@所有人".to_string());
+                }
+                if !m.mentions_me && m.mentions_others {
+                    badges.push("@他人".to_string());
                 }
                 if m.sender_is_bot {
                     badges.push("机器人".to_string());
@@ -944,7 +1014,26 @@ fn render_conversation_timeline(
             }
         }
     }
+    if skipped_msgs > 0 {
+        let _ = writeln!(md, "- *（精简模式已省略 {skipped_msgs} 条非任务窗口聊天）*");
+    }
     let _ = writeln!(md);
+}
+
+/// 按语义比对两段 JSON（忽略空白、缩进与字段顺序差异），避免把相同的分诊 JSON 重复输出两遍。
+fn json_semantically_equal(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta == tb {
+        return true;
+    }
+    if let (Ok(va), Ok(vb)) = (
+        serde_json::from_str::<serde_json::Value>(ta),
+        serde_json::from_str::<serde_json::Value>(tb),
+    ) {
+        return va == vb;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,6 +1061,8 @@ fn render_triage_block(
     let outcome_zh = match log.outcome.as_str() {
         "create" => format!("新建任务 {target_label}"),
         "append" => format!("归并到进行中任务 {target_label}"),
+        "append_silent" => format!("静默记入对话流（不动查询） {target_label}"),
+        "stop_resolved" => format!("判定已解决并停止后台查询 {target_label}"),
         "append_closed" => format!("静默挂到已完结任务 {target_label}"),
         "ignore" if !target_label.is_empty() => format!("过滤入「已过滤」 {target_label}"),
         "ignore" => "静默过滤（不入列表）".to_string(),
@@ -1021,7 +1112,9 @@ fn render_triage_block(
         );
         let _ = writeln!(md, "  > - 分诊决策 JSON：`{}`", single_line(&clean_json));
     }
-    if !log.raw_response.trim().is_empty() && log.raw_response.trim() != log.decision_json.trim() {
+    if !log.raw_response.trim().is_empty()
+        && !json_semantically_equal(&log.raw_response, &log.decision_json)
+    {
         let clean_raw = truncate_with_notice(
             &redactor.text(log.raw_response.trim()),
             MAX_RAW_RESPONSE_CHARS,
@@ -1578,6 +1671,7 @@ mod tests {
                 images: vec![],
                 mentions_me: true,
                 mentions_all: false,
+                mentions_others: false,
                 is_mine: false,
                 is_system: false,
                 creator_type: 1,
@@ -1595,6 +1689,7 @@ mod tests {
                 images: vec![],
                 mentions_me: false,
                 mentions_all: false,
+                mentions_others: false,
                 is_mine: true,
                 is_system: false,
                 creator_type: 1,
@@ -1628,6 +1723,7 @@ mod tests {
                 redact: true,
                 redact_projects: false,
                 include_bots: false,
+                compact: false,
                 snapshot_available: true,
                 focus_todo_id: None,
                 self_names: &[],
@@ -1735,6 +1831,7 @@ mod tests {
                 images: vec![],
                 mentions_me: true,
                 mentions_all: false,
+                mentions_others: false,
                 is_mine: false,
                 is_system: false,
                 creator_type: 1,
@@ -1752,6 +1849,7 @@ mod tests {
                 images: vec![],
                 mentions_me: false,
                 mentions_all: false,
+                mentions_others: false,
                 is_mine: false,
                 is_system: false,
                 creator_type: 1,
@@ -1782,6 +1880,7 @@ mod tests {
                 redact: false,
                 redact_projects: false,
                 include_bots: false,
+                compact: false,
                 snapshot_available: true,
                 focus_todo_id: None,
                 self_names: &[],
@@ -1797,5 +1896,152 @@ mod tests {
         assert!(msg2_pos < triage_pos && triage_pos < todo_pos);
         // 工具参数中的换行与反引号应被单行转义，不破坏引用块
         assert!(res.markdown.contains("`{\"q\":\"a'b c\"}` → 第一行 第二行 'code'"));
+    }
+
+    #[test]
+    fn compact_audit_skips_idle_conversations_far_messages_and_dedups_json() {
+        assert!(json_semantically_equal(
+            "{\n  \"action\": \"ignore\",\n  \"intent\": \"chitchat\"\n}",
+            "{\"intent\":\"chitchat\",\"action\":\"ignore\"}"
+        ));
+        assert!(!json_semantically_equal(
+            "{\"action\":\"ignore\"}",
+            "{\"action\":\"create\"}"
+        ));
+
+        let idle_bundle = AuditConversationBundle {
+            cid: "cid_idle".into(),
+            conv_type: "single".into(),
+            title: "纯闲聊同事".into(),
+            other_uid: "999".into(),
+            bound_project_names: vec![],
+            bound_hint: String::new(),
+            messages: vec![ParsedMessage {
+                mid: 1,
+                cid: "cid_idle".into(),
+                sender_id: 999,
+                sender_name: "纯闲聊同事".into(),
+                sender_is_bot: false,
+                created_at: 1_700_000_010_000,
+                content_type: 1,
+                text: "中午吃啥".into(),
+                images: vec![],
+                mentions_me: false,
+                mentions_all: false,
+                mentions_others: false,
+                is_mine: false,
+                is_system: false,
+                creator_type: 1,
+                quote_mid: None,
+            }],
+            todos: vec![],
+            triage_logs: vec![],
+            detection_runs: HashMap::new(),
+        };
+
+        let active_bundle = AuditConversationBundle {
+            cid: "cid_active".into(),
+            conv_type: "single".into(),
+            title: "开发同事".into(),
+            other_uid: "201".into(),
+            bound_project_names: vec![],
+            bound_hint: String::new(),
+            messages: vec![
+                ParsedMessage {
+                    mid: 1,
+                    cid: "cid_active".into(),
+                    sender_id: 201,
+                    sender_name: "开发同事".into(),
+                    sender_is_bot: false,
+                    created_at: 1_700_000_000_000, // 远早于任务 2 小时
+                    content_type: 1,
+                    text: "早上好无关聊天".into(),
+                    images: vec![],
+                    mentions_me: false,
+                    mentions_all: false,
+                    mentions_others: false,
+                    is_mine: false,
+                    is_system: false,
+                    creator_type: 1,
+                    quote_mid: None,
+                },
+                ParsedMessage {
+                    mid: 2,
+                    cid: "cid_active".into(),
+                    sender_id: 201,
+                    sender_name: "开发同事".into(),
+                    sender_is_bot: false,
+                    created_at: 1_700_007_200_000,
+                    content_type: 1,
+                    text: "接口 500 帮忙排查".into(),
+                    images: vec![],
+                    mentions_me: false,
+                    mentions_all: false,
+                    mentions_others: false,
+                    is_mine: false,
+                    is_system: false,
+                    creator_type: 1,
+                    quote_mid: None,
+                },
+            ],
+            todos: vec![],
+            triage_logs: vec![TriageLogEntry {
+                id: "tl1".into(),
+                cid: "cid_active".into(),
+                conv_type: "single".into(),
+                conv_title: "开发同事".into(),
+                sender_id: 201,
+                sender_name: "开发同事".into(),
+                msg_keys: vec!["cid_active:2".into()],
+                first_msg_time: 1_700_007_200_000,
+                last_msg_time: 1_700_007_200_000,
+                content: "接口 500 帮忙排查".into(),
+                image_count: 0,
+                mentions_me: false,
+                mentions_all: false,
+                quote_mid: None,
+                trigger: "direct".into(),
+                is_outbound_reply: false,
+                stage: "ai_triage".into(),
+                outcome: "ignore".into(),
+                matched_rule: "ai_bound".into(),
+                target_todo_id: None,
+                model: "deepseek-flash".into(),
+                raw_response: "{\n  \"action\": \"ignore\"\n}".into(),
+                decision_json: "{\"action\":\"ignore\"}".into(),
+                duration_ms: 500,
+                usage: None,
+                created_at: 1_700_007_201_000,
+            }],
+            detection_runs: HashMap::new(),
+        };
+
+        let settings = Settings::default();
+        let model_settings = ModelSettings::default();
+        let res = render_audit_markdown(
+            &[idle_bundle, active_bundle],
+            &RenderAuditOptions {
+                title: "精简复盘测试",
+                days: Some(7),
+                since_ms: 1_700_000_000_000,
+                until_ms: 1_700_010_000_000,
+                redact: false,
+                redact_projects: false,
+                include_bots: false,
+                compact: true,
+                snapshot_available: true,
+                focus_todo_id: None,
+                self_names: &[],
+                participant_alias_groups: &[],
+                settings: &settings,
+                model_settings: &model_settings,
+                all_projects: &[],
+            },
+        );
+        assert!(!res.markdown.contains("中午吃啥"), "应跳过无任务/分诊的闲聊会话正文");
+        assert!(res.markdown.contains("精简复盘模式已跳过 1 个"));
+        assert!(!res.markdown.contains("早上好无关聊天"), "应省略远于 15 分钟的无关消息");
+        assert!(res.markdown.contains("接口 500 帮忙排查"));
+        assert!(!res.markdown.contains("分诊原始返回"), "语义相同的 JSON 不应重复输出");
     }
 }
