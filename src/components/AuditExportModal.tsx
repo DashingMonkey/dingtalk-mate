@@ -290,7 +290,7 @@ export function AuditExportModal() {
           </div>
         </div>
 
-        <ScrollArea layout="grow" viewportClassName="audit-conv-list">
+        <ScrollArea layout="fill" viewportClassName="audit-conv-list">
           {loading ? (
             <div className="audit-empty">正在扫描近 {days} 天本机钉钉活跃会话...</div>
           ) : loadError ? (
