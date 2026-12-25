@@ -376,9 +376,10 @@ function requireItem<T>(item: T | undefined, label = '记录'): T {
 
 function bindingTargetForTodo(todo: Todo) {
   if (todo.convType === 'single') {
-    const sender = String(todo.senderId);
+    const sender = String(todo.senderId ?? '').trim();
+    const hasSender = sender.length > 0 && sender !== '0';
     const matchIds = [todo.cid];
-    if (todo.senderId > 0) {
+    if (hasSender) {
       matchIds.push(sender);
     } else if (todo.cid.includes(':')) {
       const [a, b] = todo.cid.split(':');
@@ -388,7 +389,7 @@ function bindingTargetForTodo(todo: Todo) {
     }
     return {
       kind: 'direct' as const,
-      primaryId: todo.senderId > 0 ? sender : (matchIds[1] ?? todo.cid),
+      primaryId: hasSender ? sender : (matchIds[1] ?? todo.cid),
       name: todo.senderName || todo.convTitle,
       matchIds,
     };

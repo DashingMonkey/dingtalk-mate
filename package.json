@@ -2,7 +2,7 @@
   "name": "dingtalk-mate",
   "version": "0.3.0",
   "private": true,
-  "description": "钉钉本地只读监听与 AI 代码取证应答台：SQLite 监听 → 多项目路由 → 只读代码/SQL 取证 → 一键复制回复",
+  "description": "免官方 CLI 与机器人，直读本机钉钉库的本地 AI 应答台：只读检索工作空间文档、代码、SQL 与配置，生成有据可查的回复草稿",
   "license": "MIT",
   "type": "module",
   "scripts": {

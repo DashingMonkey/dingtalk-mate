@@ -3,17 +3,29 @@ name = "dingtalk-mate-core"
 version.workspace = true
 edition = "2024"
 license = "MIT"
-description = "DingTalkMate（钉钉搭子）领域核心：钉钉本地数据解密、消息识别、规则匹配、待办存储与只读 AI 分析"
+description = "DingTalkMate（钉钉搭子）领域核心：多数据源适配、消息识别、规则匹配、待办存储与只读 AI 分析"
+
+[features]
+default = ["source-dingtalk"]
+source-dingtalk = ["dep:aes", "dep:md-5", "dep:sha1", "dep:pbkdf2", "dep:hex"]
+
+[[example]]
+name = "scan"
+required-features = ["source-dingtalk"]
+
+[[test]]
+name = "e2e"
+required-features = ["source-dingtalk"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
-aes = "0.8"
-md-5 = "0.10"
-sha1 = "0.10"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-hex = "0.4"
+aes = { version = "0.8", optional = true }
+md-5 = { version = "0.10", optional = true }
+sha1 = { version = "0.10", optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
+hex = { version = "0.4", optional = true }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }

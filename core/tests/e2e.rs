@@ -11,7 +11,7 @@ use std::{
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use base64::Engine as _;
 use dingtalk_mate_core::{
-    Service,
+    DEFAULT_DINGTALK_SOURCE_ID, Service,
     dingtalk::{
         crypto,
         snapshot::{Snapshot, build_snapshot},
@@ -467,6 +467,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "group".into(),
             target_id: "g1".into(),
             target_name: "电商中台研发群".into(),
@@ -478,6 +479,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2000".into(),
             target_name: "张三".into(),
@@ -491,7 +493,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     {
         let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('cursor_ms', '0')
+            "INSERT INTO meta (key, value) VALUES ('cursor_ms:dingtalk:main', '0')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         )
@@ -936,6 +938,7 @@ fn service_coalesces_bursts_filters_outbound_replies_and_respects_closed_cooldow
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2000".into(),
             target_name: "张三".into(),
@@ -948,7 +951,7 @@ fn service_coalesces_bursts_filters_outbound_replies_and_respects_closed_cooldow
     {
         let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('cursor_ms', ?1)
+            "INSERT INTO meta (key, value) VALUES ('cursor_ms:dingtalk:main', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![(t0 - 1000).to_string()],
         )
@@ -1072,6 +1075,7 @@ fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2000".into(),
             target_name: "张三".into(),
@@ -1084,7 +1088,7 @@ fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
     {
         let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('cursor_ms', ?1)
+            "INSERT INTO meta (key, value) VALUES ('cursor_ms:dingtalk:main', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![(fresh_ts - 1_000).to_string()],
         )
@@ -1098,7 +1102,7 @@ fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
         let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
         let fp_count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM meta WHERE key = 'source_fingerprint'",
+                "SELECT COUNT(*) FROM meta WHERE key = 'source_fingerprint:dingtalk:main'",
                 [],
                 |row| row.get(0),
             )
@@ -1115,7 +1119,7 @@ fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
         let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
         let fp_count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM meta WHERE key = 'source_fingerprint'",
+                "SELECT COUNT(*) FROM meta WHERE key = 'source_fingerprint:dingtalk:main'",
                 [],
                 |row| row.get(0),
             )
@@ -1288,6 +1292,7 @@ fn audit_records_and_exports_interleaved_markdown_with_post_done_replies() {
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "group".into(),
             target_id: "g_audit".into(),
             target_name: "华东研发支持群".into(),
@@ -1339,6 +1344,7 @@ fn audit_records_and_exports_interleaved_markdown_with_post_done_replies() {
     let exported = service
         .export_audit_markdown(&AuditExportInput {
             cids: vec!["g_audit".into(), "1000:2000".into()],
+            targets: vec![],
             days: 30,
             redact: true,
             redact_projects: false,
@@ -1587,6 +1593,7 @@ fn followup_during_detecting_cancels_stale_run_keeps_pending_and_reruns() {
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2000".into(),
             target_name: "张三".into(),
@@ -1868,6 +1875,7 @@ fn followup_during_deep_detection_steers_in_place_without_cancel() {
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2000".into(),
             target_name: "张三".into(),
@@ -2027,6 +2035,7 @@ fn human_takeover_pauses_pending_and_recalled_message_auto_ignores_without_coold
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2000".into(),
             target_name: "张三".into(),
@@ -2038,6 +2047,7 @@ fn human_takeover_pauses_pending_and_recalled_message_auto_ignores_without_coold
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2001".into(),
             target_name: "李四".into(),
@@ -2306,6 +2316,7 @@ fn single_bound_project_preserved_and_compact_audit_export_works() {
     service
         .save_binding(BindingInput {
             id: None,
+            source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
             kind: "direct".into(),
             target_id: "2000".into(),
             target_name: "张三".into(),
@@ -2334,6 +2345,7 @@ fn single_bound_project_preserved_and_compact_audit_export_works() {
     let compact = service
         .export_audit_markdown(&AuditExportInput {
             cids: vec!["1000:2000".into(), "g_idle".into()],
+            targets: vec![],
             days: 30,
             redact: false,
             redact_projects: false,
@@ -2354,6 +2366,7 @@ fn single_bound_project_preserved_and_compact_audit_export_works() {
     let full = service
         .export_audit_markdown(&AuditExportInput {
             cids: vec!["1000:2000".into(), "g_idle".into()],
+            targets: vec![],
             days: 30,
             redact: false,
             redact_projects: false,
@@ -2368,6 +2381,7 @@ fn single_bound_project_preserved_and_compact_audit_export_works() {
     let single_idle_compact = service
         .export_audit_markdown(&AuditExportInput {
             cids: vec!["g_idle".into()],
+            targets: vec![],
             days: 30,
             redact: false,
             redact_projects: false,
@@ -2654,6 +2668,7 @@ fn ai_supervisor_handles_silent_append_steer_and_human_resolved_stop() {
         service
             .save_binding(BindingInput {
                 id: None,
+                source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
                 kind: "direct".into(),
                 target_id: uid.into(),
                 target_name: name.into(),
@@ -2802,6 +2817,7 @@ fn ai_supervisor_handles_silent_append_steer_and_human_resolved_stop() {
     let exported = service
         .export_audit_markdown(&AuditExportInput {
             cids: vec!["1000:2000".into(), "1000:2001".into(), "1000:2002".into()],
+            targets: vec![],
             days: 30,
             redact: false,
             redact_projects: false,

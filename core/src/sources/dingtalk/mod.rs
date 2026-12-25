@@ -1,0 +1,732 @@
+//! 钉钉本地只读数据源适配器：账号发现、AES-ECB/WAL 解密快照、1200 引用归一化与 `ChatSource` 实现。
+
+pub mod account;
+pub mod crypto;
+pub mod snapshot;
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, RwLock},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    chat::{
+        ChatConversation, ChatMessage, ChatSource, ConvKind, DEFAULT_DINGTALK_SOURCE_ID, Mentions,
+        MsgRef, QuoteRef, SelfIdentity, SourceCaps, SourceConvActivity, SourceSession, SourceStats,
+        source::SourceMeta,
+    },
+    error::{CoreError, Result},
+};
+
+use self::snapshot::{Conversation, ParsedMessage, Snapshot, build_snapshot};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DingTalkConfig {
+    pub dir: String,
+    pub uid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAccount {
+    pub dir: PathBuf,
+    pub version: String,
+    pub uid: String,
+}
+
+/// 拆分钉钉引用回复（`contentType=1200` 富文本 `> 原文\n#### 回复` / `原文\n\n#### 回复` 或普通 `>` 引用块）
+/// 为 `(被引用前缀, 实际回复正文)`。
+/// 保证短句确认/寒暄/关键词门禁只检查对方的真实回复，不被我方被引用提问或图片 URL 误伤；
+/// 同时排除普通 Markdown 文档（含 `#`/`##`/`###` 标题或代码块），避免误删正文。
+pub fn split_quote_and_reply(text: &str) -> (String, String) {
+    let lines: Vec<&str> = text.lines().collect();
+    if let Some(first_h4) = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("#### "))
+    {
+        if first_h4 > 0 {
+            let prefix_lines = &lines[..first_h4];
+            let has_md_doc_syntax = prefix_lines.iter().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("```")
+                    || t.starts_with("# ")
+                    || t.starts_with("## ")
+                    || t.starts_with("### ")
+            });
+            let reply_has_non_h4_heading = lines[first_h4..].iter().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("```")
+                    || t.starts_with("# ")
+                    || t.starts_with("## ")
+                    || t.starts_with("### ")
+            });
+            let first_non_empty_prefix = prefix_lines.iter().find(|l| !l.trim().is_empty());
+            let prefix_has_gt = prefix_lines.iter().any(|l| l.trim_start().starts_with('>'));
+            let mixed_prose_before_gt = prefix_has_gt
+                && first_non_empty_prefix
+                    .map(|l| !l.trim_start().starts_with('>'))
+                    .unwrap_or(false);
+            if !has_md_doc_syntax && !reply_has_non_h4_heading && !mixed_prose_before_gt {
+                let quoted = prefix_lines
+                    .iter()
+                    .map(|l| {
+                        let t = l.trim();
+                        t.strip_prefix("> ")
+                            .or_else(|| t.strip_prefix('>'))
+                            .unwrap_or(t)
+                            .trim()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let reply = lines[first_h4..]
+                    .iter()
+                    .map(|l| {
+                        let t = l.trim();
+                        t.strip_prefix("#### ").unwrap_or(t).trim()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !quoted.is_empty() && !reply.is_empty() {
+                    return (quoted, reply);
+                }
+            }
+        }
+    }
+    let first_non_quote = lines.iter().position(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('>')
+    });
+    if let Some(idx) = first_non_quote {
+        let has_leading_quote = lines[..idx].iter().any(|l| l.trim().starts_with('>'));
+        if has_leading_quote {
+            let quoted = lines[..idx]
+                .iter()
+                .map(|l| {
+                    let t = l.trim();
+                    t.strip_prefix("> ")
+                        .or_else(|| t.strip_prefix('>'))
+                        .unwrap_or(t)
+                        .trim()
+                })
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let reply = lines[idx..]
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !reply.is_empty() {
+                return (quoted, reply);
+            }
+        }
+    }
+    (String::new(), text.trim().to_string())
+}
+
+/// 提取钉钉引用块首行中类似「张三：原文」的发言人前缀（仅接受短人名，排除 URL/JSON/代码与常见业务字段）。
+pub fn extract_quote_speaker(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let (sep_idx, _) = trimmed
+        .char_indices()
+        .find(|&(_, ch)| ch == '：' || ch == ':')?;
+    let speaker = trimmed[..sep_idx].trim();
+    let count = speaker.chars().count();
+    if count == 0 || count > 12 {
+        return None;
+    }
+    if speaker.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(c, '/' | '\\' | '[' | ']' | '>' | '<' | '"' | '\'' | '(' | ')')
+    }) {
+        return None;
+    }
+    if speaker.eq_ignore_ascii_case("http") || speaker.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let lower = speaker.to_ascii_lowercase();
+    const NON_SPEAKER_LABELS: &[&str] = &[
+        "订单号", "单号", "表名", "字段", "错误", "报错", "原因", "备注", "提示", "路径", "地址",
+        "链接", "问题", "状态", "编号", "代码", "结果", "注意", "说明", "场景", "现象", "结论",
+        "建议", "时间", "版本", "环境", "接口", "参数", "标题", "名称", "类型", "sql", "error",
+        "warn", "info", "debug", "url", "uri", "id", "code", "msg", "data", "key", "value",
+    ];
+    if NON_SPEAKER_LABELS.contains(&lower.as_str()) {
+        return None;
+    }
+    Some(speaker.to_string())
+}
+
+/// 将钉钉快照的 `ParsedMessage` 归一化为平台无关的 `ChatMessage`。
+pub fn parsed_to_chat_message(source_id: &str, m: ParsedMessage) -> ChatMessage {
+    let (quoted_text, reply_body) = split_quote_and_reply(&m.text);
+    let quote = if m.quote_mid.is_some() || !quoted_text.is_empty() {
+        let speaker_name = quoted_text
+            .lines()
+            .next()
+            .and_then(extract_quote_speaker);
+        Some(QuoteRef {
+            msg_id: m.quote_mid.map(|id| id.to_string()),
+            sender_name: speaker_name,
+            text: quoted_text,
+        })
+    } else {
+        None
+    };
+    ChatMessage {
+        msg_ref: MsgRef::new(source_id, m.cid, m.mid.to_string()),
+        sender_id: m.sender_id.to_string(),
+        sender_name: m.sender_name,
+        sender_is_bot: m.sender_is_bot,
+        created_at: m.created_at,
+        text: m.text,
+        reply_body,
+        quote,
+        images: m.images,
+        mentions: Mentions {
+            me: m.mentions_me,
+            all: m.mentions_all,
+            others: m.mentions_others,
+        },
+        is_mine: m.is_mine,
+        is_system: m.is_system,
+        merge_bucket: if m.content_type == 1200 { 1 } else { 0 },
+    }
+}
+
+pub fn conv_to_chat_conversation(source_id: &str, c: &Conversation) -> ChatConversation {
+    ChatConversation {
+        source: source_id.to_string(),
+        conv_id: c.cid.clone(),
+        kind: ConvKind::from_str_lossy(&c.conv_type),
+        title: c.title.clone(),
+        peer_id: c.other_uid.clone(),
+        member_count: c.member_count,
+        last_active: c.last_modify,
+        is_bot: c.is_bot,
+    }
+}
+
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// 计算允许读取消息图片的根目录（当前钉钉账号目录及其直接父级钉钉数据根目录），
+/// 防止消息 JSON 中的 `blurredPath` 指向任意本地敏感图片并被外传给云端模型。
+pub fn allowed_image_roots_for(account_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![account_dir.to_path_buf()];
+    if let Some(parent) = account_dir.parent() {
+        if parent.parent().is_some() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots
+}
+
+pub fn canonical_image_roots_for(account_dir: &Path) -> Vec<PathBuf> {
+    allowed_image_roots_for(account_dir)
+        .into_iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect()
+}
+
+pub fn cleanup_snapshots_in_dir(snapshots_dir: &Path, keep: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(snapshots_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if Some(path.as_path()) == keep {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("dingtalk_") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// 明文快照生命周期守卫：无论正常返回、`?` 早退还是 panic，离开作用域时都清理临时库。
+struct SnapshotGuard {
+    path: PathBuf,
+}
+
+impl SnapshotGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = fs::remove_file(crypto::append_suffix(&self.path, suffix));
+        }
+    }
+}
+
+/// 单次只读钉钉快照会话：字段顺序保证 `snapshot`（SQLite 句柄）必然先于 `_guard`（删除文件）释放，
+/// 防止 Windows 文件句柄未关闭导致明文快照清理失败。
+pub struct DingTalkSession {
+    source_id: String,
+    snapshot: Snapshot,
+    allowed_roots: Vec<PathBuf>,
+    _guard: SnapshotGuard,
+}
+
+impl SourceSession for DingTalkSession {
+    fn me(&self) -> SelfIdentity {
+        SelfIdentity {
+            id: self.snapshot.my_uid.to_string(),
+            names: self.snapshot.self_names(),
+        }
+    }
+
+    fn conversations(&self) -> Result<Vec<ChatConversation>> {
+        Ok(self
+            .snapshot
+            .conversations
+            .iter()
+            .filter(|c| {
+                if c.conv_type != "single" {
+                    return true;
+                }
+                if c.is_bot {
+                    return false;
+                }
+                c.other_uid.parse::<i64>().ok() != Some(self.snapshot.my_uid)
+            })
+            .map(|c| conv_to_chat_conversation(&self.source_id, c))
+            .collect())
+    }
+
+    fn conversation(&self, conv_id: &str) -> Result<Option<ChatConversation>> {
+        Ok(self
+            .snapshot
+            .conversation(conv_id)
+            .map(|c| conv_to_chat_conversation(&self.source_id, c)))
+    }
+
+    fn fetch_since(&self, cursor_ms: i64, limit: usize) -> Result<Vec<ChatMessage>> {
+        let mut msgs = self.snapshot.fetch_messages(cursor_ms)?;
+        if limit > 0 && msgs.len() > limit {
+            msgs.truncate(limit);
+        }
+        Ok(msgs
+            .into_iter()
+            .map(|m| parsed_to_chat_message(&self.source_id, m))
+            .collect())
+    }
+
+    fn history(
+        &self,
+        conv_id: &str,
+        since_ms: i64,
+        until_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        let msgs = self
+            .snapshot
+            .conversation_history(conv_id, since_ms, until_ms, limit)?;
+        Ok(msgs
+            .into_iter()
+            .map(|m| parsed_to_chat_message(&self.source_id, m))
+            .collect())
+    }
+
+    fn recent_before(
+        &self,
+        conv_id: &str,
+        before_or_at_ms: i64,
+        window_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        let msgs = self
+            .snapshot
+            .recent_messages_in_conv(conv_id, before_or_at_ms, window_ms, limit)?;
+        Ok(msgs
+            .into_iter()
+            .map(|m| parsed_to_chat_message(&self.source_id, m))
+            .collect())
+    }
+
+    fn recalled(&self, refs: &[MsgRef]) -> Result<HashSet<MsgRef>> {
+        let pairs: Vec<(String, i64)> = refs
+            .iter()
+            .filter(|r| r.source == self.source_id)
+            .filter_map(|r| {
+                let mid = r.msg_id.parse::<i64>().ok()?;
+                Some((r.conv_id.clone(), mid))
+            })
+            .collect();
+        if pairs.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let keys = self.snapshot.recalled_msg_keys(&pairs);
+        Ok(refs
+            .iter()
+            .filter(|r| {
+                r.source == self.source_id
+                    && keys.contains(&format!("{}:{}", r.conv_id, r.msg_id))
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn participant_aliases(&self, user_ids: &HashSet<String>) -> Vec<Vec<String>> {
+        let uids: HashSet<i64> = user_ids
+            .iter()
+            .filter_map(|s| s.parse::<i64>().ok())
+            .collect();
+        self.snapshot.participant_alias_groups(&uids)
+    }
+
+    fn active_conversations_since(
+        &self,
+        since_ms: i64,
+        include_bots: bool,
+    ) -> Result<Vec<SourceConvActivity>> {
+        let list = self
+            .snapshot
+            .active_conversations_since(since_ms, include_bots)?;
+        Ok(list
+            .into_iter()
+            .map(|item| SourceConvActivity {
+                source: self.source_id.clone(),
+                conv_id: item.cid,
+                kind: ConvKind::from_str_lossy(&item.conv_type),
+                title: item.title,
+                peer_id: item.other_uid,
+                message_count: item.message_count,
+                my_message_count: item.my_message_count,
+                last_message_at: item.last_message_at,
+            })
+            .collect())
+    }
+
+    fn messages_for_convs_in_range(
+        &self,
+        conv_ids: &[String],
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<HashMap<String, Vec<ChatMessage>>> {
+        let map = self
+            .snapshot
+            .messages_for_cids_in_range(conv_ids, since_ms, until_ms)?;
+        Ok(map
+            .into_iter()
+            .map(|(cid, msgs)| {
+                let converted = msgs
+                    .into_iter()
+                    .map(|m| parsed_to_chat_message(&self.source_id, m))
+                    .collect();
+                (cid, converted)
+            })
+            .collect())
+    }
+
+    fn stats(&self) -> Result<SourceStats> {
+        let (message_count, latest_message_at) = self.snapshot.stats();
+        Ok(SourceStats {
+            message_count,
+            latest_message_at,
+        })
+    }
+
+    fn allowed_image_roots(&self) -> Vec<PathBuf> {
+        self.allowed_roots.clone()
+    }
+}
+
+/// 钉钉本地 SQLite 只读数据源。
+pub struct DingTalkSource {
+    id: String,
+    snapshots_dir: PathBuf,
+    config: RwLock<DingTalkConfig>,
+    resolved: Mutex<Option<ResolvedAccount>>,
+}
+
+impl DingTalkSource {
+    pub fn new(
+        id: impl Into<String>,
+        snapshots_dir: PathBuf,
+        config: DingTalkConfig,
+        initial_resolved: Option<ResolvedAccount>,
+    ) -> Result<Self> {
+        ensure_private_dir(&snapshots_dir)?;
+        let audit_dir = snapshots_dir.join("audit");
+        if audit_dir.exists() {
+            let _ = ensure_private_dir(&audit_dir);
+        }
+        // 启动时无条件清理异常退出/强杀可能残留的历史明文快照
+        cleanup_snapshots_in_dir(&snapshots_dir, None);
+        cleanup_snapshots_in_dir(&audit_dir, None);
+        Ok(Self {
+            id: id.into(),
+            snapshots_dir,
+            config: RwLock::new(config),
+            resolved: Mutex::new(initial_resolved),
+        })
+    }
+
+    pub fn default_main(
+        snapshots_dir: PathBuf,
+        dir: String,
+        uid: String,
+        initial_resolved: Option<ResolvedAccount>,
+    ) -> Result<Self> {
+        Self::new(
+            DEFAULT_DINGTALK_SOURCE_ID,
+            snapshots_dir,
+            DingTalkConfig { dir, uid },
+            initial_resolved,
+        )
+    }
+
+    pub fn update_config(&self, dir: String, uid: String) {
+        let next_dir = dir.trim().to_string();
+        let next_uid = uid.trim().to_string();
+        let mut changed = false;
+        if let Ok(mut cfg) = self.config.write() {
+            if cfg.dir != next_dir || cfg.uid != next_uid {
+                cfg.dir = next_dir;
+                cfg.uid = next_uid;
+                changed = true;
+            }
+        }
+        if changed {
+            *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    pub fn current_resolved(&self) -> Option<ResolvedAccount> {
+        self.resolved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn same_path(a: &Path, b: &Path) -> bool {
+        a.to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['/', '\\']))
+    }
+
+    pub fn resolve_account(&self) -> Result<ResolvedAccount> {
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let existing = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let configured_dir = if cfg.dir.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&cfg.dir))
+        };
+        let discovered_dir = if configured_dir.is_none() {
+            account::discover_accounts()
+                .first()
+                .map(|a| PathBuf::from(&a.dir))
+        } else {
+            None
+        };
+        let target_dir = configured_dir.as_ref().or(discovered_dir.as_ref());
+
+        if let Some(existing) = &existing {
+            let same_dir = target_dir
+                .map(|d| Self::same_path(d, &existing.dir))
+                .unwrap_or(true);
+            let uid_ok = cfg.uid.is_empty() || cfg.uid == existing.uid;
+            let db = existing.dir.join("DBFiles").join("dingtalk.db");
+            if same_dir && uid_ok && db.exists() && crypto::check_key(&existing.dir, &existing.uid)
+            {
+                return Ok(existing.clone());
+            }
+        }
+
+        let dir = match configured_dir {
+            Some(dir) => {
+                if !dir.join("DBFiles").join("dingtalk.db").exists() {
+                    return Err(CoreError::msg(format!(
+                        "指定的钉钉数据目录无效（缺少 DBFiles/dingtalk.db）：{}",
+                        dir.display()
+                    )));
+                }
+                dir
+            }
+            None => discovered_dir.ok_or_else(|| {
+                CoreError::msg(
+                    "未找到本机钉钉账号目录（请先登录钉钉桌面端，或在设置中指定数据目录）",
+                )
+            })?,
+        };
+
+        let uid = account::resolve_uid(&dir, &cfg.uid).ok_or_else(|| {
+            CoreError::msg(
+                "无法解析钉钉账号 UID 或密钥不匹配（请确认本机钉钉已登录，或在设置中手动填写 UID）",
+            )
+        })?;
+        let version = if crypto::is_v2(&dir) { "v2" } else { "v3" };
+        let resolved = ResolvedAccount {
+            dir,
+            version: version.to_string(),
+            uid,
+        };
+        *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = Some(resolved.clone());
+        Ok(resolved)
+    }
+
+    fn open_in_dir(&self, out_dir: &Path, clean_first: bool) -> Result<Box<dyn SourceSession + '_>> {
+        let resolved = self.resolve_account()?;
+        ensure_private_dir(out_dir)?;
+        if clean_first {
+            cleanup_snapshots_in_dir(out_dir, None);
+        }
+        let info = build_snapshot(&resolved.dir, &resolved.uid, out_dir)?;
+        let guard = SnapshotGuard::new(info.path.clone());
+        let my_uid = resolved.uid.parse::<i64>().unwrap_or(0);
+        let raw_roots = allowed_image_roots_for(&resolved.dir);
+        let canon_roots = canonical_image_roots_for(&resolved.dir);
+        let snapshot = Snapshot::open_with_image_roots(&info.path, my_uid, raw_roots)?;
+        Ok(Box::new(DingTalkSession {
+            source_id: self.id.clone(),
+            snapshot,
+            allowed_roots: canon_roots,
+            _guard: guard,
+        }))
+    }
+}
+
+impl ChatSource for DingTalkSource {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn platform(&self) -> &str {
+        "dingtalk"
+    }
+
+    fn platform_label(&self) -> &str {
+        "钉钉"
+    }
+
+    fn capabilities(&self) -> SourceCaps {
+        SourceCaps {
+            recall_lookup: true,
+            history_query: true,
+            images: true,
+            mentions_me: true,
+            quote_ref: true,
+            participant_aliases: true,
+        }
+    }
+
+    fn inspect_fingerprint(&self) -> Result<(SourceMeta, Option<String>)> {
+        let resolved = self.resolve_account()?;
+        let db_path = resolved.dir.join("DBFiles").join("dingtalk.db");
+        let fp = format!("{}|{}", crypto::fingerprint_source(&db_path), resolved.uid);
+        let meta = SourceMeta {
+            configured: true,
+            dir: Some(resolved.dir.to_string_lossy().to_string()),
+            version: Some(resolved.version),
+            uid: Some(resolved.uid),
+        };
+        Ok((meta, Some(fp)))
+    }
+
+    fn open(&self) -> Result<Box<dyn SourceSession + '_>> {
+        // 启动时已统一清理历史残留快照，且每次会话的 SnapshotGuard 会在 Drop 时按唯一路径自清；
+        // 不在 open() 中清空整个目录，确保 ChatSource: Sync 并发安全。
+        self.open_in_dir(&self.snapshots_dir, false)
+    }
+
+    fn open_for_audit(&self) -> Result<Box<dyn SourceSession + '_>> {
+        self.open_in_dir(&self.snapshots_dir.join("audit"), false)
+    }
+
+    fn allowed_image_roots(&self) -> Vec<PathBuf> {
+        if let Some(resolved) = self.current_resolved() {
+            return canonical_image_roots_for(&resolved.dir);
+        }
+        let dir = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .dir
+            .clone();
+        if !dir.is_empty() {
+            return canonical_image_roots_for(Path::new(&dir));
+        }
+        Vec::new()
+    }
+
+    fn cleanup(&self) {
+        cleanup_snapshots_in_dir(&self.snapshots_dir, None);
+        cleanup_snapshots_in_dir(&self.snapshots_dir.join("audit"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dingtalk_quote_1200_splitting_populates_quote_ref_and_reply_body() {
+        let q1 = "> 物料里允不允许ERP编码重复\n\n\n#### 嗯嗯，不允许";
+        let (quoted, reply) = split_quote_and_reply(q1);
+        assert_eq!(quoted, "物料里允不允许ERP编码重复");
+        assert_eq!(reply, "嗯嗯，不允许");
+
+        let q_img = "> ![FromImage](https://down.dingtalk.com/ddmedia/abc1234567890.png_720x720q90.jpg_.webp)\n\n#### 我反馈下。";
+        assert_eq!(split_quote_and_reply(q_img).1, "我反馈下。");
+
+        let q_self_prefix =
+            "许继中：测试发现，只要提交审批后，主表内容都被快照暂存了\n\n#### 哦，再想想办法吧。";
+        let parsed = ParsedMessage {
+            mid: 42,
+            cid: "1000:2000".into(),
+            sender_id: 2000,
+            sender_name: "李四".into(),
+            sender_is_bot: false,
+            created_at: 123_456,
+            content_type: 1200,
+            text: q_self_prefix.into(),
+            images: vec![],
+            mentions_me: false,
+            mentions_all: false,
+            mentions_others: false,
+            is_mine: false,
+            is_system: false,
+            creator_type: 0,
+            quote_mid: Some(10),
+        };
+        let chat = parsed_to_chat_message(DEFAULT_DINGTALK_SOURCE_ID, parsed);
+        assert_eq!(chat.reply_body, "哦，再想想办法吧。");
+        assert_eq!(chat.merge_bucket, 1);
+        let q = chat.quote.expect("应解析出结构化 QuoteRef");
+        assert_eq!(q.msg_id.as_deref(), Some("10"));
+        assert_eq!(q.sender_name.as_deref(), Some("许继中"));
+        assert!(q.text.contains("主表内容都被快照暂存了"));
+    }
+}

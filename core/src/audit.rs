@@ -13,7 +13,7 @@ use chrono::{Local, TimeZone};
 use regex::Regex;
 
 use crate::{
-    dingtalk::snapshot::ParsedMessage,
+    chat::ChatMessage,
     model::{
         AuditExportResult, DetectionRunEntry, ModelSettings, Project, Settings, Todo, TokenUsage,
         TriageLogEntry,
@@ -26,13 +26,16 @@ const MAX_RAW_RESPONSE_CHARS: usize = 3000;
 /// 单个会话的完整导出输入数据。
 #[derive(Debug, Clone)]
 pub struct AuditConversationBundle {
+    pub source: String,
+    pub platform_label: String,
+    pub snapshot_available: bool,
     pub cid: String,
     pub conv_type: String,
     pub title: String,
     pub other_uid: String,
     pub bound_project_names: Vec<String>,
     pub bound_hint: String,
-    pub messages: Vec<ParsedMessage>,
+    pub messages: Vec<ChatMessage>,
     pub todos: Vec<Todo>,
     pub triage_logs: Vec<TriageLogEntry>,
     pub detection_runs: HashMap<String, Vec<DetectionRunEntry>>,
@@ -69,7 +72,8 @@ pub struct Redactor {
     self_name_set: HashSet<String>,
     protected_project_names: HashSet<String>,
     person_map: HashMap<String, String>,
-    conv_map: HashMap<String, String>,
+    conv_id_map: HashMap<(String, String), String>,
+    conv_title_map: HashMap<String, String>,
     project_name_map: HashMap<String, String>,
     project_path_map: HashMap<String, String>,
     path_ac: Option<(AhoCorasick, Vec<String>)>,
@@ -87,7 +91,8 @@ impl Redactor {
             self_name_set: HashSet::new(),
             protected_project_names: HashSet::new(),
             person_map: HashMap::new(),
-            conv_map: HashMap::new(),
+            conv_id_map: HashMap::new(),
+            conv_title_map: HashMap::new(),
             project_name_map: HashMap::new(),
             project_path_map: HashMap::new(),
             path_ac: None,
@@ -244,6 +249,16 @@ impl Redactor {
     }
 
     pub fn register_conversation(&mut self, cid: &str, conv_type: &str, title: &str) -> String {
+        self.register_conversation_for_source("", cid, conv_type, title)
+    }
+
+    pub fn register_conversation_for_source(
+        &mut self,
+        source: &str,
+        cid: &str,
+        conv_type: &str,
+        title: &str,
+    ) -> String {
         let clean_title = title.trim();
         if !self.enabled {
             return if clean_title.is_empty() {
@@ -252,7 +267,8 @@ impl Redactor {
                 clean_title.to_string()
             };
         }
-        if let Some(existing) = self.conv_map.get(cid).cloned() {
+        let key = (source.to_string(), cid.to_string());
+        if let Some(existing) = self.conv_id_map.get(&key).cloned() {
             // 历史改名群聊：补充注册旧群名映射到同一代号
             if !clean_title.is_empty()
                 && clean_title != cid
@@ -261,7 +277,7 @@ impl Redactor {
                     .protected_project_names
                     .contains(&clean_title.to_ascii_lowercase())
             {
-                self.conv_map
+                self.conv_title_map
                     .entry(clean_title.to_string())
                     .or_insert_with(|| existing.clone());
             }
@@ -279,7 +295,10 @@ impl Redactor {
             self.group_seq += 1;
             format!("群聊_{:02}", self.group_seq)
         };
-        self.conv_map.insert(cid.to_string(), alias.clone());
+        self.conv_id_map.insert(key, alias.clone());
+        self.conv_title_map
+            .entry(cid.to_string())
+            .or_insert_with(|| alias.clone());
         if !clean_title.is_empty()
             && clean_title != cid
             && conv_type != "single"
@@ -287,7 +306,9 @@ impl Redactor {
                 .protected_project_names
                 .contains(&clean_title.to_ascii_lowercase())
         {
-            self.conv_map.insert(clean_title.to_string(), alias.clone());
+            self.conv_title_map
+                .entry(clean_title.to_string())
+                .or_insert_with(|| alias.clone());
         }
         alias
     }
@@ -340,7 +361,7 @@ impl Redactor {
                 entity_pairs.insert(k.clone(), v.clone());
             }
         }
-        for (k, v) in &self.conv_map {
+        for (k, v) in &self.conv_title_map {
             if k.chars().count() >= 2
                 && !self
                     .protected_project_names
@@ -376,6 +397,10 @@ impl Redactor {
     }
 
     pub fn conv_label(&self, cid: &str, title: &str) -> String {
+        self.conv_label_for_source("", cid, title)
+    }
+
+    pub fn conv_label_for_source(&self, source: &str, cid: &str, title: &str) -> String {
         if !self.enabled {
             return if title.trim().is_empty() {
                 cid.to_string()
@@ -383,10 +408,11 @@ impl Redactor {
                 title.trim().to_string()
             };
         }
-        self.conv_map
-            .get(cid)
+        self.conv_id_map
+            .get(&(source.to_string(), cid.to_string()))
             .cloned()
-            .or_else(|| self.conv_map.get(title.trim()).cloned())
+            .or_else(|| self.conv_title_map.get(title.trim()).cloned())
+            .or_else(|| self.conv_title_map.get(cid).cloned())
             .unwrap_or_else(|| "会话_未知".to_string())
     }
 
@@ -556,9 +582,9 @@ pub fn render_audit_markdown(
         redactor.register_person_aliases(alias_group);
     }
 
-    // 预扫描所有会话名与参与者，建立稳定全局匿名映射
+    // 预扫描所有会话名与参与者，建立稳定全局匿名映射（按 (source, cid) 跨源隔离）
     for b in bundles {
-        redactor.register_conversation(&b.cid, &b.conv_type, &b.title);
+        redactor.register_conversation_for_source(&b.source, &b.cid, &b.conv_type, &b.title);
         for m in &b.messages {
             if m.is_mine {
                 redactor.register_self_name(&m.sender_name);
@@ -570,7 +596,7 @@ pub fn render_audit_markdown(
             redactor.register_person(&t.sender_name);
             redactor.register_project_path_only(&t.project_path);
             if !t.conv_title.trim().is_empty() {
-                redactor.register_conversation(&t.cid, &t.conv_type, &t.conv_title);
+                redactor.register_conversation_for_source(&t.source, &t.cid, &t.conv_type, &t.conv_title);
             }
             for tm in &t.messages {
                 if tm.is_mine {
@@ -594,7 +620,7 @@ pub fn render_audit_markdown(
                 redactor.register_person(&log.sender_name);
             }
             if !log.conv_title.trim().is_empty() {
-                redactor.register_conversation(&log.cid, &log.conv_type, &log.conv_title);
+                redactor.register_conversation_for_source(&log.source, &log.cid, &log.conv_type, &log.conv_title);
             }
         }
     }
@@ -711,7 +737,7 @@ pub fn render_audit_markdown(
     if !opts.snapshot_available {
         let _ = writeln!(
             md,
-            "- > ⚠️ 导出时未能读取本机钉钉只读快照，聊天记录仅包含应用内已落库的任务时间线。"
+            "- > ⚠️ 导出时未能读取数据源只读快照，聊天记录仅包含应用内已落库的任务时间线。"
         );
     }
     let _ = writeln!(md);
@@ -778,7 +804,7 @@ pub fn render_audit_markdown(
         );
         let _ = writeln!(md, "| --- | --- | --- | --- | ---: | ---: | ---: | ---: |");
         for (idx, b) in bundles.iter().enumerate() {
-            let conv_name = redactor.conv_label(&b.cid, &b.title);
+            let conv_name = redactor.conv_label_for_source(&b.source, &b.cid, &b.title);
             let conv_kind = if b.conv_type == "single" {
                 "单聊"
             } else {
@@ -819,7 +845,7 @@ pub fn render_audit_markdown(
         }
         let _ = writeln!(md, "---");
         let _ = writeln!(md);
-        let conv_name = redactor.conv_label(&b.cid, &b.title);
+        let conv_name = redactor.conv_label_for_source(&b.source, &b.cid, &b.title);
         let conv_kind = if b.conv_type == "single" {
             "单聊"
         } else {
@@ -842,6 +868,17 @@ pub fn render_audit_markdown(
             conv_kind,
             proj_str
         );
+        if opts.snapshot_available && !b.snapshot_available {
+            let label = if b.platform_label.trim().is_empty() {
+                "数据源"
+            } else {
+                b.platform_label.trim()
+            };
+            let _ = writeln!(
+                md,
+                "- > ⚠️ 导出时未能读取{label}只读快照，本会话聊天记录仅包含应用内已落库的任务时间线。"
+            );
+        }
         if !b.bound_hint.trim().is_empty() {
             let _ = writeln!(
                 md,
@@ -911,7 +948,7 @@ fn render_conversation_timeline(
     let msg_key_set: HashSet<String> = bundle
         .messages
         .iter()
-        .map(|m| format!("{}:{}", m.cid, m.mid))
+        .map(|m| m.msg_ref.display_key())
         .collect();
 
     let todos_by_id: HashMap<&str, &Todo> =
@@ -962,7 +999,7 @@ fn render_conversation_timeline(
     }
 
     enum TimelineItem<'a> {
-        Message(&'a ParsedMessage),
+        Message(&'a ChatMessage),
         OrphanTriage(&'a TriageLogEntry),
         OrphanTodo(&'a Todo),
     }
@@ -1022,7 +1059,7 @@ fn render_conversation_timeline(
     for (ts, _, item) in items {
         if compact {
             if let TimelineItem::Message(m) = item {
-                let msg_key = format!("{}:{}", m.cid, m.mid);
+                let msg_key = m.msg_ref.display_key();
                 let has_attachment = triages_by_anchor.contains_key(&msg_key)
                     || legacy_todos_by_anchor.contains_key(&msg_key);
                 let near_anchor = compact_anchors
@@ -1052,22 +1089,22 @@ fn render_conversation_timeline(
 
         match item {
             TimelineItem::Message(m) => {
-                let msg_key = format!("{}:{}", m.cid, m.mid);
+                let msg_key = m.msg_ref.display_key();
                 let who = redactor.person_label(&m.sender_name, m.is_mine);
                 let mut badges: Vec<String> = Vec::new();
-                if m.mentions_me {
+                if m.mentions.me {
                     badges.push("@我".to_string());
                 }
-                if m.mentions_all {
+                if m.mentions.all {
                     badges.push("@所有人".to_string());
                 }
-                if !m.mentions_me && m.mentions_others {
+                if !m.mentions.me && m.mentions.others {
                     badges.push("@他人".to_string());
                 }
                 if m.sender_is_bot {
                     badges.push("机器人".to_string());
                 }
-                if let Some(qmid) = m.quote_mid {
+                if let Some(qmid) = m.quote_msg_id() {
                     badges.push(format!("引用#{qmid}"));
                 }
                 if !m.images.is_empty() {
@@ -1075,7 +1112,12 @@ fn render_conversation_timeline(
                 }
                 if let Some(ft) = focus_todo {
                     if m.is_mine && m.created_at >= ft.msg_time {
-                        badges.push("任务后你的钉钉实际回复".to_string());
+                        let label = if bundle.platform_label.trim().is_empty() {
+                            "钉钉"
+                        } else {
+                            bundle.platform_label.trim()
+                        };
+                        badges.push(format!("任务后你的{label}实际回复"));
                     }
                 }
                 let badge_str = if badges.is_empty() {
@@ -1743,12 +1785,13 @@ mod tests {
         }];
         let todo = Todo {
             id: "todo-1".into(),
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
             msg_key: "cid_g:10".into(),
-            msg_id: 10,
+            msg_id: "10".into(),
             cid: "cid_g".into(),
             conv_type: "group".into(),
             conv_title: "测试交付群".into(),
-            sender_id: 201,
+            sender_id: "201".into(),
             sender_name: "李四".into(),
             title: "订单导入 500 排查".into(),
             intent: "bug".into(),
@@ -1769,11 +1812,15 @@ mod tests {
             messages: vec![TaskMessage {
                 id: "tm1".into(),
                 task_id: "todo-1".into(),
+                source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
+                cid: "cid_g".into(),
+                msg_id: "10".into(),
                 msg_key: "cid_g:10".into(),
-                sender_id: 201,
+                sender_id: "201".into(),
                 sender_name: "李四".into(),
                 is_mine: false,
                 content: "@我 订单导入报 500".into(),
+                reply_body: "@我 订单导入报 500".into(),
                 images: vec![],
                 msg_time: 1_700_000_010_000,
                 auto_merged: false,
@@ -1790,10 +1837,11 @@ mod tests {
         };
         let triage = TriageLogEntry {
             id: "tl1".into(),
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
             cid: "cid_g".into(),
             conv_type: "group".into(),
             conv_title: "测试交付群".into(),
-            sender_id: 201,
+            sender_id: "201".into(),
             sender_name: "李四".into(),
             msg_keys: vec!["cid_g:10".into()],
             first_msg_time: 1_700_000_010_000,
@@ -1845,47 +1893,56 @@ mod tests {
             created_at: 1_700_000_020_000,
         };
         let messages = vec![
-            ParsedMessage {
-                mid: 10,
-                cid: "cid_g".into(),
-                sender_id: 201,
+            ChatMessage {
+                msg_ref: crate::chat::MsgRef::new(
+                    crate::chat::DEFAULT_DINGTALK_SOURCE_ID,
+                    "cid_g",
+                    "10",
+                ),
+                sender_id: "201".into(),
                 sender_name: "李四".into(),
                 sender_is_bot: false,
                 created_at: 1_700_000_010_000,
-                content_type: 1,
                 text: "@我 订单导入报 500".into(),
+                reply_body: "@我 订单导入报 500".into(),
+                quote: None,
                 images: vec![],
-                mentions_me: true,
-                mentions_all: false,
-                mentions_others: false,
+                mentions: crate::chat::Mentions {
+                    me: true,
+                    all: false,
+                    others: false,
+                },
                 is_mine: false,
                 is_system: false,
-                creator_type: 1,
-                quote_mid: None,
+                merge_bucket: 0,
             },
-            ParsedMessage {
-                mid: 11,
-                cid: "cid_g".into(),
-                sender_id: 100,
+            ChatMessage {
+                msg_ref: crate::chat::MsgRef::new(
+                    crate::chat::DEFAULT_DINGTALK_SOURCE_ID,
+                    "cid_g",
+                    "11",
+                ),
+                sender_id: "100".into(),
                 sender_name: "我".into(),
                 sender_is_bot: false,
                 created_at: 1_700_000_060_000,
-                content_type: 1,
                 text: "我实际发到钉钉的回复：先填 0 绕过".into(),
+                reply_body: "我实际发到钉钉的回复：先填 0 绕过".into(),
+                quote: None,
                 images: vec![],
-                mentions_me: false,
-                mentions_all: false,
-                mentions_others: false,
+                mentions: crate::chat::Mentions::default(),
                 is_mine: true,
                 is_system: false,
-                creator_type: 1,
-                quote_mid: None,
+                merge_bucket: 0,
             },
         ];
 
         let mut runs_map = HashMap::new();
         runs_map.insert("todo-1".to_string(), vec![run]);
         let bundle = AuditConversationBundle {
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
+            platform_label: "钉钉".into(),
+            snapshot_available: true,
             cid: "cid_g".into(),
             conv_type: "group".into(),
             title: "测试交付群".into(),
@@ -1937,12 +1994,13 @@ mod tests {
     fn ignored_coalesced_todo_renders_after_triage_and_tool_trace_escapes_newlines() {
         let todo = Todo {
             id: "todo-ign".into(),
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
             msg_key: "cid_g:20".into(),
-            msg_id: 20,
+            msg_id: "20".into(),
             cid: "cid_g".into(),
             conv_type: "group".into(),
             conv_title: "测试群".into(),
-            sender_id: 201,
+            sender_id: "201".into(),
             sender_name: "王五".into(),
             title: "寒暄（已过滤）".into(),
             intent: "chitchat".into(),
@@ -1978,10 +2036,11 @@ mod tests {
         };
         let triage = TriageLogEntry {
             id: "tl-ign".into(),
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
             cid: "cid_g".into(),
             conv_type: "group".into(),
             conv_title: "测试群".into(),
-            sender_id: 201,
+            sender_id: "201".into(),
             sender_name: "王五".into(),
             msg_keys: vec!["cid_g:20".into(), "cid_g:21".into()],
             first_msg_time: 1_700_000_010_000,
@@ -2005,44 +2064,53 @@ mod tests {
             created_at: 1_700_000_012_000,
         };
         let messages = vec![
-            ParsedMessage {
-                mid: 20,
-                cid: "cid_g".into(),
-                sender_id: 201,
+            ChatMessage {
+                msg_ref: crate::chat::MsgRef::new(
+                    crate::chat::DEFAULT_DINGTALK_SOURCE_ID,
+                    "cid_g",
+                    "20",
+                ),
+                sender_id: "201".into(),
                 sender_name: "王五".into(),
                 sender_is_bot: false,
                 created_at: 1_700_000_010_000,
-                content_type: 1,
                 text: "收到".into(),
+                reply_body: "收到".into(),
+                quote: None,
                 images: vec![],
-                mentions_me: true,
-                mentions_all: false,
-                mentions_others: false,
+                mentions: crate::chat::Mentions {
+                    me: true,
+                    all: false,
+                    others: false,
+                },
                 is_mine: false,
                 is_system: false,
-                creator_type: 1,
-                quote_mid: None,
+                merge_bucket: 0,
             },
-            ParsedMessage {
-                mid: 21,
-                cid: "cid_g".into(),
-                sender_id: 201,
+            ChatMessage {
+                msg_ref: crate::chat::MsgRef::new(
+                    crate::chat::DEFAULT_DINGTALK_SOURCE_ID,
+                    "cid_g",
+                    "21",
+                ),
+                sender_id: "201".into(),
                 sender_name: "王五".into(),
                 sender_is_bot: false,
                 created_at: 1_700_000_011_000,
-                content_type: 1,
                 text: "谢谢".into(),
+                reply_body: "谢谢".into(),
+                quote: None,
                 images: vec![],
-                mentions_me: false,
-                mentions_all: false,
-                mentions_others: false,
+                mentions: crate::chat::Mentions::default(),
                 is_mine: false,
                 is_system: false,
-                creator_type: 1,
-                quote_mid: None,
+                merge_bucket: 0,
             },
         ];
         let bundle = AuditConversationBundle {
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
+            platform_label: "钉钉".into(),
+            snapshot_available: true,
             cid: "cid_g".into(),
             conv_type: "group".into(),
             title: "测试群".into(),
@@ -2096,29 +2164,33 @@ mod tests {
         ));
 
         let idle_bundle = AuditConversationBundle {
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
+            platform_label: "钉钉".into(),
+            snapshot_available: true,
             cid: "cid_idle".into(),
             conv_type: "single".into(),
             title: "纯闲聊同事".into(),
             other_uid: "999".into(),
             bound_project_names: vec![],
             bound_hint: String::new(),
-            messages: vec![ParsedMessage {
-                mid: 1,
-                cid: "cid_idle".into(),
-                sender_id: 999,
+            messages: vec![ChatMessage {
+                msg_ref: crate::chat::MsgRef::new(
+                    crate::chat::DEFAULT_DINGTALK_SOURCE_ID,
+                    "cid_idle",
+                    "1",
+                ),
+                sender_id: "999".into(),
                 sender_name: "纯闲聊同事".into(),
                 sender_is_bot: false,
                 created_at: 1_700_000_010_000,
-                content_type: 1,
                 text: "中午吃啥".into(),
+                reply_body: "中午吃啥".into(),
+                quote: None,
                 images: vec![],
-                mentions_me: false,
-                mentions_all: false,
-                mentions_others: false,
+                mentions: crate::chat::Mentions::default(),
                 is_mine: false,
                 is_system: false,
-                creator_type: 1,
-                quote_mid: None,
+                merge_bucket: 0,
             }],
             todos: vec![],
             triage_logs: vec![],
@@ -2126,6 +2198,9 @@ mod tests {
         };
 
         let active_bundle = AuditConversationBundle {
+            source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
+            platform_label: "钉钉".into(),
+            snapshot_available: true,
             cid: "cid_active".into(),
             conv_type: "single".into(),
             title: "开发同事".into(),
@@ -2133,50 +2208,53 @@ mod tests {
             bound_project_names: vec![],
             bound_hint: String::new(),
             messages: vec![
-                ParsedMessage {
-                    mid: 1,
-                    cid: "cid_active".into(),
-                    sender_id: 201,
+                ChatMessage {
+                    msg_ref: crate::chat::MsgRef::new(
+                        crate::chat::DEFAULT_DINGTALK_SOURCE_ID,
+                        "cid_active",
+                        "1",
+                    ),
+                    sender_id: "201".into(),
                     sender_name: "开发同事".into(),
                     sender_is_bot: false,
-                    created_at: 1_700_000_000_000, // 远早于任务 2 小时
-                    content_type: 1,
+                    created_at: 1_700_000_000_000,
                     text: "早上好无关聊天".into(),
+                    reply_body: "早上好无关聊天".into(),
+                    quote: None,
                     images: vec![],
-                    mentions_me: false,
-                    mentions_all: false,
-                    mentions_others: false,
+                    mentions: crate::chat::Mentions::default(),
                     is_mine: false,
                     is_system: false,
-                    creator_type: 1,
-                    quote_mid: None,
+                    merge_bucket: 0,
                 },
-                ParsedMessage {
-                    mid: 2,
-                    cid: "cid_active".into(),
-                    sender_id: 201,
+                ChatMessage {
+                    msg_ref: crate::chat::MsgRef::new(
+                        crate::chat::DEFAULT_DINGTALK_SOURCE_ID,
+                        "cid_active",
+                        "2",
+                    ),
+                    sender_id: "201".into(),
                     sender_name: "开发同事".into(),
                     sender_is_bot: false,
                     created_at: 1_700_007_200_000,
-                    content_type: 1,
                     text: "接口 500 帮忙排查".into(),
+                    reply_body: "接口 500 帮忙排查".into(),
+                    quote: None,
                     images: vec![],
-                    mentions_me: false,
-                    mentions_all: false,
-                    mentions_others: false,
+                    mentions: crate::chat::Mentions::default(),
                     is_mine: false,
                     is_system: false,
-                    creator_type: 1,
-                    quote_mid: None,
+                    merge_bucket: 0,
                 },
             ],
             todos: vec![],
             triage_logs: vec![TriageLogEntry {
                 id: "tl1".into(),
+                source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.into(),
                 cid: "cid_active".into(),
                 conv_type: "single".into(),
                 conv_title: "开发同事".into(),
-                sender_id: 201,
+                sender_id: "201".into(),
                 sender_name: "开发同事".into(),
                 msg_keys: vec!["cid_active:2".into()],
                 first_msg_time: 1_700_007_200_000,

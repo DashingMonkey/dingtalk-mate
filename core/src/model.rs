@@ -1,9 +1,19 @@
 use serde::{Deserialize, Serialize};
 
+use crate::chat::{DEFAULT_DINGTALK_SOURCE_ID, SourceConfig};
+
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
 pub const ACCENTS: [&str; 4] = ["jade", "amber", "slate", "rose"];
 pub const THINKING_MODES: [&str; 6] = ["default", "disabled", "enabled", "low", "medium", "high"];
 pub const INTENTS: [&str; 6] = ["bug", "field", "feasibility", "sql", "general", "chitchat"];
+
+pub fn default_source_id() -> String {
+    DEFAULT_DINGTALK_SOURCE_ID.to_string()
+}
+
+fn default_platform() -> String {
+    "dingtalk".to_string()
+}
 
 /// 应用设置（对应 `settings` 表里的 JSON）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -13,11 +23,16 @@ pub struct Settings {
     pub theme: String,
     /// jade | amber | slate | rose
     pub accent: String,
-    /// 空 = 自动发现钉钉账号目录
+    /// 兼容旧前端顶层字段：空 = 自动发现钉钉账号目录（自动与 `sources[dingtalk:main]` 双向同步）
+    #[serde(default)]
     pub dingtalk_dir: String,
-    /// 空 = 自动从日志解析真实 UID
+    /// 兼容旧前端顶层字段：空 = 自动从日志解析真实 UID（自动与 `sources[dingtalk:main]` 双向同步）
+    #[serde(default)]
     pub uid: String,
     pub poll_interval_secs: u64,
+    /// 多数据源实例配置列表（默认包含 `dingtalk:main`）
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
     /// 未命中群/人关联项目时，允许 AI 看到全量项目库做兜底路由
     #[serde(default = "default_true")]
     pub fallback_all_projects: bool,
@@ -47,6 +62,7 @@ impl Default for Settings {
             dingtalk_dir: String::new(),
             uid: String::new(),
             poll_interval_secs: 5,
+            sources: vec![SourceConfig::default_dingtalk("", "", 5)],
             fallback_all_projects: true,
             auto_merge_followups: true,
             filter_chitchat: true,
@@ -57,7 +73,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// 收敛取值，避免前端/配置文件写入越界值。
+    /// 收敛取值，并将兼容顶层字段 `dingtalk_dir`/`uid`/`poll_interval_secs` 同步到默认钉钉源配置。
     pub fn sanitized(mut self) -> Self {
         if !THEMES.contains(&self.theme.as_str()) {
             self.theme = "system".into();
@@ -68,6 +84,41 @@ impl Settings {
         self.poll_interval_secs = self.poll_interval_secs.clamp(3, 120);
         self.dingtalk_dir = self.dingtalk_dir.trim().to_string();
         self.uid = self.uid.trim().to_string();
+        if self.sources.is_empty() {
+            self.sources.push(SourceConfig::default_dingtalk(
+                &self.dingtalk_dir,
+                &self.uid,
+                self.poll_interval_secs,
+            ));
+        } else {
+            for src in &mut self.sources {
+                src.id = src.id.trim().to_string();
+                src.platform = src.platform.trim().to_lowercase();
+                src.poll_interval_secs = src.poll_interval_secs.clamp(3, 120);
+            }
+            if let Some(dt) = self
+                .sources
+                .iter_mut()
+                .find(|s| s.id == DEFAULT_DINGTALK_SOURCE_ID)
+            {
+                let opt_dir = dt.option_str("dir");
+                let opt_uid = dt.option_str("uid");
+                if self.dingtalk_dir.is_empty() && !opt_dir.is_empty() {
+                    self.dingtalk_dir = opt_dir;
+                }
+                if self.uid.is_empty() && !opt_uid.is_empty() {
+                    self.uid = opt_uid;
+                }
+                dt.poll_interval_secs = self.poll_interval_secs;
+                if !dt.options.is_object() {
+                    dt.options = serde_json::json!({});
+                }
+                if let Some(obj) = dt.options.as_object_mut() {
+                    obj.insert("dir".into(), serde_json::Value::String(self.dingtalk_dir.clone()));
+                    obj.insert("uid".into(), serde_json::Value::String(self.uid.clone()));
+                }
+            }
+        }
         self
     }
 }
@@ -316,6 +367,9 @@ pub struct ProjectInput {
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
     pub id: String,
+    /// 所属数据源实例 ID（如 `dingtalk:main`、`wechat:default`）
+    #[serde(default = "default_source_id")]
+    pub source: String,
     /// group | direct
     pub kind: String,
     /// 会话 cid 或对方 uid
@@ -339,6 +393,9 @@ pub struct Binding {
 pub struct BindingInput {
     #[serde(default)]
     pub id: Option<String>,
+    /// 更新已有绑定时若省略或留空，保留原记录的 `source`；新建时若省略，默认 `dingtalk:main`。
+    #[serde(default)]
+    pub source: Option<String>,
     pub kind: String,
     pub target_id: String,
     pub target_name: String,
@@ -353,6 +410,8 @@ pub struct BindingInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationInfo {
+    #[serde(default = "default_source_id")]
+    pub source: String,
     pub cid: String,
     #[serde(rename = "type")]
     pub conv_type: String,
@@ -362,22 +421,41 @@ pub struct ConversationInfo {
     pub last_modify: i64,
 }
 
-/// 归属在某个任务时间线下的单条钉钉消息。
+/// 归属在某个任务时间线下的单条聊天消息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskMessage {
     pub id: String,
     pub task_id: String,
+    #[serde(default = "default_source_id")]
+    pub source: String,
+    #[serde(default)]
+    pub cid: String,
+    #[serde(default)]
+    pub msg_id: String,
     pub msg_key: String,
-    pub sender_id: i64,
+    pub sender_id: String,
     pub sender_name: String,
     pub is_mine: bool,
     pub content: String,
+    /// 适配器归一化后的实际回复正文（剥离平台引用前缀，供实时接管判定等规则复用）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply_body: String,
     /// 该条消息附带的本地图片绝对路径（供多模态模型读取）
     #[serde(default)]
     pub images: Vec<String>,
     pub msg_time: i64,
     pub auto_merged: bool,
+}
+
+impl TaskMessage {
+    pub fn effective_reply_body(&self) -> &str {
+        if !self.reply_body.trim().is_empty() {
+            self.reply_body.trim()
+        } else {
+            self.content.trim()
+        }
+    }
 }
 
 /// 单次或累计的模型 Token 用量（参考 Collate NormalizedUsage 结构，统一兼容多厂商字段）。
@@ -541,12 +619,14 @@ pub struct ToolTraceEntry {
 #[serde(rename_all = "camelCase")]
 pub struct Todo {
     pub id: String,
+    #[serde(default = "default_source_id")]
+    pub source: String,
     pub msg_key: String,
-    pub msg_id: i64,
+    pub msg_id: String,
     pub cid: String,
     pub conv_type: String,
     pub conv_title: String,
-    pub sender_id: i64,
+    pub sender_id: String,
     pub sender_name: String,
     /// AI 归纳的任务标题
     pub title: String,
@@ -599,12 +679,13 @@ pub struct Todo {
 /// 新建待办的内部入参。
 #[derive(Debug, Clone)]
 pub struct NewTodo {
+    pub source: String,
     pub msg_key: String,
-    pub msg_id: i64,
+    pub msg_id: String,
     pub cid: String,
     pub conv_type: String,
     pub conv_title: String,
-    pub sender_id: i64,
+    pub sender_id: String,
     pub sender_name: String,
     pub title: String,
     pub intent: String,
@@ -623,9 +704,13 @@ pub struct NewTodo {
     pub usage_model: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceStatus {
+    #[serde(default = "default_source_id")]
+    pub source_id: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub configured: bool,
     pub dir: Option<String>,
     pub version: Option<String>,
@@ -646,6 +731,30 @@ pub struct SourceStatus {
     pub fingerprint: Option<String>,
 }
 
+impl Default for SourceStatus {
+    fn default() -> Self {
+        Self {
+            source_id: default_source_id(),
+            platform: default_platform(),
+            configured: false,
+            dir: None,
+            version: None,
+            uid: None,
+            ok: false,
+            error: None,
+            paused: false,
+            pause_reason: None,
+            last_sync_at: None,
+            last_sync_error: None,
+            conversation_count: 0,
+            message_count: 0,
+            latest_message_at: None,
+            cursor_ms: None,
+            fingerprint: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
@@ -654,7 +763,11 @@ pub struct Bootstrap {
     pub bindings: Vec<Binding>,
     pub todos: Vec<Todo>,
     pub conversations: Vec<ConversationInfo>,
+    /// 兼容旧前端：主活跃数据源状态
     pub source: SourceStatus,
+    /// 多数据源完整状态列表
+    #[serde(default)]
+    pub sources: Vec<SourceStatus>,
     pub model: ModelInfo,
     pub cursor_ms: Option<i64>,
     pub app_version: String,
@@ -677,10 +790,12 @@ pub const AUDIT_RETENTION_MS: i64 = AUDIT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 #[serde(rename_all = "camelCase")]
 pub struct TriageLogEntry {
     pub id: String,
+    #[serde(default = "default_source_id")]
+    pub source: String,
     pub cid: String,
     pub conv_type: String,
     pub conv_title: String,
-    pub sender_id: i64,
+    pub sender_id: String,
     pub sender_name: String,
     #[serde(default)]
     pub msg_keys: Vec<String>,
@@ -690,7 +805,7 @@ pub struct TriageLogEntry {
     pub image_count: i64,
     pub mentions_me: bool,
     pub mentions_all: bool,
-    pub quote_mid: Option<i64>,
+    pub quote_mid: Option<String>,
     pub trigger: String,
     pub is_outbound_reply: bool,
     /// fast_path | rule_filter | ai_triage | heuristic_fallback
@@ -744,6 +859,8 @@ pub struct DetectionRunEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditConversationSummary {
+    #[serde(default = "default_source_id")]
+    pub source: String,
     pub cid: String,
     #[serde(rename = "type")]
     pub conv_type: String,
@@ -758,11 +875,22 @@ pub struct AuditConversationSummary {
     pub bound_project_names: Vec<String>,
 }
 
+/// 批量导出按数据源精确指定的会话目标（多数据源同名 cid 时避免串台）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditExportTarget {
+    pub source: String,
+    pub cid: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditExportInput {
     #[serde(default)]
     pub cids: Vec<String>,
+    /// 可选精确 `(source, cid)` 列表；非空时优先于旧 `cids` 字段，完全消除多源同名 `cid` 串台。
+    #[serde(default)]
+    pub targets: Vec<AuditExportTarget>,
     #[serde(default = "default_audit_days")]
     pub days: u32,
     #[serde(default = "default_true")]

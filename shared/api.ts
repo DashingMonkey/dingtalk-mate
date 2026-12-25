@@ -117,7 +117,7 @@ export interface TaskMessage {
   id: string;
   taskId: string;
   msgKey: string;
-  senderId: number;
+  senderId: string | number;
   senderName: string;
   isMine: boolean;
   content: string;
@@ -145,11 +145,11 @@ export interface ToolTraceEntry {
 export interface Todo {
   id: string;
   msgKey: string;
-  msgId: number;
+  msgId: string | number;
   cid: string;
   convType: ConversationType;
   convTitle: string;
-  senderId: number;
+  senderId: string | number;
   senderName: string;
   title: string;
   intent: TaskIntent;

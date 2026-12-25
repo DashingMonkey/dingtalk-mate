@@ -11,13 +11,13 @@ use std::{
 use rusqlite::{Connection, OpenFlags, params, types::ValueRef};
 use serde_json::Value;
 
+use super::crypto::{self, append_suffix};
 use crate::{
-    dingtalk::crypto::{self, append_suffix},
     error::{CoreError, Result},
     model::ConversationInfo,
 };
 
-pub const MAX_MESSAGES_PER_SCAN: usize = 1000;
+pub use crate::pipeline::MAX_MESSAGES_PER_SCAN;
 
 pub struct SnapshotInfo {
     pub path: PathBuf,
@@ -666,7 +666,7 @@ fn extract_quote_mid(content_type: i64, content: &Value, att_raw: &str) -> Optio
 /// 仅检查回复正文（剥离钉钉 1200 引用块）里是否明确 `@了其他中文同事`，
 /// 避免把 Java 注解（`@Override`）或邮箱（`a@b.com`）误判为 @他人。
 fn reply_body_mentions_other_person(text: &str, self_names: &[String]) -> bool {
-    let body = crate::ingest::extract_reply_body(text);
+    let (_, body) = super::split_quote_and_reply(text);
     let chars: Vec<char> = body.chars().collect();
     let len = chars.len();
     let mut i = 0;
@@ -972,6 +972,7 @@ impl Snapshot {
                 c.other_uid.parse::<i64>().ok() != Some(self.my_uid)
             })
             .map(|c| ConversationInfo {
+                source: crate::chat::DEFAULT_DINGTALK_SOURCE_ID.to_string(),
                 cid: c.cid.clone(),
                 conv_type: c.conv_type.clone(),
                 title: c.title.clone(),
