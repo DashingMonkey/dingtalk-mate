@@ -415,12 +415,20 @@ export function Inbox() {
                   }}
                 >
                   {analyzing && (
-                    <span className="task-card-glow" aria-hidden="true">
-                      <span className="task-card-glow-beam" />
-                      <span className="task-card-glow-inner">
-                        <span className="task-card-sheen" />
+                    <>
+                      <span className="task-card-glow-aura" aria-hidden="true">
+                        <span className="task-card-glow-rotor" />
                       </span>
-                    </span>
+                      <span className="task-card-glow" aria-hidden="true">
+                        <span className="task-card-glow-rotor" />
+                        <span className="task-card-glow-inner">
+                          <span className="task-card-glow-bleed">
+                            <span className="task-card-glow-rotor" />
+                            <span className="task-card-glow-bleed-hole" />
+                          </span>
+                        </span>
+                      </span>
+                    </>
                   )}
 
                   <div className="task-card-top">
@@ -437,6 +445,17 @@ export function Inbox() {
 
                   <div className="task-card-title">{todo.title || todo.content}</div>
                   <div className="task-card-excerpt">{todo.content}</div>
+
+                  {analyzing && (
+                    <div className="task-card-ai-shimmer">
+                      <span className="task-card-ai-dot" aria-hidden="true" />
+                      <span className="task-card-ai-text">
+                        {todo.toolTrace.length > 0
+                          ? `AI 正在检索分析中（已调用 ${todo.toolTrace.length} 次工具）…`
+                          : 'AI 正在分析上下文与检索项目资料…'}
+                      </span>
+                    </div>
+                  )}
 
                   {linkedProjects.length > 0 && (
                     <div className="tag-row">
