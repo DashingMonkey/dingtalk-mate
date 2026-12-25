@@ -8,6 +8,7 @@ use std::{
     sync::OnceLock,
 };
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use chrono::{Local, TimeZone};
 use regex::Regex;
 
@@ -60,18 +61,19 @@ pub struct RenderAuditOptions<'a> {
 }
 
 /// 确定性本地脱敏器：在同一份导出文档内保持人名、群名、路径的稳定匿名映射。
+/// 管线顺序：项目路径（Aho-Corasick 忽略大小写）→ 凭据与 PII 正则脱敏 → 人名/群名/项目名（Aho-Corasick，跳过 `<...>` 占位符），
+/// 杜绝用户名/项目名先替换导致邮箱/密钥/连接串正则失效的漏脱敏问题，并保证 O(N) 性能。
 pub struct Redactor {
     enabled: bool,
     redact_projects: bool,
+    self_name_set: HashSet<String>,
+    protected_project_names: HashSet<String>,
     person_map: HashMap<String, String>,
     conv_map: HashMap<String, String>,
     project_name_map: HashMap<String, String>,
     project_path_map: HashMap<String, String>,
-    /// 按原文本长度倒序 + 字典序稳定排列，避免短名字把长名字截断替换且保证确定性。
-    replacements: Vec<(String, String)>,
-    replacement_map: HashMap<String, String>,
-    /// 单遍多模式正则：绝不对已替换出的占位符做二次扫描。
-    replacement_re: Option<Regex>,
+    path_ac: Option<(AhoCorasick, Vec<String>)>,
+    entity_ac: Option<(AhoCorasick, Vec<String>)>,
     person_seq: usize,
     group_seq: usize,
     project_seq: usize,
@@ -82,17 +84,60 @@ impl Redactor {
         Self {
             enabled,
             redact_projects,
+            self_name_set: HashSet::new(),
+            protected_project_names: HashSet::new(),
             person_map: HashMap::new(),
             conv_map: HashMap::new(),
             project_name_map: HashMap::new(),
             project_path_map: HashMap::new(),
-            replacements: Vec::new(),
-            replacement_map: HashMap::new(),
-            replacement_re: None,
+            path_ac: None,
+            entity_ac: None,
             person_seq: 0,
             group_seq: 0,
             project_seq: 0,
         }
+    }
+
+    pub fn register_project_path_only(&mut self, raw_path: &str) {
+        if !self.enabled {
+            return;
+        }
+        let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
+        if trimmed.chars().count() < 3 {
+            return;
+        }
+        let slash = trimmed.replace('\\', "/");
+        if self.project_path_map.contains_key(&slash) {
+            return;
+        }
+        self.project_seq += 1;
+        let path_alias = format!("<PROJECT_{}>", self.project_seq);
+        let backslash = trimmed.replace('/', "\\");
+        self.project_path_map
+            .insert(trimmed.to_string(), path_alias.clone());
+        self.project_path_map.insert(slash, path_alias.clone());
+        self.project_path_map.insert(backslash, path_alias);
+    }
+
+    pub fn register_historical_project_name(&mut self, raw_name: &str) {
+        if !self.enabled {
+            return;
+        }
+        let pname = raw_name.trim();
+        if pname.chars().count() < 2 {
+            return;
+        }
+        if !self.redact_projects {
+            self.protected_project_names
+                .insert(pname.to_ascii_lowercase());
+            return;
+        }
+        if self.project_name_map.contains_key(pname) {
+            return;
+        }
+        self.project_seq += 1;
+        let name_alias = format!("项目_{:02}", self.project_seq);
+        self.project_name_map.insert(pname.to_string(), name_alias);
     }
 
     pub fn register_projects(&mut self, projects: &[Project]) {
@@ -103,8 +148,8 @@ impl Redactor {
             self.project_seq += 1;
             let idx = self.project_seq;
             let path_alias = format!("<PROJECT_{idx}>");
-            let trimmed_path = p.path.trim();
-            if !trimmed_path.is_empty() {
+            let trimmed_path = p.path.trim().trim_end_matches(['/', '\\']);
+            if trimmed_path.chars().count() >= 3 {
                 self.project_path_map
                     .insert(trimmed_path.to_string(), path_alias.clone());
                 let slash = trimmed_path.replace('\\', "/");
@@ -112,9 +157,9 @@ impl Redactor {
                 self.project_path_map.insert(slash, path_alias.clone());
                 self.project_path_map.insert(backslash, path_alias);
             }
+            let pname = p.name.trim();
             if self.redact_projects {
                 let name_alias = format!("项目_{idx:02}");
-                let pname = p.name.trim();
                 if pname.chars().count() >= 2 {
                     self.project_name_map
                         .insert(pname.to_string(), name_alias.clone());
@@ -127,6 +172,9 @@ impl Redactor {
                             .or_insert_with(|| name_alias.clone());
                     }
                 }
+            } else if pname.chars().count() >= 2 {
+                self.protected_project_names
+                    .insert(pname.to_ascii_lowercase());
             }
         }
     }
@@ -140,10 +188,11 @@ impl Redactor {
         if name.is_empty() || name == "我" || name == "对方" || name == "系统" {
             return;
         }
+        self.self_name_set.insert(name.to_ascii_lowercase());
         self.person_map.insert(name.to_string(), "我".to_string());
     }
 
-    /// 将同一参与者的多个名称（实名、昵称、群昵称）绑定到同一个匿名代号。
+    /// 将同一参与者的多个名称（实名、昵称、群昵称）绑定到同一个匿名代号（绝不与本人名称碰撞覆盖）。
     pub fn register_person_aliases(&mut self, raw_names: &[String]) {
         if !self.enabled {
             return;
@@ -151,14 +200,20 @@ impl Redactor {
         let cleaned: Vec<&str> = raw_names
             .iter()
             .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && *s != "我" && *s != "对方" && *s != "系统")
+            .filter(|s| {
+                !s.is_empty()
+                    && *s != "我"
+                    && *s != "对方"
+                    && *s != "系统"
+                    && !self.self_name_set.contains(&s.to_ascii_lowercase())
+            })
             .collect();
         if cleaned.is_empty() {
             return;
         }
         let existing = cleaned
             .iter()
-            .find_map(|name| self.person_map.get(*name).cloned());
+            .find_map(|name| self.person_map.get(*name).filter(|v| v.as_str() != "我").cloned());
         let alias = match existing {
             Some(a) => a,
             None => {
@@ -197,8 +252,20 @@ impl Redactor {
                 clean_title.to_string()
             };
         }
-        if let Some(existing) = self.conv_map.get(cid) {
-            return existing.clone();
+        if let Some(existing) = self.conv_map.get(cid).cloned() {
+            // 历史改名群聊：补充注册旧群名映射到同一代号
+            if !clean_title.is_empty()
+                && clean_title != cid
+                && conv_type != "single"
+                && !self
+                    .protected_project_names
+                    .contains(&clean_title.to_ascii_lowercase())
+            {
+                self.conv_map
+                    .entry(clean_title.to_string())
+                    .or_insert_with(|| existing.clone());
+            }
+            return existing;
         }
         let alias = if conv_type == "single" {
             let person = if !clean_title.is_empty() && clean_title != cid {
@@ -213,58 +280,82 @@ impl Redactor {
             format!("群聊_{:02}", self.group_seq)
         };
         self.conv_map.insert(cid.to_string(), alias.clone());
-        if !clean_title.is_empty() && clean_title != cid && conv_type != "single" {
+        if !clean_title.is_empty()
+            && clean_title != cid
+            && conv_type != "single"
+            && !self
+                .protected_project_names
+                .contains(&clean_title.to_ascii_lowercase())
+        {
             self.conv_map.insert(clean_title.to_string(), alias.clone());
         }
         alias
     }
 
-    pub fn finalize(&mut self) {
-        if !self.enabled {
-            return;
+    fn build_ac(pairs: HashMap<String, String>) -> Option<(AhoCorasick, Vec<String>)> {
+        let mut dedup: HashMap<String, (String, String)> = HashMap::new();
+        for (k, v) in pairs {
+            let key_lower = k.to_ascii_lowercase();
+            dedup
+                .entry(key_lower)
+                .and_modify(|existing| {
+                    if k < existing.0 {
+                        *existing = (k.clone(), v.clone());
+                    }
+                })
+                .or_insert((k, v));
         }
-        let mut pairs: HashMap<String, String> = HashMap::new();
-        for (k, v) in &self.project_path_map {
-            if k.chars().count() >= 3 {
-                pairs.insert(k.clone(), v.clone());
-            }
+        let mut list: Vec<(String, String)> = dedup.into_values().collect();
+        if list.is_empty() {
+            return None;
         }
-        for (k, v) in &self.project_name_map {
-            if k.chars().count() >= 2 {
-                pairs.insert(k.clone(), v.clone());
-            }
-        }
-        for (k, v) in &self.conv_map {
-            if k.chars().count() >= 2 {
-                pairs.insert(k.clone(), v.clone());
-            }
-        }
-        for (k, v) in &self.person_map {
-            if k.chars().count() >= 2 {
-                pairs.insert(k.clone(), v.clone());
-            }
-        }
-        let mut list: Vec<(String, String)> = pairs.into_iter().collect();
         list.sort_by(|a, b| {
             b.0.chars()
                 .count()
                 .cmp(&a.0.chars().count())
                 .then_with(|| a.0.cmp(&b.0))
         });
-        let replacement_map: HashMap<String, String> = list.iter().cloned().collect();
-        let replacement_re = if list.is_empty() {
-            None
-        } else {
-            let pattern = list
-                .iter()
-                .map(|(k, _)| regex::escape(k))
-                .collect::<Vec<_>>()
-                .join("|");
-            Regex::new(&pattern).ok()
-        };
-        self.replacements = list;
-        self.replacement_map = replacement_map;
-        self.replacement_re = replacement_re;
+        let ac = AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(list.iter().map(|(k, _)| k.as_str()))
+            .ok()?;
+        let values: Vec<String> = list.into_iter().map(|(_, v)| v).collect();
+        Some((ac, values))
+    }
+
+    pub fn finalize(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let mut path_pairs: HashMap<String, String> = HashMap::new();
+        for (k, v) in &self.project_path_map {
+            if k.chars().count() >= 3 {
+                path_pairs.insert(k.clone(), v.clone());
+            }
+        }
+        let mut entity_pairs: HashMap<String, String> = HashMap::new();
+        for (k, v) in &self.project_name_map {
+            if k.chars().count() >= 2 {
+                entity_pairs.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &self.conv_map {
+            if k.chars().count() >= 2
+                && !self
+                    .protected_project_names
+                    .contains(&k.to_ascii_lowercase())
+            {
+                entity_pairs.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &self.person_map {
+            if k.chars().count() >= 2 {
+                entity_pairs.insert(k.clone(), v.clone());
+            }
+        }
+        self.path_ac = Self::build_ac(path_pairs);
+        self.entity_ac = Self::build_ac(entity_pairs);
     }
 
     pub fn person_label(&self, raw_name: &str, is_mine: bool) -> String {
@@ -309,45 +400,48 @@ impl Redactor {
             .unwrap_or_else(|| self.text(name))
     }
 
+    fn apply_ac(input: &str, ac: &AhoCorasick, values: &[String], skip_placeholders: bool) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut last = 0usize;
+        for m in ac.find_iter(input) {
+            if skip_placeholders {
+                // 若命中位置落在 `<SECRET>` / `<PROJECT_1>` 等脱敏占位符内部，则跳过避免二次破坏
+                let before = &input[..m.start()];
+                let after = &input[m.end()..];
+                let inside_placeholder = before
+                    .rfind('<')
+                    .is_some_and(|lt| !before[lt..].contains('>'))
+                    && after
+                        .find('>')
+                        .is_some_and(|gt| !after[..gt].contains('<'));
+                if inside_placeholder {
+                    continue;
+                }
+            }
+            out.push_str(&input[last..m.start()]);
+            out.push_str(&values[m.pattern().as_usize()]);
+            last = m.end();
+        }
+        out.push_str(&input[last..]);
+        out
+    }
+
     pub fn text(&self, raw: &str) -> String {
         if !self.enabled || raw.is_empty() {
             return raw.to_string();
         }
-        let replaced = if let Some(re) = &self.replacement_re {
-            re.replace_all(raw, |caps: &regex::Captures<'_>| {
-                let m = &caps[0];
-                self.replacement_map
-                    .get(m)
-                    .map(String::as_str)
-                    .unwrap_or(m)
-                    .to_string()
-            })
-            .into_owned()
-        } else if !self.replacements.is_empty() {
-            // 兜底：若词表过大导致正则超限，使用单遍最长前缀扫描，同样不做二次替换
-            let mut out = String::with_capacity(raw.len());
-            let mut idx = 0usize;
-            while idx < raw.len() {
-                let rest = &raw[idx..];
-                if let Some((from, to)) = self
-                    .replacements
-                    .iter()
-                    .find(|(from, _)| rest.starts_with(from.as_str()))
-                {
-                    out.push_str(to);
-                    idx += from.len();
-                } else if let Some(ch) = rest.chars().next() {
-                    out.push(ch);
-                    idx += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            out
-        } else {
-            raw.to_string()
+        // 1) 先替换项目绝对路径（防止项目路径先被 HOME_RE 截断）
+        let step1 = match &self.path_ac {
+            Some((ac, vals)) => Self::apply_ac(raw, ac, vals, false),
+            None => raw.to_string(),
         };
-        scrub_secrets_and_pii(&replaced)
+        // 2) 再做凭据与 PII 正则脱敏（在人名/项目名替换之前执行，防止 `alice@corp.com` / `sk-zhangsan...` 破坏正则）
+        let step2 = scrub_secrets_and_pii(&step1);
+        // 3) 最后做人名/群名/项目名词表替换，自动跳过 `<...>` 占位符
+        match &self.entity_ac {
+            Some((ac, vals)) => Self::apply_ac(&step2, ac, vals, true),
+            None => step2,
+        }
     }
 }
 
@@ -363,47 +457,88 @@ fn alpha_code(mut n: usize) -> String {
 }
 
 fn scrub_secrets_and_pii(input: &str) -> String {
+    static PEM_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
     static KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
     static CONN_URL_RE: OnceLock<Regex> = OnceLock::new();
+    static HTTP_CRED_RE: OnceLock<Regex> = OnceLock::new();
     static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
     static PHONE_RE: OnceLock<Regex> = OnceLock::new();
+    static ID_CARD_RE: OnceLock<Regex> = OnceLock::new();
     static HOME_RE: OnceLock<Regex> = OnceLock::new();
 
-    let token_re = TOKEN_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[a-z0-9-]{12,}|Bearer\s+[A-Za-z0-9._-]{16,})").unwrap()
+    let pem_re = PEM_RE.get_or_init(|| {
+        Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap()
     });
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:",
+            r"sk-[a-z0-9_-]{12,}",
+            r"|gh[pousr]_[a-z0-9]{20,}",
+            r"|AKIA[0-9A-Z]{16}",
+            r"|LTAI[0-9A-Za-z]{12,}",
+            r"|xox[baprs]-[a-z0-9-]{12,}",
+            r"|Bearer\s+[A-Za-z0-9._+/=-]{16,}",
+            r"|Basic\s+[A-Za-z0-9+/=]{12,}",
+            r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+            r")"
+        ))
+        .unwrap()
+    });
+    // 支持普通 KV 及 JSON/YAML/JS 引号键：`{"password": "xxx"}`、`'api_key': 'xxx'`、`x-api-key: xxx`
     let kv_re = KV_SECRET_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(password|passwd|pwd|secret|api_?key|access_?token|app_?secret|token)(\s*[:=]\s*["']?)([^\s"',;}{]{6,})(["']?)"#).unwrap()
+        Regex::new(r#"(?i)\b(password|passwd|pwd|secret|api[-_]?key|x-api-key|access[-_]?token|refresh[-_]?token|auth[-_]?token|app[-_]?secret|client[-_]?secret|private[-_]?key|secret[-_]?key|token)(["']?\s*[:=]\s*["']?)([^\s"',;}{]{6,})(["']?)"#).unwrap()
     });
     let conn_re = CONN_URL_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:mysql|postgres(?:ql)?|mongodb(?:\+srv)?|redis|amqp|jdbc:[a-z0-9]+)://[^\s"'<>`]+"#).unwrap()
+        Regex::new(r#"(?i)\b(?:mysql|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver|jdbc:[a-z0-9:]+)://[^\s"'<>`]+"#).unwrap()
+    });
+    let http_cred_re = HTTP_CRED_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bhttps?://[^/\s:@"'<>`]+:[^@\s"'<>`]+@[^\s"'<>`]+"#).unwrap()
     });
     let email_re = EMAIL_RE
         .get_or_init(|| Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap());
-    let phone_re =
-        PHONE_RE.get_or_init(|| Regex::new(r"(^|[^\d])(1[3-9]\d{9})([^\d]|$)").unwrap());
+    let phone_re = PHONE_RE.get_or_init(|| {
+        Regex::new(r"(^|[^\d])(1[3-9]\d[-\s]?\d{4}[-\s]?\d{4})([^\d]|$)").unwrap()
+    });
+    let id_card_re = ID_CARD_RE.get_or_init(|| {
+        Regex::new(r"(^|[^\d])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])([^\dA-Za-z]|$)").unwrap()
+    });
     let home_re = HOME_RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:/Users/[^/\s"'`]+|/home/[^/\s"'`]+|[A-Z]:[/\\]Users[/\\][^/\\\s"'`]+)"#)
+        Regex::new(r#"(?i)(?:/Users/[^/\s"'`()\[\]{},;，。；：、）\]]+|/home/[^/\s"'`()\[\]{},;，。；：、）\]]+|[A-Z]:[/\\]Users[/\\][^/\\\s"'`()\[\]{},;，。；：、）\]]+)"#)
             .unwrap()
     });
 
-    let s = token_re.replace_all(input, "<SECRET>");
+    let s = pem_re.replace_all(input, "<PRIVATE_KEY>");
+    let s = token_re.replace_all(&s, "<SECRET>");
     let s = kv_re.replace_all(&s, "$1$2<SECRET>$4");
     let s = conn_re.replace_all(&s, "<CONN_URL>");
+    let s = http_cred_re.replace_all(&s, "<CONN_URL>");
     let s = email_re.replace_all(&s, "<EMAIL>");
-    // 相邻手机号（如 138...,139...）会共享中间分隔符，循环替换直至不再命中
-    let mut phone_cleaned = s.into_owned();
-    loop {
-        let next = phone_re
-            .replace_all(&phone_cleaned, "${1}<PHONE>${3}")
-            .into_owned();
-        if next == phone_cleaned {
-            break;
+
+    let mut cleaned = s.into_owned();
+    if cleaned.as_bytes().contains(&b'1') {
+        loop {
+            let next = phone_re
+                .replace_all(&cleaned, "${1}<PHONE>${3}")
+                .into_owned();
+            if next == cleaned {
+                break;
+            }
+            cleaned = next;
         }
-        phone_cleaned = next;
     }
-    let s = home_re.replace_all(&phone_cleaned, "<HOME>");
+    if cleaned.bytes().any(|b| b.is_ascii_digit()) {
+        loop {
+            let next = id_card_re
+                .replace_all(&cleaned, "${1}<ID_CARD>${3}")
+                .into_owned();
+            if next == cleaned {
+                break;
+            }
+            cleaned = next;
+        }
+    }
+    let s = home_re.replace_all(&cleaned, "<HOME>");
     s.into_owned()
 }
 
@@ -433,6 +568,10 @@ pub fn render_audit_markdown(
         }
         for t in &b.todos {
             redactor.register_person(&t.sender_name);
+            redactor.register_project_path_only(&t.project_path);
+            if !t.conv_title.trim().is_empty() {
+                redactor.register_conversation(&t.cid, &t.conv_type, &t.conv_title);
+            }
             for tm in &t.messages {
                 if tm.is_mine {
                     redactor.register_self_name(&tm.sender_name);
@@ -441,8 +580,22 @@ pub fn render_audit_markdown(
                 }
             }
         }
+        for runs in b.detection_runs.values() {
+            for r in runs {
+                for pname in &r.project_names {
+                    redactor.register_historical_project_name(pname);
+                }
+            }
+        }
         for log in &b.triage_logs {
-            redactor.register_person(&log.sender_name);
+            if log.trigger == "mine" {
+                redactor.register_self_name(&log.sender_name);
+            } else {
+                redactor.register_person(&log.sender_name);
+            }
+            if !log.conv_title.trim().is_empty() {
+                redactor.register_conversation(&log.cid, &log.conv_type, &log.conv_title);
+            }
         }
     }
     redactor.finalize();
@@ -690,7 +843,11 @@ pub fn render_audit_markdown(
             proj_str
         );
         if !b.bound_hint.trim().is_empty() {
-            let _ = writeln!(md, "- 会话补充说明：{}", redactor.text(b.bound_hint.trim()));
+            let _ = writeln!(
+                md,
+                "- 会话补充说明：{}",
+                single_line(&redactor.text(b.bound_hint.trim()))
+            );
         }
         let _ = writeln!(md);
 
@@ -833,11 +990,19 @@ fn render_conversation_timeline(
         let mut pts = Vec::new();
         for t in &bundle.todos {
             pts.push(t.msg_time);
+            if let Some(copied_at) = t.copied_at {
+                pts.push(copied_at);
+            }
             if let Some(done_at) = t.completed_at {
                 pts.push(done_at);
             }
             for tm in &t.messages {
                 pts.push(tm.msg_time);
+            }
+            if let Some(runs) = bundle.detection_runs.get(&t.id) {
+                for r in runs {
+                    pts.push(r.created_at);
+                }
             }
         }
         for l in &bundle.triage_logs {
@@ -967,7 +1132,7 @@ fn render_conversation_timeline(
                 }
             }
             TimelineItem::OrphanTriage(log) => {
-                let who = redactor.person_label(&log.sender_name, false);
+                let who = redactor.person_label(&log.sender_name, log.trigger == "mine");
                 let _ = writeln!(
                     md,
                     "- **{}** `{}` `[审计流水·无对应快照原文]`：{}",
@@ -1080,7 +1245,7 @@ fn render_triage_block(
         ""
     };
     let model_note = if !log.model.is_empty() {
-        format!(" · model=`{}`", log.model)
+        format!(" · model=`{}`", single_line(&redactor.text(&log.model)))
     } else {
         String::new()
     };
@@ -1173,7 +1338,7 @@ fn render_todo_block(
         md,
         "  > **[任务 {}]** {} | 状态：`{}` · 意图：`{}` · 触发：`{}` · 路由：`{}`（{}）",
         tag,
-        redactor.text(&todo.title),
+        single_line(&redactor.text(&todo.title)),
         todo.status,
         todo.intent,
         todo.trigger,
@@ -1285,12 +1450,14 @@ fn render_todo_block(
                 write_quoted_block(md, &redactor.text(report.trim()), "  >     ");
             }
             if let Some(sql) = run.sql_snippet.as_deref().filter(|s| !s.trim().is_empty()) {
+                let cleaned_sql = redactor.text(sql.trim());
+                let fence = markdown_fence_for(&cleaned_sql);
                 let _ = writeln!(md, "  >   - **AI 提取 SQL**：");
-                let _ = writeln!(md, "  >     ```sql");
-                for line in redactor.text(sql.trim()).lines() {
+                let _ = writeln!(md, "  >     {fence}sql");
+                for line in cleaned_sql.lines() {
                     let _ = writeln!(md, "  >     {line}");
                 }
-                let _ = writeln!(md, "  >     ```");
+                let _ = writeln!(md, "  >     {fence}");
             }
             if let Some(ai_reply) = run
                 .ai_reply_draft
@@ -1360,18 +1527,37 @@ fn render_todo_block(
             write_quoted_block(md, &redactor.text(report.trim()), "  >   ");
         }
         if let Some(sql) = todo.sql_snippet.as_deref().filter(|s| !s.trim().is_empty()) {
+            let cleaned_sql = redactor.text(sql.trim());
+            let fence = markdown_fence_for(&cleaned_sql);
             let _ = writeln!(md, "  > - **AI 提取 SQL**：");
-            let _ = writeln!(md, "  >   ```sql");
-            for line in redactor.text(sql.trim()).lines() {
+            let _ = writeln!(md, "  >   {fence}sql");
+            for line in cleaned_sql.lines() {
                 let _ = writeln!(md, "  >   {line}");
             }
-            let _ = writeln!(md, "  >   ```");
+            let _ = writeln!(md, "  >   {fence}");
         }
         if let Some(draft) = todo.reply_draft.as_deref().filter(|s| !s.trim().is_empty()) {
             let _ = writeln!(md, "  > - **建议回复草稿（历史任务，可能含手工编辑）**：");
             write_quoted_block(md, &redactor.text(draft.trim()), "  >   ");
         }
     }
+}
+
+/// 生成长度严格大于内容中任意连续反引号串的 Markdown 围栏，避免 SQL/代码中的 ``` 截断代码块。
+fn markdown_fence_for(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in content.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > max_run {
+                max_run = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
 }
 
 fn format_usage_brief(u: &TokenUsage) -> String {
@@ -2043,5 +2229,42 @@ mod tests {
         assert!(!res.markdown.contains("早上好无关聊天"), "应省略远于 15 分钟的无关消息");
         assert!(res.markdown.contains("接口 500 帮忙排查"));
         assert!(!res.markdown.contains("分诊原始返回"), "语义相同的 JSON 不应重复输出");
+    }
+
+    #[test]
+    fn redactor_masks_json_secrets_email_before_names_pem_jwt_and_case_insensitive_paths() {
+        let mut r = Redactor::new(true, true);
+        r.register_self_name("alice");
+        r.register_person("Bob");
+        r.register_projects(&[Project {
+            id: "p1".into(),
+            name: "DemoProj".into(),
+            aliases: vec![],
+            path: r"D:\Work\DemoRepo".into(),
+            notes: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        }]);
+        r.finalize();
+
+        let sample = concat!(
+            "{\"password\": \"TopSecretPwd99\", \"api_key\": \"my_super_secret_key\", \"client_secret\": \"cs_123456\"} ",
+            "联系 alice@corp.example.com 或看 D:\\work\\demorepo\\src\\Main.java ",
+            "Token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U ",
+            "AK: LTAI5tAbCdEfGhIjKlMnOpQr ",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+        );
+        let out = r.text(sample);
+        assert!(!out.contains("TopSecretPwd99"), "JSON password 漏脱敏：{out}");
+        assert!(!out.contains("my_super_secret_key"), "JSON api_key 漏脱敏：{out}");
+        assert!(!out.contains("cs_123456"), "JSON client_secret 漏脱敏：{out}");
+        assert!(!out.contains("corp.example.com"), "本人邮箱域名因替换顺序泄露：{out}");
+        assert!(!out.contains("demorepo"), "Windows 大小写路径变体漏脱敏：{out}");
+        assert!(!out.contains("eyJhbGciOiJIUzI1Ni"), "JWT 漏脱敏：{out}");
+        assert!(!out.contains("LTAI5tAbCdEfGhIjKlMnOpQr"), "阿里云 AK 漏脱敏：{out}");
+        assert!(!out.contains("MIIEpAIBAAKCAQEA"), "PEM 私钥块漏脱敏：{out}");
+        assert!(out.contains("<EMAIL>"));
+        assert!(out.contains("<SECRET>"));
+        assert!(out.contains("<PRIVATE_KEY>"));
     }
 }

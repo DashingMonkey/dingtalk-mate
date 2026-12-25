@@ -64,8 +64,8 @@ export function computeScrollbarMetrics({
     };
   }
 
-  // 在很矮的滚动容器（如 max-height: 92px）内，按比例限制最小滑块，避免滑块占满大半条轨道
-  const effectiveMin = Math.min(minThumbSize, Math.max(12, Math.floor(trackSize * 0.45)));
+  // 在很矮的滚动容器（如 max-height: 92px）内，按比例限制最小滑块并始终不超过 trackSize，避免 clamp 反转
+  const effectiveMin = Math.min(trackSize, minThumbSize, Math.max(12, Math.floor(trackSize * 0.45)));
   const proportional = Math.round((viewportSize / scrollSize) * trackSize);
   const thumbSize = clamp(proportional, effectiveMin, trackSize);
   const maxThumbOffset = Math.max(0, trackSize - thumbSize);
@@ -92,11 +92,7 @@ export function computeTrackSize(viewportSize: number, hasOppositeScrollbar: boo
 /**
  * 根据拖动起点的滚动偏移与指针位移（px）反推目标 `scrollTop` / `scrollLeft`。
  */
-export function computeScrollFromDelta(
-  startScroll: number,
-  deltaPx: number,
-  metrics: ScrollbarMetrics,
-): number {
+export function computeScrollFromDelta(startScroll: number, deltaPx: number, metrics: ScrollbarMetrics): number {
   if (!metrics.needed || metrics.maxThumbOffset <= 0 || metrics.maxScroll <= 0) {
     return 0;
   }
@@ -107,11 +103,7 @@ export function computeScrollFromDelta(
 /**
  * 判断顶部/底部是否已有滚出内容，用于渲染 VS Code 风格的 3px 滚出内阴影。
  */
-export function computeScrollShadows(
-  scrollTop: number,
-  scrollHeight: number,
-  clientHeight: number,
-): ScrollShadows {
+export function computeScrollShadows(scrollTop: number, scrollHeight: number, clientHeight: number): ScrollShadows {
   const maxScroll = Math.max(0, scrollHeight - clientHeight);
   if (maxScroll <= OVERFLOW_EPSILON) {
     return { top: false, bottom: false };

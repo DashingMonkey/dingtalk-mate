@@ -37,6 +37,24 @@ export default function App() {
     let active = true;
     let unlistenChanged: (() => void) | undefined;
     let unlistenWindow: (() => void) | undefined;
+    let loadingInFlight = false;
+    let reloadQueued = false;
+
+    const scheduleReload = () => {
+      if (!active) return;
+      if (loadingInFlight) {
+        reloadQueued = true;
+        return;
+      }
+      loadingInFlight = true;
+      void load().finally(() => {
+        loadingInFlight = false;
+        if (active && reloadQueued) {
+          reloadQueued = false;
+          scheduleReload();
+        }
+      });
+    };
 
     const applyWindowState = (next: WindowState) => {
       if (!active) return;
@@ -54,12 +72,20 @@ export default function App() {
       else unlistenWindow = fn;
     });
 
+    loadingInFlight = true;
     void load().finally(() => {
-      if (active) void revealWindow();
+      loadingInFlight = false;
+      if (active) {
+        void revealWindow();
+        if (reloadQueued) {
+          reloadQueued = false;
+          scheduleReload();
+        }
+      }
     });
 
     void onChanged(() => {
-      if (active) void load();
+      scheduleReload();
     }).then((fn) => {
       if (!active) fn();
       else unlistenChanged = fn;
@@ -73,13 +99,14 @@ export default function App() {
   }, [load]);
 
   useEffect(() => {
+    if (!loaded) return;
     const syncTheme = () => {
       applyAppearance(theme, accent);
       void syncNativeAppearance(theme, resolveTheme(theme) === 'dark');
     };
     syncTheme();
     return watchSystemTheme(theme, syncTheme);
-  }, [theme, accent]);
+  }, [loaded, theme, accent]);
 
   const shellClass = `shell platform-${windowState.platform}${windowState.fullScreen ? ' is-fullscreen' : ''}`;
 

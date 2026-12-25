@@ -56,29 +56,48 @@ pub fn spawn(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
 
 async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
     let mut first = true;
+    let mut last_error: Option<String> = None;
     loop {
         let svc = service.clone();
-        let result = tokio::task::spawn_blocking(move || svc.poll_source(false)).await;
-        match &result {
-            Ok(Ok(true)) => {
+        // 把 poll 与 settings 读取放在同一 blocking 线程内，避免在 Tokio 异步协程中直接持 std::sync::Mutex + 读 SQLite
+        let result = tokio::task::spawn_blocking(move || {
+            let poll = svc.poll_source(false);
+            let interval = svc.current_settings().poll_interval_secs.clamp(3, 120);
+            (poll, interval)
+        })
+        .await;
+        let interval = match &result {
+            Ok((Ok(true), secs)) => {
+                last_error = None;
                 emit_changed(&app);
                 // 有新待办或追问重入队时立即唤醒检测循环，不必干等 900ms 轮询间隔
                 wakes.wake_detect();
+                *secs
             }
-            Ok(Ok(false)) => {
-                if first {
+            Ok((Ok(false), secs)) => {
+                if first || last_error.is_some() {
+                    last_error = None;
                     emit_changed(&app);
                 }
+                *secs
             }
-            Ok(Err(err)) => {
-                eprintln!("[dingtalkmate] 采集失败：{err}");
-                emit_changed(&app);
+            Ok((Err(err), secs)) => {
+                let msg = err.to_string();
+                eprintln!("[dingtalkmate] 采集失败：{msg}");
+                // 持续相同报错只推送首次变化，避免每 5 秒触发一次全量 app.bootstrap 风暴
+                if last_error.as_deref() != Some(msg.as_str()) {
+                    last_error = Some(msg);
+                    emit_changed(&app);
+                }
+                *secs
             }
-            Err(err) => eprintln!("[dingtalkmate] 采集任务异常：{err}"),
-        }
+            Err(err) => {
+                eprintln!("[dingtalkmate] 采集任务异常：{err}");
+                5
+            }
+        };
         first = false;
 
-        let interval = service.current_settings().poll_interval_secs.clamp(3, 120);
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {},
             _ = wakes.ingest.notified() => {},
@@ -87,6 +106,8 @@ async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
 }
 
 async fn detect_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
+    let mut last_error: Option<String> = None;
+    let mut consecutive_errors: u32 = 0;
     loop {
         // 连续消费所有 pending，直到队列为空
         loop {
@@ -97,22 +118,43 @@ async fn detect_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
             })
             .await
             {
-                Ok(Ok(true)) => emit_changed(&app),
-                Ok(Ok(false)) => break,
-                Ok(Err(err)) => {
-                    eprintln!("[dingtalkmate] 检测失败：{err}");
+                Ok(Ok(true)) => {
+                    last_error = None;
+                    consecutive_errors = 0;
                     emit_changed(&app);
+                }
+                Ok(Ok(false)) => {
+                    last_error = None;
+                    consecutive_errors = 0;
+                    break;
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    eprintln!("[dingtalkmate] 检测失败：{msg}");
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if last_error.as_deref() != Some(msg.as_str()) {
+                        last_error = Some(msg);
+                        emit_changed(&app);
+                    }
                     break;
                 }
                 Err(err) => {
                     eprintln!("[dingtalkmate] 检测任务异常：{err}");
+                    consecutive_errors = consecutive_errors.saturating_add(1);
                     break;
                 }
             }
         }
+        let sleep_ms = if consecutive_errors == 0 {
+            900
+        } else {
+            (900u64 * (1u64 << consecutive_errors.min(4))).min(15_000)
+        };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(900)) => {},
-            _ = wakes.detect.notified() => {},
+            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {},
+            _ = wakes.detect.notified() => {
+                consecutive_errors = 0;
+            },
         }
     }
 }

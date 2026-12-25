@@ -15,6 +15,7 @@ use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
 use base64::Engine as _;
 use md5::{Digest as _, Md5};
 use sha1::Sha1;
+use zeroize::Zeroizing;
 
 use crate::error::{CoreError, Result};
 
@@ -66,11 +67,16 @@ pub fn load_salt(account_dir: &Path) -> Result<String> {
 
 /// V3 密钥派生：`md5(pbkdf2_sha1(uid + salt, "666DingT", 1000, 32))` 十六进制前 16 个 ASCII 字符。
 pub fn derive_key_v3(uid: &str, salt: &str) -> [u8; 16] {
-    let mut dk = [0u8; PBKDF2_KEY_LEN];
-    let password = format!("{uid}{salt}");
-    pbkdf2::pbkdf2_hmac::<Sha1>(password.as_bytes(), PBKDF2_SALT, PBKDF2_ITERATIONS, &mut dk);
-    let digest = Md5::digest(dk);
-    let hex = hex::encode(digest);
+    let mut dk = Zeroizing::new([0u8; PBKDF2_KEY_LEN]);
+    let password = Zeroizing::new(format!("{uid}{salt}"));
+    pbkdf2::pbkdf2_hmac::<Sha1>(
+        password.as_bytes(),
+        PBKDF2_SALT,
+        PBKDF2_ITERATIONS,
+        &mut *dk,
+    );
+    let digest = Md5::digest(*dk);
+    let hex = Zeroizing::new(hex::encode(digest));
     let mut key = [0u8; 16];
     key.copy_from_slice(&hex.as_bytes()[..16]);
     key
@@ -79,7 +85,7 @@ pub fn derive_key_v3(uid: &str, salt: &str) -> [u8; 16] {
 /// V2 密钥派生：`md5(uid)` 十六进制前 16 个 ASCII 字符。
 pub fn derive_key_v2(uid: &str) -> [u8; 16] {
     let digest = Md5::digest(uid.as_bytes());
-    let hex = hex::encode(digest);
+    let hex = Zeroizing::new(hex::encode(digest));
     let mut key = [0u8; 16];
     key.copy_from_slice(&hex.as_bytes()[..16]);
     key
@@ -97,7 +103,7 @@ pub fn key_for(account_dir: &Path, uid: &str) -> Result<[u8; 16]> {
 
 /// 用 uid 尝试解密数据库第一页的前 16 字节，判断密钥是否正确。
 pub fn check_key(account_dir: &Path, uid: &str) -> bool {
-    let Ok(key) = key_for(account_dir, uid) else {
+    let Ok(key) = key_for(account_dir, uid).map(Zeroizing::new) else {
         return false;
     };
     let db = account_dir.join("DBFiles").join("dingtalk.db");
@@ -117,22 +123,20 @@ fn decrypt_block_in_place(key: &[u8; 16], buf: &mut [u8; 16]) {
     cipher.decrypt_block(GenericArray::from_mut_slice(buf));
 }
 
-fn ecb_decrypt_pages(key: &[u8; 16], data: &mut [u8]) {
-    let cipher = aes::Aes128::new(GenericArray::from_slice(key));
+fn ecb_decrypt_with_cipher(cipher: &aes::Aes128, data: &mut [u8]) {
     for chunk in data.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
     }
 }
 
-/// 明文解密产物属敏感数据：Unix 下以 0600 创建并在写入前收紧已有文件权限。
+/// 明文解密产物属敏感数据：使用 `create_new(true)` 杜绝跟随已有符号链接，Unix 下以 0600 创建。
 fn create_private_file(path: &Path) -> Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(path)?;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -140,7 +144,10 @@ fn create_private_file(path: &Path) -> Result<fs::File> {
     }
     #[cfg(not(unix))]
     {
-        Ok(fs::File::create(path)?)
+        Ok(fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?)
     }
 }
 
@@ -150,24 +157,26 @@ pub fn decrypt_pages(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<()> {
     let output = create_private_file(dst)?;
     let mut reader = BufReader::with_capacity(1 << 20, input);
     let mut writer = BufWriter::with_capacity(1 << 20, output);
+    let cipher = aes::Aes128::new(GenericArray::from_slice(key));
     let mut page = vec![0u8; PAGE_SIZE];
     loop {
         let mut filled = 0;
         while filled < PAGE_SIZE {
-            let n = reader.read(&mut page[filled..])?;
-            if n == 0 {
-                break;
+            match reader.read(&mut page[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
             }
-            filled += n;
         }
         if filled == 0 {
             break;
         }
         if filled == PAGE_SIZE {
-            ecb_decrypt_pages(key, &mut page);
+            ecb_decrypt_with_cipher(&cipher, &mut page);
         } else {
             let full_blocks = (filled / 16) * 16;
-            ecb_decrypt_pages(key, &mut page[..full_blocks]);
+            ecb_decrypt_with_cipher(&cipher, &mut page[..full_blocks]);
         }
         writer.write_all(&page[..filled])?;
         if filled < PAGE_SIZE {
@@ -220,12 +229,25 @@ pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
         return Err(CoreError::msg(format!("非法的 WAL 页大小 {page_size}")));
     }
 
+    let header_salt = &header[16..24];
+    let (hdr_s0, hdr_s1) = wal_checksum(&header[..24], big_endian, 0, 0);
+    let stored_hdr_s0 = u32::from_be_bytes(header[24..28].try_into().unwrap());
+    let stored_hdr_s1 = u32::from_be_bytes(header[28..32].try_into().unwrap());
+    if (hdr_s0, hdr_s1) != (stored_hdr_s0, stored_hdr_s1) {
+        return Err(CoreError::msg(
+            "WAL 头校验和不匹配（源库可能正在写入，将重试）",
+        ));
+    }
+
     let output = create_private_file(dst)?;
     let mut writer = BufWriter::with_capacity(1 << 20, output);
     writer.write_all(&header)?;
 
-    let header_salt = &header[16..24];
-    let (mut s0, mut s1) = wal_checksum(&header[..24], big_endian, 0, 0);
+    let (mut enc_s0, mut enc_s1) = (hdr_s0, hdr_s1);
+    let (mut plain_s0, mut plain_s1) = (hdr_s0, hdr_s1);
+    // 兼容两种加密层位置：SQLite codec（密文页参与校验和）或 VFS 层（明文页参与校验和），
+    // 首帧锁定制式后全链严格校验，杜绝为半写损坏帧伪造合法校验和。
+    let mut ciphertext_checksum_mode: Option<bool> = None;
     let cipher = aes::Aes128::new(GenericArray::from_slice(key));
     let mut frame_header = [0u8; WAL_FRAME_HEADER_SIZE];
     let mut page = vec![0u8; page_size];
@@ -240,20 +262,49 @@ pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
         if &frame_header[8..16] != header_salt {
             break;
         }
-        if let Err(e) = reader.read_exact(&mut page) {
+        if reader.read_exact(&mut page).is_err() {
             // 拷贝时正在写入的不完整帧，忽略
-            let _ = e;
             break;
         }
+        let stored_s0 = u32::from_be_bytes(frame_header[16..20].try_into().unwrap());
+        let stored_s1 = u32::from_be_bytes(frame_header[20..24].try_into().unwrap());
+
+        let (e0, e1) = wal_checksum(&frame_header[..8], big_endian, enc_s0, enc_s1);
+        let (cand_enc_s0, cand_enc_s1) = wal_checksum(&page, big_endian, e0, e1);
+
         for chunk in page.as_chunks_mut::<16>().0 {
             cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
         }
-        let (n0, n1) = wal_checksum(&frame_header[..8], big_endian, s0, s1);
-        let (n0, n1) = wal_checksum(&page, big_endian, n0, n1);
-        s0 = n0;
-        s1 = n1;
-        frame_header[16..20].copy_from_slice(&s0.to_be_bytes());
-        frame_header[20..24].copy_from_slice(&s1.to_be_bytes());
+
+        let (p0, p1) = wal_checksum(&frame_header[..8], big_endian, plain_s0, plain_s1);
+        let (cand_plain_s0, cand_plain_s1) = wal_checksum(&page, big_endian, p0, p1);
+
+        let checksum_ok = match ciphertext_checksum_mode {
+            Some(true) => (cand_enc_s0, cand_enc_s1) == (stored_s0, stored_s1),
+            Some(false) => (cand_plain_s0, cand_plain_s1) == (stored_s0, stored_s1),
+            None => {
+                if (cand_enc_s0, cand_enc_s1) == (stored_s0, stored_s1) {
+                    ciphertext_checksum_mode = Some(true);
+                    true
+                } else if (cand_plain_s0, cand_plain_s1) == (stored_s0, stored_s1) {
+                    ciphertext_checksum_mode = Some(false);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !checksum_ok {
+            // 半写/损坏帧或旧 WAL 尾帧：立即截停，绝不伪造校验和合入快照
+            break;
+        }
+
+        enc_s0 = cand_enc_s0;
+        enc_s1 = cand_enc_s1;
+        plain_s0 = cand_plain_s0;
+        plain_s1 = cand_plain_s1;
+        frame_header[16..20].copy_from_slice(&plain_s0.to_be_bytes());
+        frame_header[20..24].copy_from_slice(&plain_s1.to_be_bytes());
         writer.write_all(&frame_header)?;
         writer.write_all(&page)?;
         frames += 1;
@@ -344,7 +395,7 @@ mod tests {
         let mut header = [0u8; WAL_HEADER_SIZE];
         header[..4].copy_from_slice(&0x377F_0682u32.to_be_bytes());
         header[8..12].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
-        fs::write(&wal_src, &header).unwrap();
+        fs::write(&wal_src, header).unwrap();
         let err = decrypt_wal(&wal_src, &out, &[0u8; 16]).unwrap_err();
         assert!(err.to_string().contains("非法的 WAL 页大小"));
         assert!(!out.exists(), "非法页大小不应创建输出文件");
@@ -361,14 +412,22 @@ mod tests {
         header[..4].copy_from_slice(&0x377F_0682u32.to_be_bytes());
         header[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
         header[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let (h0, h1) = wal_checksum(&header[..24], false, 0, 0);
+        header[24..28].copy_from_slice(&h0.to_be_bytes());
+        header[28..32].copy_from_slice(&h1.to_be_bytes());
         raw.extend_from_slice(&header);
 
-        // 第 1 帧：salt 匹配，应正常输出
+        // 第 1 帧：salt 与密文校验和均合法，应正常输出
         let mut f1 = [0u8; WAL_FRAME_HEADER_SIZE];
         f1[0..4].copy_from_slice(&1u32.to_be_bytes());
         f1[8..16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let page1 = vec![0x11u8; page_size];
+        let (c0, c1) = wal_checksum(&f1[..8], false, h0, h1);
+        let (c0, c1) = wal_checksum(&page1, false, c0, c1);
+        f1[16..20].copy_from_slice(&c0.to_be_bytes());
+        f1[20..24].copy_from_slice(&c1.to_be_bytes());
         raw.extend_from_slice(&f1);
-        raw.extend_from_slice(&vec![0x11u8; page_size]);
+        raw.extend_from_slice(&page1);
 
         // 第 2 帧：旧 checkpoint 残留帧，salt 不匹配，应立即停止
         let mut f2 = [0u8; WAL_FRAME_HEADER_SIZE];
@@ -384,5 +443,60 @@ mod tests {
             fs::metadata(&wal_out).unwrap().len() as usize,
             WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + page_size
         );
+    }
+
+    #[test]
+    fn decrypt_wal_rejects_bad_header_and_corrupted_frame_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let page_size = 512usize;
+
+        // 1) WAL 头校验和损坏必须报错且不生成输出文件
+        let bad_hdr_src = dir.path().join("bad-hdr-wal");
+        let bad_hdr_out = dir.path().join("bad-hdr-out");
+        let mut bad_hdr = [0u8; WAL_HEADER_SIZE];
+        bad_hdr[..4].copy_from_slice(&0x377F_0682u32.to_be_bytes());
+        bad_hdr[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+        bad_hdr[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        bad_hdr[24..32].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0]);
+        fs::write(&bad_hdr_src, bad_hdr).unwrap();
+        let err = decrypt_wal(&bad_hdr_src, &bad_hdr_out, &[0u8; 16]).unwrap_err();
+        assert!(err.to_string().contains("WAL 头校验和"));
+        assert!(!bad_hdr_out.exists());
+
+        // 2) 第 2 帧校验和损坏（模拟并发半写脏页）必须停在第 1 帧，不伪造校验和
+        let bad_frame_src = dir.path().join("bad-frame-wal");
+        let bad_frame_out = dir.path().join("bad-frame-out");
+        let mut raw = Vec::new();
+        let mut header = [0u8; WAL_HEADER_SIZE];
+        header[..4].copy_from_slice(&0x377F_0682u32.to_be_bytes());
+        header[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+        header[16..24].copy_from_slice(&[3, 4, 5, 6, 7, 8, 9, 10]);
+        let (h0, h1) = wal_checksum(&header[..24], false, 0, 0);
+        header[24..28].copy_from_slice(&h0.to_be_bytes());
+        header[28..32].copy_from_slice(&h1.to_be_bytes());
+        raw.extend_from_slice(&header);
+
+        let mut f1 = [0u8; WAL_FRAME_HEADER_SIZE];
+        f1[0..4].copy_from_slice(&1u32.to_be_bytes());
+        f1[8..16].copy_from_slice(&[3, 4, 5, 6, 7, 8, 9, 10]);
+        let page1 = vec![0x33u8; page_size];
+        let (c0, c1) = wal_checksum(&f1[..8], false, h0, h1);
+        let (c0, c1) = wal_checksum(&page1, false, c0, c1);
+        f1[16..20].copy_from_slice(&c0.to_be_bytes());
+        f1[20..24].copy_from_slice(&c1.to_be_bytes());
+        raw.extend_from_slice(&f1);
+        raw.extend_from_slice(&page1);
+
+        let mut f2 = [0u8; WAL_FRAME_HEADER_SIZE];
+        f2[0..4].copy_from_slice(&2u32.to_be_bytes());
+        f2[8..16].copy_from_slice(&[3, 4, 5, 6, 7, 8, 9, 10]);
+        // 故意写入错误校验和模拟半写帧
+        f2[16..24].copy_from_slice(&[0xBA, 0xAD, 0xF0, 0x0D, 0x12, 0x34, 0x56, 0x78]);
+        raw.extend_from_slice(&f2);
+        raw.extend_from_slice(&vec![0x44u8; page_size]);
+
+        fs::write(&bad_frame_src, &raw).unwrap();
+        let frames = decrypt_wal(&bad_frame_src, &bad_frame_out, &[0u8; 16]).unwrap();
+        assert_eq!(frames, 1, "半写/校验和损坏帧不得合入输出 WAL");
     }
 }

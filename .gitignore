@@ -5,5 +5,7 @@ target/
 .DS_Store
 data/
 *.log
-*.miora
+dingtalkmate-audit-*.md
+dingtalkmate-task-*.md
+*-raw.md
 src-tauri/gen/schemas/

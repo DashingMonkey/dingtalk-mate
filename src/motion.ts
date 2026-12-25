@@ -31,12 +31,12 @@ export function cancelAnimations(anims: ReadonlyArray<Animation | null | undefin
   }
 }
 
-export function finishAnimations(anims: ReadonlyArray<Animation | null | undefined>): Promise<void> {
+export function finishAnimations(anims: ReadonlyArray<Animation | null | undefined>): Promise<boolean> {
   const active = anims.filter((a): a is Animation => Boolean(a));
-  if (active.length === 0) return Promise.resolve();
+  if (active.length === 0) return Promise.resolve(true);
   return Promise.all(active.map((a) => a.finished)).then(
-    () => undefined,
-    () => undefined,
+    () => true,
+    () => false,
   );
 }
 

@@ -129,8 +129,8 @@ pub fn normalize_base_url(raw: &str) -> String {
     url
 }
 
-/// 严格按 URL host 判断是否为本机回环地址（localhost / 127.x.x.x / [::1]），
-/// 避免 `localhost.evil.com` 子串绕过并兼容 IPv6 回环地址。
+/// 严格按 URL 协议与 host 判断是否为本机回环地址（http/https + localhost / 127.x.x.x / [::1]），
+/// 避免 `localhost.evil.com` 子串绕过或非 HTTP 协议误判，并兼容 IPv6 回环地址。
 pub fn is_loopback_base_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -139,6 +139,9 @@ pub fn is_loopback_base_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(trimmed) else {
         return false;
     };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -151,6 +154,13 @@ pub fn is_loopback_base_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
 impl ModelSettings {
     pub fn sanitized(mut self) -> Self {
         self.preset_id = self.preset_id.trim().to_lowercase();
@@ -158,16 +168,24 @@ impl ModelSettings {
             self.preset_id = "compatible".into();
         }
         self.base_url = normalize_base_url(&self.base_url);
-        // 核对 preset_id 与 base_url 域名是否一致，避免旧配置默认 deepseek 误套用方言
-        let url_lower = self.base_url.to_ascii_lowercase();
-        if !url_lower.is_empty() {
+        // 按 URL host 精确核对 preset_id 与域名，避免子串误匹配（如 https://xyz.ai 误命中 z.ai）
+        if !self.base_url.is_empty() {
+            let host = reqwest::Url::parse(&self.base_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .unwrap_or_default();
             let domain_matches = match self.preset_id.as_str() {
-                "deepseek" => url_lower.contains("deepseek.com"),
-                "glm" => url_lower.contains("bigmodel.cn") || url_lower.contains("z.ai"),
-                "dashscope" => url_lower.contains("dashscope"),
-                "volcengine" => url_lower.contains("volces.com"),
-                "gemini" => url_lower.contains("generativelanguage.googleapis.com"),
-                "openai" => url_lower.contains("api.openai.com"),
+                "deepseek" => host_matches_domain(&host, "deepseek.com"),
+                "glm" => {
+                    host_matches_domain(&host, "bigmodel.cn")
+                        || host_matches_domain(&host, "z.ai")
+                }
+                "dashscope" => {
+                    host_matches_domain(&host, "aliyuncs.com") && host.contains("dashscope")
+                }
+                "volcengine" => host_matches_domain(&host, "volces.com"),
+                "gemini" => host == "generativelanguage.googleapis.com",
+                "openai" => host == "api.openai.com",
                 "ollama" => is_loopback_base_url(&self.base_url),
                 _ => true,
             };

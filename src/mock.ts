@@ -367,6 +367,13 @@ function clone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v));
 }
 
+function requireItem<T>(item: T | undefined, label = '记录'): T {
+  if (item === undefined) {
+    throw new Error(`${label}不存在`);
+  }
+  return item;
+}
+
 function bindingTargetForTodo(todo: Todo) {
   if (todo.convType === 'single') {
     const sender = String(todo.senderId);
@@ -458,6 +465,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       state.bindings = state.bindings.map((b) => ({
         ...b,
         projectIds: b.projectIds.filter((pid) => pid !== id),
+        autoProjectIds: (b.autoProjectIds ?? []).filter((pid) => pid !== id),
       }));
       return { ok: true } as T;
     }
@@ -502,34 +510,40 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     case 'binding.toggle': {
       const id = String(p.id ?? '');
       const enabled = Boolean(p.enabled);
-      const item = state.bindings.find((x) => x.id === id);
-      if (item) {
-        item.enabled = enabled;
-        item.updatedAt = Date.now();
-      }
+      const item = requireItem(
+        state.bindings.find((x) => x.id === id),
+        '关联规则',
+      );
+      item.enabled = enabled;
+      item.updatedAt = Date.now();
       return clone(item) as T;
     }
     case 'todo.complete': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo) {
-        todo.status = 'done';
-        if (typeof p.reply === 'string') todo.replyDraft = p.reply;
-        todo.completedAt = Date.now();
-        todo.updatedAt = Date.now();
-      }
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      todo.status = 'done';
+      if (typeof p.reply === 'string') todo.replyDraft = p.reply;
+      todo.completedAt = Date.now();
+      todo.updatedAt = Date.now();
       return clone(todo) as T;
     }
     case 'todo.void': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo) {
-        todo.status = 'voided';
-        todo.updatedAt = Date.now();
-      }
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      todo.status = 'voided';
+      todo.updatedAt = Date.now();
       return clone(todo) as T;
     }
     case 'todo.stop': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo && (todo.status === 'pending' || todo.status === 'detecting')) {
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      if (todo.status === 'pending' || todo.status === 'detecting') {
         todo.status = 'stopped';
         todo.error = null;
         todo.updatedAt = Date.now();
@@ -537,8 +551,10 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       return clone(todo) as T;
     }
     case 'todo.setProjects': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (!todo) return clone(todo) as T;
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
       const ids = Array.from(new Set((Array.isArray(p.projectIds) ? (p.projectIds as string[]) : []).filter(Boolean)));
       const matched = ids
         .map((pid) => state.projects.find((proj) => proj.id === pid))
@@ -560,21 +576,25 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         todo.durationMs = null;
         todo.copiedAt = null;
         todo.completedAt = null;
-      }
-      todo.updatedAt = Date.now();
-      return clone(todo) as T;
-    }
-    case 'todo.ignore': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo) {
-        todo.status = 'ignored';
         todo.updatedAt = Date.now();
       }
       return clone(todo) as T;
     }
+    case 'todo.ignore': {
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      todo.status = 'ignored';
+      todo.updatedAt = Date.now();
+      return clone(todo) as T;
+    }
     case 'todo.restore': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo && ['done', 'voided', 'ignored'].includes(todo.status)) {
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      if (['done', 'voided', 'ignored'].includes(todo.status)) {
         const hasReport = Boolean(todo.reportMd?.trim());
         const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
         todo.status = hasReport ? 'reviewing' : hasProject ? 'pending' : 'stopped';
@@ -587,20 +607,21 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     }
     case 'todo.recheck':
     case 'todo.reopen': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo) {
-        const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
-        todo.status = hasProject ? 'pending' : 'stopped';
-        todo.error = null;
-        todo.reportMd = null;
-        todo.replyDraft = null;
-        todo.sqlSnippet = null;
-        todo.toolTrace = [];
-        todo.durationMs = null;
-        todo.copiedAt = null;
-        todo.completedAt = null;
-        todo.updatedAt = Date.now();
-      }
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
+      todo.status = hasProject ? 'pending' : 'stopped';
+      todo.error = null;
+      todo.reportMd = null;
+      todo.replyDraft = null;
+      todo.sqlSnippet = null;
+      todo.toolTrace = [];
+      todo.durationMs = null;
+      todo.copiedAt = null;
+      todo.completedAt = null;
+      todo.updatedAt = Date.now();
       return clone(todo) as T;
     }
     case 'todo.delete': {
@@ -608,18 +629,22 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       return { ok: true } as T;
     }
     case 'todo.saveDraft': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo) {
-        todo.replyDraft = String(p.reply ?? '');
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      todo.replyDraft = String(p.reply ?? '');
+      if (!['done', 'voided', 'ignored'].includes(todo.status)) {
         todo.updatedAt = Date.now();
       }
       return clone(todo) as T;
     }
     case 'todo.markCopied': {
-      const todo = state.todos.find((t) => t.id === p.id);
-      if (todo) {
-        todo.copiedAt = Date.now();
-      }
+      const todo = requireItem(
+        state.todos.find((t) => t.id === p.id),
+        '任务',
+      );
+      todo.copiedAt = Date.now();
       return clone(todo) as T;
     }
     case 'todo.bindingCandidates': {
@@ -724,6 +749,9 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       return { ok: true } as T;
     }
     case 'audit.listConversations': {
+      if (!state.settings.auditEnabled) {
+        throw new Error('请先在设置的高级选项中开启「诊断审计」');
+      }
       const list: AuditConversationSummary[] = state.conversations.map((c) => {
         const todoCount = state.todos.filter((t) => t.cid === c.cid).length;
         const bound = state.bindings.find(
@@ -748,6 +776,9 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       return list as T;
     }
     case 'audit.exportMarkdown': {
+      if (!state.settings.auditEnabled) {
+        throw new Error('请先在设置的高级选项中开启「诊断审计」');
+      }
       const input = p as unknown as AuditExportInput;
       const selected = state.conversations.filter((c) => (input.cids ?? []).includes(c.cid));
       const md = `# DingTalkMate 聊天与 AI 审计复盘导出（浏览器预览）\n\n- 选中会话：${selected.length} 个\n- 脱敏：${input.redact ? '已开启' : '未开启'}\n- 精简复盘模式：${input.compact ? '已开启' : '未开启'}\n`;
@@ -768,6 +799,9 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       return res as T;
     }
     case 'audit.exportTodo': {
+      if (!state.settings.auditEnabled) {
+        throw new Error('请先在设置的高级选项中开启「诊断审计」');
+      }
       const input = p as unknown as AuditTodoExportInput;
       const todo = state.todos.find((t) => t.id === input.todoId);
       const md = `# DingTalkMate 单任务复盘导出（浏览器预览）\n\n- 任务：${todo?.title ?? input.todoId}\n`;

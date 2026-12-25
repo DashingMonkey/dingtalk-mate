@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use aes_gcm::{
@@ -23,13 +24,26 @@ pub const MODEL_API_KEY: &str = "model_api_key";
 
 pub struct SecretVault {
     dir: PathBuf,
+    lock: Mutex<()>,
 }
 
 impl SecretVault {
     pub fn new(data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join("secrets");
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self {
+            dir,
+            lock: Mutex::new(()),
+        })
+    }
+
+    fn acquire_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn key_path(&self) -> PathBuf {
@@ -52,14 +66,16 @@ impl SecretVault {
         }
     }
 
-    fn backup_corrupted_key(&self) {
+    fn backup_corrupted_key(&self) -> Result<()> {
         let key_path = self.key_path();
         if !key_path.exists() {
-            return;
+            return Ok(());
         }
         let stamp = chrono::Utc::now().timestamp_millis();
         let backup = self.dir.join(format!("vault.key.bak.{stamp}"));
-        let _ = fs::rename(&key_path, backup);
+        fs::rename(&key_path, &backup)
+            .map_err(|e| CoreError::msg(format!("备份损坏主密钥失败，已保留原文件未覆写：{e}")))?;
+        Ok(())
     }
 
     fn load_or_create_key_for_write(&self) -> Result<Zeroizing<[u8; 32]>> {
@@ -67,14 +83,19 @@ impl SecretVault {
             KeyLoad::Ok(key) => return Ok(key),
             KeyLoad::Missing => {}
             KeyLoad::Corrupted => {
-                // 仅当密钥文件本身损坏/无法解封时才备份重建；短暂 IO 错误直接向上报错，不破坏原主密钥
-                self.backup_corrupted_key();
+                // 仅当密钥文件本身损坏/无法解封时才备份重建；备份失败或短暂 IO 错误直接报错，绝不覆写原密钥
+                self.backup_corrupted_key()?;
             }
         }
         let mut key = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(key.as_mut());
         let wrapped = wrap_master_key(key.as_ref())?;
-        write_private(&self.key_path(), &wrapped)?;
+        let tmp = self.dir.join(format!(".vault-{}.tmp", uuid::Uuid::new_v4()));
+        write_private(&tmp, &wrapped)?;
+        if let Err(err) = fs::rename(&tmp, self.key_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(CoreError::msg(format!("原子写入凭据主密钥失败：{err}")));
+        }
         Ok(key)
     }
 
@@ -103,6 +124,7 @@ impl SecretVault {
 
     /// 保存（或覆盖）一条凭据。
     pub fn set(&self, name: &str, value: &str) -> Result<()> {
+        let _guard = self.acquire_lock();
         let key = self.load_or_create_key_for_write()?;
         let cipher =
             Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| CoreError::msg("初始化加密器失败"))?;
@@ -123,6 +145,7 @@ impl SecretVault {
 
     /// 读取一条凭据（不存在返回 None）。
     pub fn get(&self, name: &str) -> Result<Option<String>> {
+        let _guard = self.acquire_lock();
         let entries = self.read_entries()?;
         let Some(encoded) = entries.get(name) else {
             return Ok(None);
@@ -154,6 +177,7 @@ impl SecretVault {
     }
 
     pub fn delete(&self, name: &str) -> Result<()> {
+        let _guard = self.acquire_lock();
         let mut entries = self.read_entries()?;
         if entries.remove(name).is_some() {
             self.write_entries(&entries)?;
@@ -268,18 +292,24 @@ fn unwrap_master_key(raw: &[u8]) -> Result<Option<[u8; 32]>> {
             // 换了系统用户或文件被替换：当作没有主密钥，稍后重新生成
             return Ok(None);
         }
-        if output.pbData.is_null() || output.cbData == 0 {
+        if output.pbData.is_null() {
             return Ok(None);
         }
-        let mut data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData as *mut core::ffi::c_void);
-        if data.len() != 32 {
-            data.zeroize();
+        if output.cbData == 0 {
+            LocalFree(output.pbData as *mut core::ffi::c_void);
             return Ok(None);
         }
+        let buf = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
         let mut key = [0u8; 32];
-        key.copy_from_slice(&data);
-        data.zeroize();
+        let ok_len = buf.len() == 32;
+        if ok_len {
+            key.copy_from_slice(buf);
+        }
+        buf.zeroize();
+        LocalFree(output.pbData as *mut core::ffi::c_void);
+        if !ok_len {
+            return Ok(None);
+        }
         Ok(Some(key))
     }
 }

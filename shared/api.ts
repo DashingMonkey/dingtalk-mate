@@ -155,7 +155,7 @@ export interface Todo {
   intent: TaskIntent;
   projectPath: string;
   projectIds: string[];
-  routingMode: 'bound' | 'fallback' | (string & {});
+  routingMode: 'bound' | 'fallback' | 'manual' | 'unassigned' | (string & {});
   routingReason: string;
   content: string;
   /** 触发消息附带的本地图片路径 */

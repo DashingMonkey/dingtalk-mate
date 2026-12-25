@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FolderGit2, FolderOpen, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { rpc } from '../bridge';
 import { useApp } from '../state';
@@ -31,6 +31,18 @@ export function ProjectsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setModalOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [modalOpen]);
 
   const openNew = () => {
     setForm(EMPTY_FORM);
@@ -118,12 +130,7 @@ export function ProjectsPage() {
                   <div className="asset-card-head">
                     <h3 className="asset-card-title">{p.name}</h3>
                     <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        type="button"
-                        className="win-btn"
-                        title="编辑项目"
-                        onClick={() => openEdit(p)}
-                      >
+                      <button type="button" className="win-btn" title="编辑项目" onClick={() => openEdit(p)}>
                         <Pencil size={14} />
                       </button>
                       <button
@@ -131,11 +138,7 @@ export function ProjectsPage() {
                         className="win-btn close"
                         title="删除项目"
                         onClick={() => {
-                          if (
-                            window.confirm(
-                              `确定要删除项目「${p.name}」吗？相关联规则中的该项目引用也将被移除。`,
-                            )
-                          ) {
+                          if (window.confirm(`确定要删除项目「${p.name}」吗？相关联规则中的该项目引用也将被移除。`)) {
                             void deleteProject(p.id);
                           }
                         }}
@@ -164,11 +167,7 @@ export function ProjectsPage() {
                     <button
                       type="button"
                       className="btn sm ghost"
-                      onClick={() =>
-                        void rpc('app.openPath', { path: p.path }).catch((e) =>
-                          toast(String(e), 'error'),
-                        )
-                      }
+                      onClick={() => void rpc('app.openPath', { path: p.path }).catch((e) => toast(String(e), 'error'))}
                     >
                       <FolderOpen size={12} />
                       打开目录
@@ -182,8 +181,14 @@ export function ProjectsPage() {
       </div>
 
       {modalOpen && (
-        <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={form.id ? '编辑项目资产' : '新增项目资产'}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
             <div className="modal-head">
               <h3>{form.id ? '编辑项目资产' : '新增项目资产'}</h3>
               <button type="button" className="win-btn" onClick={() => setModalOpen(false)}>
@@ -244,12 +249,7 @@ export function ProjectsPage() {
               <button type="button" className="btn" onClick={() => setModalOpen(false)}>
                 取消
               </button>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={saving}
-                onClick={() => void handleSave()}
-              >
+              <button type="button" className="btn primary" disabled={saving} onClick={() => void handleSave()}>
                 {saving ? '保存中...' : '保存项目'}
               </button>
             </div>

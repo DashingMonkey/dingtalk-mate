@@ -130,6 +130,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
 export const THINKING_OPTIONS: { value: ThinkingMode; label: string }[] = [
   { value: 'default', label: '模型默认' },
   { value: 'disabled', label: '关闭思考' },
+  { value: 'enabled', label: '开启思考' },
   { value: 'low', label: '轻度' },
   { value: 'medium', label: '适中' },
   { value: 'high', label: '深度' },

@@ -46,12 +46,7 @@ export function toastId(tone: ToastTone, message: string, title?: string) {
   return `${tone}:${title ?? ''}:${message}`;
 }
 
-export function createToast(
-  tone: ToastTone,
-  message: string,
-  options: ToastOptions = {},
-  now = Date.now(),
-): Toast {
+export function createToast(tone: ToastTone, message: string, options: ToastOptions = {}, now = Date.now()): Toast {
   return {
     id: toastId(tone, message, options.title),
     tone,

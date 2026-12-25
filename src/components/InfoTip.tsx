@@ -38,10 +38,7 @@ export function InfoTip({ text }: { text: string }) {
   function show(target: HTMLElement) {
     const bounds = target.getBoundingClientRect();
     setCoords({
-      left: Math.max(
-        VIEWPORT_MARGIN,
-        Math.min(bounds.left, window.innerWidth - ESTIMATED_WIDTH - VIEWPORT_MARGIN),
-      ),
+      left: Math.max(VIEWPORT_MARGIN, Math.min(bounds.left, window.innerWidth - ESTIMATED_WIDTH - VIEWPORT_MARGIN)),
       top: bounds.bottom + TOOLTIP_OFFSET,
     });
     setOpen(true);
@@ -115,14 +112,7 @@ export function InfoTip({ text }: { text: string }) {
       <Info size={13} aria-hidden="true" />
       {open &&
         createPortal(
-          <span
-            ref={tooltipRef}
-            id={id}
-            role="tooltip"
-            popover="manual"
-            className="info-tooltip"
-            style={coords}
-          >
+          <span ref={tooltipRef} id={id} role="tooltip" popover="manual" className="info-tooltip" style={coords}>
             {text}
           </span>,
           document.body,

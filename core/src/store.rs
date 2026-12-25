@@ -166,8 +166,10 @@ CREATE TABLE IF NOT EXISTS detection_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_todos_status ON todos(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_todos_status_updated ON todos(status, updated_at ASC);
 CREATE INDEX IF NOT EXISTS idx_todos_created ON todos(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_todos_cid ON todos(cid, status);
+CREATE INDEX IF NOT EXISTS idx_todos_cid_status_updated ON todos(cid, status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_messages_task ON task_messages(task_id, msg_time ASC);
 CREATE INDEX IF NOT EXISTS idx_triage_logs_cid_time ON triage_logs(cid, first_msg_time ASC);
 CREATE INDEX IF NOT EXISTS idx_triage_logs_todo ON triage_logs(target_todo_id);
@@ -314,8 +316,8 @@ pub struct AppStore {
 impl AppStore {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         conn.execute_batch(SCHEMA)?;
 
         // 兼容升级 v1/v2 todos 表
@@ -418,7 +420,7 @@ impl AppStore {
         let bind_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM bindings", [], |r| r.get(0))?;
-        let rows: Vec<(
+        type LegacyRuleRow = (
             String,
             String,
             String,
@@ -428,7 +430,8 @@ impl AppStore {
             i64,
             i64,
             String,
-        )> = if proj_count == 0 && bind_count == 0 {
+        );
+        let rows: Vec<LegacyRuleRow> = if proj_count == 0 && bind_count == 0 {
             let has_prompt = column_exists(&self.conn, "rules", "prompt")?;
             let sql = if has_prompt {
                 "SELECT id, kind, target_id, target_name, project_path, enabled, created_at, updated_at, COALESCE(prompt, '') FROM rules"
@@ -436,23 +439,21 @@ impl AppStore {
                 "SELECT id, kind, target_id, target_name, project_path, enabled, created_at, updated_at, '' FROM rules"
             };
             let mut stmt = self.conn.prepare(sql)?;
-            let collected = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                    ))
-                })?
-                .flatten()
-                .collect();
-            collected
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .flatten()
+            .collect()
         } else {
             Vec::new()
         };
@@ -844,13 +845,11 @@ impl AppStore {
         let existing_sources: HashMap<String, String> = {
             let mut stmt = tx
                 .prepare("SELECT project_id, source FROM binding_projects WHERE binding_id = ?1")?;
-            let map = stmt
-                .query_map(params![id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .flatten()
-                .collect();
-            map
+            stmt.query_map(params![id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .flatten()
+            .collect()
         };
         tx.execute(
             "DELETE FROM binding_projects WHERE binding_id = ?1",
@@ -1142,6 +1141,7 @@ impl AppStore {
         Ok(inserted)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn append_task_message(
         &self,
         task_id: &str,
@@ -1250,11 +1250,18 @@ impl AppStore {
     }
 
     /// 将收到新追问消息的任务重新置为 `pending` 并递增 `status_version`，返回是否命中记录。
+    /// 严格守卫：
+    /// 1) 绝不复活 `done` / `voided` / `ignored` 终态任务；
+    /// 2) 未绑定任何项目（`project_ids_json` 与 `project_path` 均为空）的 `stopped` 任务保持 `stopped` 避免空跑报错。
     pub fn requeue_todo_for_followup(&self, task_id: &str) -> Result<bool> {
         let now = now_ms();
         let changed = self.conn.execute(
             "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
-             status_version = status_version + 1 WHERE id = ?1",
+             status_version = status_version + 1 \
+             WHERE id = ?1 \
+               AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
+               AND (trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
+                    OR trim(COALESCE(project_path, '')) != '')",
             params![task_id, now],
         )?;
         Ok(changed > 0)
@@ -1338,6 +1345,7 @@ impl AppStore {
     }
 
     /// 向已完结任务静默追加收尾消息：不改状态、不重入队、不刷新 updated_at（避免无限延长冷却窗）。
+    #[allow(clippy::too_many_arguments)]
     pub fn append_closed_task_message(
         &self,
         task_id: &str,
@@ -1618,20 +1626,20 @@ impl AppStore {
         self.hydrate_todos(raw)
     }
 
-    /// 通过会话 cid + 消息 mid 查找对应的任务（用于钉钉引用回复强绑定）。
+    /// 通过会话 cid + 消息 mid 查找对应的任务（优先走 `msg_key` 唯一索引，用于钉钉引用回复强绑定）。
     pub fn find_todo_by_msg_id(&self, cid: &str, mid: i64) -> Result<Option<Todo>> {
+        let msg_key = format!("{cid}:{mid}");
         let direct = self
             .conn
             .query_row(
-                &format!("SELECT {TODO_COLS} FROM todos WHERE cid = ?1 AND msg_id = ?2 LIMIT 1"),
-                params![cid, mid],
+                &format!("SELECT {TODO_COLS} FROM todos WHERE msg_key = ?1 LIMIT 1"),
+                params![msg_key],
                 row_to_todo,
             )
             .optional()?;
         if let Some(t) = direct {
             return Ok(Some(self.hydrate_todo(t)?));
         }
-        let msg_key = format!("{cid}:{mid}");
         let task_id: Option<String> = self
             .conn
             .query_row(
@@ -1680,6 +1688,7 @@ impl AppStore {
         Ok(version)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_todo_routing(
         &self,
         id: &str,
@@ -1843,7 +1852,7 @@ impl AppStore {
         Ok(changed > 0)
     }
 
-    /// 手动改派关联项目（仅更新路由元数据，不改状态与分析结果）。
+    /// 手动改派关联项目（仅更新路由元数据，不改状态与分析结果；终态任务不刷新 `updated_at` 避免重启冷却窗）。
     pub fn set_todo_projects(
         &self,
         id: &str,
@@ -1856,7 +1865,9 @@ impl AppStore {
         let project_ids_json = serde_json::to_string(project_ids)?;
         self.conn.execute(
             "UPDATE todos SET project_ids_json = ?2, project_path = ?3, routing_mode = ?4, \
-             routing_reason = ?5, updated_at = ?6 WHERE id = ?1",
+             routing_reason = ?5, \
+             updated_at = CASE WHEN status IN ('done', 'voided', 'ignored') THEN updated_at ELSE ?6 END \
+             WHERE id = ?1",
             params![
                 id,
                 project_ids_json,
@@ -2017,7 +2028,9 @@ impl AppStore {
     pub fn save_draft(&self, id: &str, reply: &str) -> Result<Todo> {
         let now = now_ms();
         self.conn.execute(
-            "UPDATE todos SET reply_draft = ?2, updated_at = ?3 WHERE id = ?1",
+            "UPDATE todos SET reply_draft = ?2, \
+             updated_at = CASE WHEN status IN ('done', 'voided', 'ignored') THEN updated_at ELSE ?3 END \
+             WHERE id = ?1",
             params![id, reply, now],
         )?;
         self.require_todo(id)
@@ -2026,19 +2039,22 @@ impl AppStore {
     pub fn mark_copied(&self, id: &str) -> Result<Todo> {
         let now = now_ms();
         self.conn.execute(
-            "UPDATE todos SET copied_at = ?2, updated_at = ?2 WHERE id = ?1",
+            "UPDATE todos SET copied_at = ?2, \
+             updated_at = CASE WHEN status IN ('done', 'voided', 'ignored') THEN updated_at ELSE ?2 END \
+             WHERE id = ?1",
             params![id, now],
         )?;
         self.require_todo(id)
     }
 
     pub fn delete_todo(&self, id: &str) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM detection_runs WHERE todo_id = ?1",
             params![id],
         )?;
-        self.conn
-            .execute("DELETE FROM todos WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM todos WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2146,18 +2162,13 @@ impl AppStore {
         Ok(())
     }
 
-    /// 写入一次 AI 只读分析运行快照（自动递增 run_seq）。
+    /// 写入一次 AI 只读分析运行快照（事务内先核验父任务仍存在，防止删除分析中任务时产生孤儿记录，并自动递增 run_seq）。
     pub fn insert_detection_run(&self, entry: &DetectionRunEntry) -> Result<()> {
         let id = if entry.id.trim().is_empty() {
             Uuid::new_v4().to_string()
         } else {
             entry.id.clone()
         };
-        let next_seq: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM detection_runs WHERE todo_id = ?1",
-            params![entry.todo_id],
-            |row| row.get(0),
-        )?;
         let project_ids_json = serde_json::to_string(&entry.project_ids)?;
         let project_names_json = serde_json::to_string(&entry.project_names)?;
         let tool_trace_json = serde_json::to_string(&entry.tool_trace)?;
@@ -2166,7 +2177,23 @@ impl AppStore {
             .as_ref()
             .filter(|u| u.is_positive())
             .and_then(|u| serde_json::to_string(u).ok());
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let todo_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM todos WHERE id = ?1)",
+                params![entry.todo_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)?;
+        if !todo_exists {
+            return Ok(());
+        }
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(run_seq), 0) + 1 FROM detection_runs WHERE todo_id = ?1",
+            params![entry.todo_id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
             "INSERT INTO detection_runs \
              (id, todo_id, run_seq, model, thinking, project_ids_json, project_names_json, \
               allow_expand, expanded, rounds, finish_reason, status, duration_ms, usage_json, \
@@ -2196,6 +2223,7 @@ impl AppStore {
                 entry.created_at,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2751,7 +2779,7 @@ mod tests {
         let reassigned = store
             .reassign_todo_projects(
                 &todo.id,
-                &[p2.id.clone()],
+                std::slice::from_ref(&p2.id),
                 &p2.path,
                 "manual",
                 "已手动改派关联项目：项目 B",
@@ -2791,7 +2819,7 @@ mod tests {
         // 终态任务仅更新项目，不改状态
         let done = store.complete_todo(&todo.id).unwrap();
         let reassigned_done = store
-            .set_todo_projects(&done.id, &[p1.id.clone()], &p1.path, "manual", "x")
+            .set_todo_projects(&done.id, std::slice::from_ref(&p1.id), &p1.path, "manual", "x")
             .unwrap();
         assert_eq!(reassigned_done.status, "done");
         assert_eq!(reassigned_done.project_ids, vec![p1.id.clone()]);
@@ -2831,7 +2859,7 @@ mod tests {
 
         // 无关联时新建自动关联
         let created = store
-            .add_auto_binding_projects("group", "cid_g1", "研发群", &targets, &[p1.id.clone()])
+            .add_auto_binding_projects("group", "cid_g1", "研发群", &targets, std::slice::from_ref(&p1.id))
             .unwrap()
             .unwrap();
         assert_eq!(created.kind, "group");
@@ -2873,7 +2901,7 @@ mod tests {
         // 禁用后尊重用户选择，不再自动写入
         store.set_binding_enabled(&saved.id, false).unwrap();
         let skipped = store
-            .add_auto_binding_projects("group", "cid_g1", "研发群", &targets, &[p2.id.clone()])
+            .add_auto_binding_projects("group", "cid_g1", "研发群", &targets, std::slice::from_ref(&p2.id))
             .unwrap();
         assert!(skipped.is_none());
         let after = store.get_binding(&saved.id).unwrap().unwrap();
@@ -3268,5 +3296,114 @@ mod tests {
         let rechecked = store.recheck_todo(&todo.id).unwrap();
         assert_eq!(rechecked.usage, Some(usage));
         assert_eq!(rechecked.usage_model, "deepseek-v4-pro");
+    }
+
+    #[test]
+    fn requeue_guards_terminal_and_unassigned_and_detection_run_skips_deleted_todo() {
+        let (_dir, store) = open_temp();
+        // 1) 终态任务不能被 requeue_todo_for_followup 复活
+        let t_done = store
+            .insert_todo_if_new(&NewTodo {
+                msg_key: "cid_g:1".into(),
+                msg_id: 1,
+                cid: "cid_g".into(),
+                conv_type: "single".into(),
+                conv_title: "张三".into(),
+                sender_id: 42,
+                sender_name: "张三".into(),
+                title: "已完结任务".into(),
+                intent: "bug".into(),
+                project_path: "D:/repo/a".into(),
+                project_ids: vec!["p1".into()],
+                routing_mode: "bound".into(),
+                routing_reason: String::new(),
+                content: "问题".into(),
+                images: vec![],
+                msg_time: 1_000,
+                trigger: "direct".into(),
+                created_at: 1_000,
+                custom_prompt: String::new(),
+                context_summary: String::new(),
+                usage: None,
+                usage_model: String::new(),
+            })
+            .unwrap()
+            .unwrap();
+        let completed = store.complete_todo(&t_done.id).unwrap();
+        assert!(!store.requeue_todo_for_followup(&t_done.id).unwrap());
+        let after_done = store.get_todo(&t_done.id).unwrap().unwrap();
+        assert_eq!(after_done.status, "done");
+        assert_eq!(after_done.completed_at, completed.completed_at);
+
+        // 2) 终态任务 save_draft / mark_copied 不刷新 updated_at，避免延长冷却窗
+        let done_ts = after_done.updated_at;
+        let drafted = store.save_draft(&t_done.id, "补充备注").unwrap();
+        assert_eq!(drafted.updated_at, done_ts);
+        let copied = store.mark_copied(&t_done.id).unwrap();
+        assert_eq!(copied.updated_at, done_ts);
+
+        // 3) 无关联项目的 stopped 任务不能被 requeue 翻回 pending
+        let t_unassigned = store
+            .insert_todo_if_new(&NewTodo {
+                msg_key: "cid_g:2".into(),
+                msg_id: 2,
+                cid: "cid_g".into(),
+                conv_type: "single".into(),
+                conv_title: "张三".into(),
+                sender_id: 42,
+                sender_name: "张三".into(),
+                title: "未匹配项目任务".into(),
+                intent: "bug".into(),
+                project_path: String::new(),
+                project_ids: vec![],
+                routing_mode: "unassigned".into(),
+                routing_reason: String::new(),
+                content: "问题".into(),
+                images: vec![],
+                msg_time: 2_000,
+                trigger: "direct".into(),
+                created_at: 2_000,
+                custom_prompt: String::new(),
+                context_summary: String::new(),
+                usage: None,
+                usage_model: String::new(),
+            })
+            .unwrap()
+            .unwrap();
+        store.stop_todo(&t_unassigned.id).unwrap();
+        assert!(!store.requeue_todo_for_followup(&t_unassigned.id).unwrap());
+        assert_eq!(
+            store.get_todo(&t_unassigned.id).unwrap().unwrap().status,
+            "stopped"
+        );
+
+        // 4) 已删除的 todo 不允许写入孤儿 detection_run
+        store.delete_todo(&t_unassigned.id).unwrap();
+        store
+            .insert_detection_run(&DetectionRunEntry {
+                id: String::new(),
+                todo_id: t_unassigned.id.clone(),
+                run_seq: 0,
+                model: "deepseek-flash".into(),
+                thinking: "default".into(),
+                project_ids: vec![],
+                project_names: vec![],
+                allow_expand: false,
+                expanded: false,
+                rounds: 1,
+                finish_reason: None,
+                status: "cancelled".into(),
+                duration_ms: 10,
+                usage: None,
+                tool_trace: vec![],
+                raw_output: String::new(),
+                report_md: None,
+                ai_reply_draft: None,
+                sql_snippet: None,
+                error: Some("cancelled".into()),
+                created_at: 3_000,
+            })
+            .unwrap();
+        assert_eq!(store.audit_stats().unwrap().detection_run_count, 0);
     }
 }

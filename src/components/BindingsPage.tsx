@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, Link2, Pencil, Plus, Search, Trash2, User, Users, X } from 'lucide-react';
 import { useApp } from '../state';
 import type { Binding, BindingKind } from '../../shared/api';
@@ -50,6 +50,18 @@ export function BindingsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<BindingForm>(EMPTY_BINDING);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setModalOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [modalOpen]);
   // 「监听类型 / cid·uid」默认收起，只在找不到会话或需要手动指定时展开
   const [showManual, setShowManual] = useState(false);
   const [query, setQuery] = useState('');
@@ -61,10 +73,7 @@ export function BindingsPage() {
 
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
 
-  const groupCount = useMemo(
-    () => bindings.filter((b) => b.kind === 'group').length,
-    [bindings],
-  );
+  const groupCount = useMemo(() => bindings.filter((b) => b.kind === 'group').length, [bindings]);
   const directCount = bindings.length - groupCount;
 
   const q = query.trim().toLowerCase();
@@ -73,9 +82,7 @@ export function BindingsPage() {
     const matched = bindings.filter((b) => {
       if (kindFilter !== 'all' && b.kind !== kindFilter) return false;
       if (!q) return true;
-      const projNames = b.projectIds
-        .map((pid) => projectMap.get(pid)?.name ?? '')
-        .join(' ');
+      const projNames = b.projectIds.map((pid) => projectMap.get(pid)?.name ?? '').join(' ');
       return `${b.targetName} ${b.targetId} ${b.hint} ${projNames}`.toLowerCase().includes(q);
     });
     const groups = sortBindings(matched.filter((b) => b.kind === 'group'));
@@ -127,13 +134,18 @@ export function BindingsPage() {
   };
 
   const removeAutoProject = async (b: Binding, pid: string) => {
+    const remaining = b.projectIds.filter((id) => id !== pid);
+    if (remaining.length === 0) {
+      toast('至少保留一个关联项目，如需清空请直接删除该关联规则', 'warning');
+      return;
+    }
     try {
       await saveBinding({
         id: b.id,
         kind: b.kind,
         targetId: b.targetId,
         targetName: b.targetName,
-        projectIds: b.projectIds.filter((id) => id !== pid),
+        projectIds: remaining,
         hint: b.hint,
         enabled: b.enabled,
       });
@@ -230,11 +242,7 @@ export function BindingsPage() {
               <span
                 key={p.id}
                 className={`proj-pill${isAuto ? ' auto' : ''}`}
-                title={
-                  isAuto
-                    ? `${p.name}（复制答案时自动关联，点击 × 移除）`
-                    : p.name
-                }
+                title={isAuto ? `${p.name}（复制答案时自动关联，点击 × 移除）` : p.name}
               >
                 <span className="binding-pill-label">{p.name}</span>
                 {isAuto && (
@@ -260,9 +268,7 @@ export function BindingsPage() {
               +{overflowProjects.length}
             </button>
           )}
-          {boundProjects.length === 0 && (
-            <span className="field-hint">未绑定有效项目</span>
-          )}
+          {boundProjects.length === 0 && <span className="field-hint">未绑定有效项目</span>}
           {b.hint && (
             <span className="binding-hint-tip">
               <InfoTip text={`专属提示词：${b.hint}`} />
@@ -272,12 +278,7 @@ export function BindingsPage() {
 
         <div className="binding-actions">
           <div className="binding-row-btns">
-            <button
-              type="button"
-              className="win-btn"
-              title="编辑关联"
-              onClick={() => openEdit(b)}
-            >
+            <button type="button" className="win-btn" title="编辑关联" onClick={() => openEdit(b)}>
               <Pencil size={13} />
             </button>
             <button
@@ -293,11 +294,7 @@ export function BindingsPage() {
               <Trash2 size={13} />
             </button>
           </div>
-          <Toggle
-            checked={b.enabled}
-            onChange={(next) => void toggleBinding(b.id, next)}
-            label="启用该关联"
-          />
+          <Toggle checked={b.enabled} onChange={(next) => void toggleBinding(b.id, next)} label="启用该关联" />
         </div>
       </div>
     );
@@ -392,8 +389,14 @@ export function BindingsPage() {
       </div>
 
       {modalOpen && (
-        <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={form.id ? '编辑会话关联' : '新增会话关联'}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
             <div className="modal-head">
               <h3>{form.id ? '编辑会话关联' : '新增会话关联'}</h3>
               <button type="button" className="win-btn" onClick={() => setModalOpen(false)}>
@@ -448,11 +451,7 @@ export function BindingsPage() {
               <div className="form-field">
                 <label className="field-label">
                   目标会话
-                  <button
-                    type="button"
-                    className="link-btn"
-                    onClick={() => setShowManual((v) => !v)}
-                  >
+                  <button type="button" className="link-btn" onClick={() => setShowManual((v) => !v)}>
                     {showManual ? '收起手动填写' : '手动填写会话 ID'}
                   </button>
                 </label>
@@ -463,18 +462,14 @@ export function BindingsPage() {
                       <select
                         className="select"
                         value={form.kind}
-                        onChange={(e) =>
-                          setForm({ ...form, kind: e.target.value as BindingKind })
-                        }
+                        onChange={(e) => setForm({ ...form, kind: e.target.value as BindingKind })}
                       >
                         <option value="group">群聊（@我时触发）</option>
                         <option value="direct">单聊联系人（发消息即触发）</option>
                       </select>
                     </div>
                     <div className="form-field">
-                      <label className="field-label">
-                        {form.kind === 'group' ? '钉钉群 cid *' : '联系人 uid *'}
-                      </label>
+                      <label className="field-label">{form.kind === 'group' ? '钉钉群 cid *' : '联系人 uid *'}</label>
                       <input
                         className="input mono"
                         value={form.targetId}
@@ -487,9 +482,7 @@ export function BindingsPage() {
                   <div className="binding-target-summary">
                     {form.targetId.trim() ? (
                       <>
-                        <span className="proj-pill">
-                          {form.kind === 'group' ? '群聊' : '单聊'}
-                        </span>
+                        <span className="proj-pill">{form.kind === 'group' ? '群聊' : '单聊'}</span>
                         <span>{form.targetName.trim() || '未命名会话'}</span>
                         <span className="field-hint mono">{form.targetId}</span>
                       </>
@@ -509,20 +502,11 @@ export function BindingsPage() {
                     {projects.map((p) => {
                       const checked = form.projectIds.includes(p.id);
                       return (
-                        <label
-                          key={p.id}
-                          className={`project-check${checked ? ' checked' : ''}`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleProjectInForm(p.id)}
-                          />
+                        <label key={p.id} className={`project-check${checked ? ' checked' : ''}`}>
+                          <input type="checkbox" checked={checked} onChange={() => toggleProjectInForm(p.id)} />
                           <div>
                             <div style={{ fontWeight: 600, fontSize: 12.5 }}>{p.name}</div>
-                            <div className="field-hint">
-                              {p.aliases.slice(0, 3).join(' · ') || p.path}
-                            </div>
+                            <div className="field-hint">{p.aliases.slice(0, 3).join(' · ') || p.path}</div>
                           </div>
                         </label>
                       );
@@ -547,12 +531,7 @@ export function BindingsPage() {
               <button type="button" className="btn" onClick={() => setModalOpen(false)}>
                 取消
               </button>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={saving}
-                onClick={() => void handleSave()}
-              >
+              <button type="button" className="btn primary" disabled={saving} onClick={() => void handleSave()}>
                 {saving ? '保存中...' : '保存关联'}
               </button>
             </div>

@@ -32,13 +32,18 @@ fn cleanup_snapshot(path: &Path) {
     }
 }
 
-fn finalize_snapshot(path: &Path) -> Result<()> {
+fn finalize_snapshot(path: &Path, wal_frames: usize) -> Result<()> {
     let conn = Connection::open(path)?;
-    let _checkpoint: (i64, i64, i64) = conn
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .map_err(|e| CoreError::msg(format!("解密后的文件不是有效的数据库（密钥错误？）：{e}")))?;
+    if busy != 0 || checkpointed != log || (wal_frames > 0 && log <= 0) {
+        return Err(CoreError::msg(format!(
+            "快照 WAL checkpoint 未完整合入（busy={busy}, log={log}, checkpointed={checkpointed}, wal_frames={wal_frames}）"
+        )));
+    }
     let _mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
     let n: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='tbconversation'",
@@ -60,7 +65,12 @@ fn finalize_snapshot(path: &Path) -> Result<()> {
 pub fn build_snapshot(account_dir: &Path, uid: &str, out_dir: &Path) -> Result<SnapshotInfo> {
     let started = Instant::now();
     fs::create_dir_all(out_dir)?;
-    let key = crypto::key_for(account_dir, uid)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700));
+    }
+    let key = zeroize::Zeroizing::new(crypto::key_for(account_dir, uid)?);
     let src = account_dir.join("DBFiles").join("dingtalk.db");
     if !src.exists() {
         return Err(CoreError::msg(format!(
@@ -74,6 +84,7 @@ pub fn build_snapshot(account_dir: &Path, uid: &str, out_dir: &Path) -> Result<S
 
     for attempt in 1..=3u64 {
         let result = (|| -> Result<usize> {
+            let sig_before = crypto::fingerprint_source(&src);
             crypto::decrypt_pages(&src, &out, &key)?;
             let wal_src = append_suffix(&src, "-wal");
             let mut frames = 0usize;
@@ -82,7 +93,11 @@ pub fn build_snapshot(account_dir: &Path, uid: &str, out_dir: &Path) -> Result<S
                     frames = crypto::decrypt_wal(&wal_src, &append_suffix(&out, "-wal"), &key)?;
                 }
             }
-            finalize_snapshot(&out)?;
+            let sig_after = crypto::fingerprint_source(&src);
+            if sig_before != sig_after {
+                return Err(CoreError::msg("拷贝快照期间钉钉源文件发生并发变更，将重试"));
+            }
+            finalize_snapshot(&out, frames)?;
             Ok(frames)
         })();
 
@@ -227,6 +242,7 @@ fn load_cached_images(conn: &Connection) -> HashMap<i64, Vec<CachedImage>> {
             continue;
         }
         // 同一张图可能有多份缓存（720p 缩略版与更高清版本），按 media_key 归组后择优。
+        // 空 url 产生的空 media_key 不作为精确匹配键，避免 `"".find` 在偏移 0 误命中任意消息。
         let media_key = media_key_from_url(&url).unwrap_or_else(|| url.trim().to_string());
         map.entry(mid).or_default().push(CachedImage {
             media_key,
@@ -240,15 +256,15 @@ fn load_cached_images(conn: &Connection) -> HashMap<i64, Vec<CachedImage>> {
 
 fn is_allowed_image_path(path: &str, allowed_roots: &[PathBuf]) -> Option<(PathBuf, u64)> {
     let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let meta = fs::metadata(trimmed).ok()?;
-    if !meta.is_file() || meta.len() == 0 {
+    if trimmed.is_empty() || allowed_roots.is_empty() {
         return None;
     }
     let canon = fs::canonicalize(trimmed).ok()?;
-    if !allowed_roots.is_empty() && !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
         return None;
     }
     Some((canon, meta.len()))
@@ -264,7 +280,11 @@ fn select_image_paths(
     let choose = |require_match: bool| {
         let mut best: HashMap<&str, (usize, String, u64)> = HashMap::new();
         for row in rows {
-            let pos = content_str.find(&row.media_key);
+            let pos = if row.media_key.is_empty() {
+                None
+            } else {
+                content_str.find(&row.media_key)
+            };
             if require_match && pos.is_none() {
                 continue;
             }
@@ -460,24 +480,30 @@ fn attachment_names(att_raw: &str, content: &Value) -> Vec<String> {
             names.push(name);
         }
     };
+    let extract_ext_fname = |item: &Value| -> Option<String> {
+        let ext = item.get("extension")?;
+        if let Some(name) = ext.get("f_name").and_then(|v| v.as_str()) {
+            return Some(name.to_string());
+        }
+        if let Some(raw) = ext.as_str() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                if let Some(name) = parsed.get("f_name").and_then(|v| v.as_str()) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        None
+    };
     if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(att_raw) {
         for item in items {
-            if let Some(name) = item
-                .get("extension")
-                .and_then(|e| e.get("f_name"))
-                .and_then(|v| v.as_str())
-            {
-                push(name.to_string());
+            if let Some(name) = extract_ext_fname(&item) {
+                push(name);
             }
         }
     }
     if let Some(items) = content.get("attachments").and_then(|v| v.as_array()) {
         for item in items {
-            let ext_name = item
-                .get("extension")
-                .and_then(|e| e.get("f_name"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            let ext_name = extract_ext_fname(item);
             let top_name = item
                 .get("filename")
                 .and_then(|v| v.as_str())
@@ -728,12 +754,15 @@ impl Snapshot {
 
         let tables: Vec<String> = {
             let mut stmt = conn.prepare(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbmsg_%'",
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbmsg\\_%' ESCAPE '\\'",
             )?;
             let mut list: Vec<String> = stmt
                 .query_map([], |row| row.get::<_, String>(0))?
                 .filter_map(|r| r.ok())
-                .filter(|n| n.len() == 9 && n.as_bytes()[6..].iter().all(|b| b.is_ascii_digit()))
+                .filter(|n| {
+                    n.strip_prefix("tbmsg_")
+                        .is_some_and(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+                })
                 .collect();
             list.sort();
             list
@@ -806,7 +835,8 @@ impl Snapshot {
                 ))
             })?;
             let my_uid_str = my_uid.to_string();
-            for (cid, kind, title, member_count, last_modify) in rows.flatten() {
+            for row in rows {
+                let (cid, kind, title, member_count, last_modify) = row?;
                 let mut conv = Conversation {
                     cid: cid.clone(),
                     conv_type: "group".into(),
@@ -952,17 +982,18 @@ impl Snapshot {
             .collect()
     }
 
-    /// 扫描 `createdAt >= since_ms` 的所有消息（按时间升序）。
+    /// 扫描 `createdAt >= since_ms` 的所有消息（按时间升序；每分表下推 LIMIT 避免全表积压解析）。
     pub fn fetch_messages(&self, since_ms: i64) -> Result<Vec<ParsedMessage>> {
         let mut out: Vec<ParsedMessage> = Vec::new();
+        let per_table_limit = MAX_MESSAGES_PER_SCAN as i64;
         for table in &self.tables {
             // 表名已在 open() 中校验为 tbmsg_ + 3 位数字
             let sql = format!(
                 "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
-                 FROM \"{table}\" WHERE createdAt >= ?1 AND recallStatus = 0 ORDER BY createdAt ASC"
+                 FROM \"{table}\" WHERE createdAt >= ?1 AND recallStatus = 0 ORDER BY createdAt ASC, mid ASC LIMIT ?2"
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map([since_ms], |row| {
+            let rows = stmt.query_map(params![since_ms, per_table_limit], |row| {
                 Ok((
                     val_i64(&row.get_ref(0)?),
                     val_string(&row.get_ref(1)?),
@@ -975,7 +1006,8 @@ impl Snapshot {
                     val_i64(&row.get_ref(8)?),
                 ))
             })?;
-            for row in rows.flatten() {
+            for row in rows {
+                let row = row?;
                 out.push(self.parse_message(
                     row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
                 ));
@@ -987,7 +1019,7 @@ impl Snapshot {
     }
 
     /// 按会话取 `[since_ms, until_ms]` 内的最近 `limit` 条消息（时间升序），用于给分诊提供上下文。
-    /// `limit > 0` 时下推 SQL `ORDER BY createdAt DESC LIMIT ?4`，避免高活跃大群全量解析后再截断。
+    /// `limit > 0` 时下推 SQL `ORDER BY createdAt DESC, mid DESC LIMIT ?4`，避免高活跃大群全量解析后再截断。
     pub fn conversation_history(
         &self,
         cid: &str,
@@ -996,28 +1028,31 @@ impl Snapshot {
         limit: usize,
     ) -> Result<Vec<ParsedMessage>> {
         let mut out: Vec<ParsedMessage> = Vec::new();
+        let clamped_limit = limit.min(i64::MAX as usize) as i64;
         for table in &self.tables {
             if limit > 0 {
                 let sql = format!(
                     "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
                      FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
-                     ORDER BY createdAt DESC LIMIT ?4"
+                     ORDER BY createdAt DESC, mid DESC LIMIT ?4"
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![cid, since_ms, until_ms, limit as i64], |row| {
-                    Ok((
-                        val_i64(&row.get_ref(0)?),
-                        val_string(&row.get_ref(1)?),
-                        val_i64(&row.get_ref(2)?),
-                        val_i64(&row.get_ref(3)?),
-                        val_i64(&row.get_ref(4)?),
-                        val_string(&row.get_ref(5)?),
-                        val_string(&row.get_ref(6)?),
-                        val_string(&row.get_ref(7)?),
-                        val_i64(&row.get_ref(8)?),
-                    ))
-                })?;
-                for row in rows.flatten() {
+                let rows =
+                    stmt.query_map(params![cid, since_ms, until_ms, clamped_limit], |row| {
+                        Ok((
+                            val_i64(&row.get_ref(0)?),
+                            val_string(&row.get_ref(1)?),
+                            val_i64(&row.get_ref(2)?),
+                            val_i64(&row.get_ref(3)?),
+                            val_i64(&row.get_ref(4)?),
+                            val_string(&row.get_ref(5)?),
+                            val_string(&row.get_ref(6)?),
+                            val_string(&row.get_ref(7)?),
+                            val_i64(&row.get_ref(8)?),
+                        ))
+                    })?;
+                for row in rows {
+                    let row = row?;
                     out.push(self.parse_message(
                         row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
                     ));
@@ -1026,7 +1061,7 @@ impl Snapshot {
                 let sql = format!(
                     "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
                      FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
-                     ORDER BY createdAt ASC"
+                     ORDER BY createdAt ASC, mid ASC"
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(params![cid, since_ms, until_ms], |row| {
@@ -1042,7 +1077,8 @@ impl Snapshot {
                         val_i64(&row.get_ref(8)?),
                     ))
                 })?;
-                for row in rows.flatten() {
+                for row in rows {
+                    let row = row?;
                     out.push(self.parse_message(
                         row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
                     ));
@@ -1069,13 +1105,13 @@ impl Snapshot {
             return Ok(Vec::new());
         }
         let since_ms = before_or_at_ms.saturating_sub(window_ms);
-        let per_table_limit = (limit.saturating_mul(2)).max(16) as i64;
+        let per_table_limit = (limit.saturating_mul(2)).max(16).min(i64::MAX as usize) as i64;
         let mut out: Vec<ParsedMessage> = Vec::new();
         for table in &self.tables {
             let sql = format!(
                 "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
                  FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
-                 ORDER BY createdAt DESC LIMIT ?4"
+                 ORDER BY createdAt DESC, mid DESC LIMIT ?4"
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(
@@ -1094,7 +1130,8 @@ impl Snapshot {
                     ))
                 },
             )?;
-            for row in rows.flatten() {
+            for row in rows {
+                let row = row?;
                 let parsed = self.parse_message(
                     row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
                 );
@@ -1158,7 +1195,9 @@ impl Snapshot {
                 }
             }
         }
-        let at_pairs_for_text = at_pairs.clone();
+        let mut at_pairs_for_text = at_pairs.clone();
+        // 按 UID 长度降序替换，防止 `@123` 截断替换 `@123456`
+        at_pairs_for_text.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         for (uid, name) in &at_pairs_for_text {
             if !name.is_empty() {
                 text = text.replace(&format!("@{uid}"), &format!("@{name}"));
@@ -1191,11 +1230,12 @@ impl Snapshot {
             .get(&sender_id)
             .map(|u| u.is_bot())
             .unwrap_or(false);
-        let images = self
+        let cached_rows = self
             .images_by_mid
             .get(&mid)
-            .map(|rows| select_image_paths(rows, content_type, &content, &self.allowed_image_roots))
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let images = select_image_paths(cached_rows, content_type, &content, &self.allowed_image_roots);
 
         ParsedMessage {
             mid,
@@ -1550,6 +1590,13 @@ mod tests {
             serde_json::json!({ "blurredPath": outside_img.to_string_lossy(), "contentType": 2 });
         let blocked = select_image_paths(&[], 2, &evil_content, &[root]);
         assert!(blocked.is_empty(), "目录边界外的 blurredPath 必须被拒绝");
+
+        // 允许根目录为空时必须 Fail-Closed，绝不放行任何本地图片路径
+        let fail_closed = select_image_paths(&[], 2, &ok_content, &[]);
+        assert!(
+            fail_closed.is_empty(),
+            "allowed_roots 为空时必须 Fail-Closed 拒绝所有图片路径"
+        );
     }
 
     #[test]

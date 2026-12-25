@@ -371,9 +371,9 @@ export function Inbox() {
           ) : (
             filtered.map((todo) => {
               const intent = INTENT_META[todo.intent] ?? INTENT_META.general;
-              const projNames = todo.projectIds
-                .map((pid) => projects.find((p) => p.id === pid)?.name)
-                .filter((n): n is string => Boolean(n));
+              const linkedProjects = todo.projectIds
+                .map((pid) => projects.find((p) => p.id === pid))
+                .filter((p): p is NonNullable<typeof p> => Boolean(p));
               const isMulti = multiSelected.has(todo.id);
               const analyzing = todo.status === 'detecting';
               const msgTs = taskMessageTime(todo);
@@ -438,14 +438,14 @@ export function Inbox() {
                   <div className="task-card-title">{todo.title || todo.content}</div>
                   <div className="task-card-excerpt">{todo.content}</div>
 
-                  {projNames.length > 0 && (
+                  {linkedProjects.length > 0 && (
                     <div className="tag-row">
-                      {projNames.slice(0, 2).map((name) => (
-                        <span key={name} className="proj-pill">
-                          {name}
+                      {linkedProjects.slice(0, 2).map((proj) => (
+                        <span key={proj.id} className="proj-pill">
+                          {proj.name}
                         </span>
                       ))}
-                      {projNames.length > 2 && <span className="proj-pill">+{projNames.length - 2}</span>}
+                      {linkedProjects.length > 2 && <span className="proj-pill">+{linkedProjects.length - 2}</span>}
                     </div>
                   )}
 

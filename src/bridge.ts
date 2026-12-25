@@ -55,20 +55,16 @@ export async function getWindowState(): Promise<WindowState> {
 /** 订阅窗口状态变更事件（最大化 / 全屏切换，用于 macOS 红绿灯左侧留白动态收起）。 */
 export async function onWindowState(handler: (state: WindowState) => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
-  let active = true;
-  let unlisten: (() => void) | undefined;
-  void listen<WindowState>('dingtalkmate://window-state', (event) => {
-    if (active && event.payload) handler(event.payload);
-  })
-    .then((fn) => {
-      if (!active) fn();
-      else unlisten = fn;
-    })
-    .catch(() => {});
-  return () => {
-    active = false;
-    unlisten?.();
-  };
+  try {
+    const unlisten = await listen<WindowState>('dingtalkmate://window-state', (event) => {
+      if (event.payload) handler(event.payload);
+    });
+    return () => {
+      unlisten();
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 /** 同步原生窗口外观（暗亮偏好、窗口底色与 Windows DWM 边框色）。 */
@@ -84,20 +80,16 @@ export async function syncNativeAppearance(theme: ThemePref, dark: boolean): Pro
 /** 订阅后端变更事件（采集到新待办 / 检测完成）；返回取消订阅函数。 */
 export async function onChanged(handler: () => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
-  let active = true;
-  let unlisten: (() => void) | undefined;
-  void listen('dingtalkmate://changed', () => {
-    if (active) handler();
-  })
-    .then((fn) => {
-      if (!active) fn();
-      else unlisten = fn;
-    })
-    .catch(() => {});
-  return () => {
-    active = false;
-    unlisten?.();
-  };
+  try {
+    const unlisten = await listen('dingtalkmate://changed', () => {
+      handler();
+    });
+    return () => {
+      unlisten();
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 /** 首帧后唤出窗口并聚焦（窗口在 tauri.conf.json 中为 visible: false）。 */

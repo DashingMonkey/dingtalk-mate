@@ -252,7 +252,7 @@ fn check_updates_with_policy(
         .map_err(|_| CoreError::msg("检查更新失败，请稍后重试。"))?;
 
     let resp = client
-        .get(url)
+        .get(url.clone())
         // GitHub API 要求所有请求带 User-Agent；缺失时会直接返回 403。
         .header(
             reqwest::header::USER_AGENT,
@@ -269,11 +269,12 @@ fn check_updates_with_policy(
         )));
     }
 
+    const MAX_FEED_BYTES: usize = 256 * 1024;
     let mut body = Vec::new();
-    resp.take(65_537)
+    resp.take((MAX_FEED_BYTES + 1) as u64)
         .read_to_end(&mut body)
         .map_err(|_| CoreError::msg("检查更新失败，请检查网络后重试。"))?;
-    if body.len() > 65_536 {
+    if body.len() > MAX_FEED_BYTES {
         return Err(CoreError::msg("更新元数据过大，已中止检查。"));
     }
 
@@ -327,6 +328,11 @@ fn check_updates_with_policy(
             "更新元数据格式无效：下载地址必须使用 HTTPS。",
         ));
     }
+    if !loopback_allowed && !is_trusted_download_host(&url, &download) {
+        return Err(CoreError::msg(
+            "更新元数据格式无效：下载地址域名与受信任的发布源不匹配。",
+        ));
+    }
 
     Ok(json!({
         "state": "available",
@@ -334,6 +340,36 @@ fn check_updates_with_policy(
         "url": download.as_str(),
         "notes": notes,
     }))
+}
+
+fn is_trusted_download_host(feed: &Url, download: &Url) -> bool {
+    let (Some(fh), Some(dh)) = (feed.host_str(), download.host_str()) else {
+        return false;
+    };
+    let fh = fh.to_ascii_lowercase();
+    let dh = dh.to_ascii_lowercase();
+    if fh == dh {
+        return true;
+    }
+    if fh == "api.github.com" || fh == "github.com" {
+        return dh == "github.com"
+            || dh == "objects.githubusercontent.com"
+            || dh == "release-assets.githubusercontent.com"
+            || dh.ends_with(".githubusercontent.com");
+    }
+    // 自定义发布源：允许相同注册域（如 updates.example.com -> downloads.example.com）
+    let registrable = |h: &str| -> Option<String> {
+        let parts: Vec<&str> = h.split('.').collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        Some(format!(
+            "{}.{}",
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        ))
+    };
+    registrable(&fh).is_some() && registrable(&fh) == registrable(&dh)
 }
 
 #[cfg(test)]
@@ -444,12 +480,23 @@ mod tests {
                 .unwrap_err();
         assert!(redirect_err.to_string().contains("HTTP 302"));
 
-        // 2. 超过 64 KiB 响应体拒绝
-        let oversize_url = spawn_once("200 OK", "", vec![b'x'; 65_537]);
+        // 2. 超过 256 KiB 响应体拒绝
+        let oversize_url = spawn_once("200 OK", "", vec![b'x'; 256 * 1024 + 1]);
         let oversize_err =
             check_updates_with_policy(Some(&oversize_url), "0.1.0", "win32", "x64", true)
                 .unwrap_err();
         assert!(oversize_err.to_string().contains("过大"));
+
+        // 2.5 下载链接宿主信任边界校验
+        let gh_feed = Url::parse("https://api.github.com/repos/a/b/releases/latest").unwrap();
+        let gh_ok = Url::parse("https://github.com/a/b/releases/download/v1.0.0/app.dmg").unwrap();
+        let gh_evil = Url::parse("https://evil.example.org/app.dmg").unwrap();
+        assert!(is_trusted_download_host(&gh_feed, &gh_ok));
+        assert!(!is_trusted_download_host(&gh_feed, &gh_evil));
+        let custom_feed = Url::parse("https://updates.example.com/feed.json").unwrap();
+        let custom_ok = Url::parse("https://downloads.example.com/app.exe").unwrap();
+        assert!(is_trusted_download_host(&custom_feed, &custom_ok));
+        assert!(!is_trusted_download_host(&custom_feed, &gh_evil));
 
         // 3. 未知字段被 deny_unknown_fields 拒绝
         let unknown_field_body = serde_json::to_vec(&json!({

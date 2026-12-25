@@ -51,16 +51,18 @@ fn main() {
     };
     println!("解析到 UID：{uid}");
 
-    let out_dir = std::env::temp_dir().join("dingtalkmate-scan");
-    // 先清理历史可能残留的明文快照文件
-    if let Ok(entries) = std::fs::read_dir(&out_dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("dingtalk_") {
-                let _ = std::fs::remove_file(entry.path());
-            }
+    let temp_dir = match tempfile::Builder::new()
+        .prefix("dingtalkmate-scan-")
+        .tempdir()
+    {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("创建临时目录失败：{err}");
+            return;
         }
-    }
-    let info = match build_snapshot(&dir, &uid, &out_dir) {
+    };
+    let out_dir = temp_dir.path();
+    let info = match build_snapshot(&dir, &uid, out_dir) {
         Ok(info) => {
             println!(
                 "解密成功：{}（{} 字节，WAL 帧 {}，耗时 {} ms）",

@@ -7,7 +7,14 @@ export default defineConfig(({ command }) => ({
     {
       name: 'dev-only-csp',
       transformIndexHtml: (html) =>
-        command === 'serve' ? html.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'") : html,
+        command === 'serve'
+          ? html
+              .replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")
+              .replace(
+                "connect-src 'self' ipc: http://ipc.localhost",
+                "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:5173",
+              )
+          : html,
     },
   ],
   base: './',

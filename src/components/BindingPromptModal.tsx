@@ -22,6 +22,18 @@ export function BindingPromptModal() {
     }
   }, [prompt]);
 
+  useEffect(() => {
+    if (!prompt) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        dismiss();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [prompt, dismiss]);
+
   if (!prompt) return null;
 
   const toggle = (pid: string) => {
@@ -39,12 +51,13 @@ export function BindingPromptModal() {
   };
 
   return (
-    <div className="modal-backdrop" onClick={dismiss}>
+    <div className="modal-backdrop" onMouseDown={dismiss}>
       <div
         className="modal binding-prompt-modal"
         role="dialog"
+        aria-modal="true"
         aria-label="是否加入关联"
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
           <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>

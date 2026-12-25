@@ -146,7 +146,8 @@ body,
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif;
   font-size: 13.5px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -359,7 +360,11 @@ textarea {
   color: var(--text);
   font-size: 12.5px;
   font-weight: 500;
-  transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.08s;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s,
+    transform 0.08s;
   white-space: nowrap;
 }
 .btn:hover:not(:disabled) {
@@ -433,7 +438,9 @@ textarea {
   font-size: 13px;
   line-height: 1.4;
   outline: none;
-  transition: border-color 0.15s, box-shadow 0.15s;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
 }
 .input,
 .select {
@@ -475,7 +482,9 @@ textarea {
   background: var(--bg-subtle);
   padding: 2px;
   position: relative;
-  transition: background 0.18s, border-color 0.18s;
+  transition:
+    background 0.18s,
+    border-color 0.18s;
   flex-shrink: 0;
 }
 .switch .knob {
@@ -515,7 +524,9 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  transition: background 0.15s, color 0.15s;
+  transition:
+    background 0.15s,
+    color 0.15s;
 }
 .segmented button.active {
   background: var(--surface);

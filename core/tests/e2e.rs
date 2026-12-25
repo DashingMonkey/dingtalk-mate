@@ -607,7 +607,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
 
     // 手动改派项目：终态任务保留原状态，仅更新关联项目与路由
     let reassigned_voided = service
-        .set_todo_projects(&other_todo.id, &[shop.id.clone()])
+        .set_todo_projects(&other_todo.id, std::slice::from_ref(&shop.id))
         .unwrap();
     assert_eq!(reassigned_voided.status, "voided");
     assert_eq!(reassigned_voided.project_ids, vec![shop.id.clone()]);
@@ -633,7 +633,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
 
     // 改派项目：清空旧结果并等待手动重跑
     let reassigned = service
-        .set_todo_projects(&stopped.id, &[rec.id.clone()])
+        .set_todo_projects(&stopped.id, std::slice::from_ref(&rec.id))
         .unwrap();
     assert_eq!(reassigned.status, "stopped");
     assert_eq!(reassigned.project_ids, vec![rec.id.clone()]);
@@ -672,7 +672,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
         })
         .unwrap();
     let reassigned_billing = service
-        .set_todo_projects(&rerun_done.id, &[billing.id.clone()])
+        .set_todo_projects(&rerun_done.id, std::slice::from_ref(&billing.id))
         .unwrap();
     assert_eq!(reassigned_billing.status, "stopped");
     assert!(reassigned_billing.report_md.is_none());
@@ -688,7 +688,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
             .is_err()
     );
     let binding = service
-        .remember_todo_projects(&rerun_done.id, &[billing.id.clone()])
+        .remember_todo_projects(&rerun_done.id, std::slice::from_ref(&billing.id))
         .unwrap()
         .unwrap();
     assert!(binding.project_ids.contains(&billing.id));

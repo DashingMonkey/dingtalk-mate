@@ -24,15 +24,7 @@ const ICONS: Record<ToastTone, typeof Info> = {
  * 悬浮或聚焦时暂停自动消失，常驻错误停留更久，同内容合并计数；
  * 离场播放向右淡退并对剩余兄弟项做 FLIP 平滑补位。
  */
-function ToastItem({
-  toast,
-  exiting,
-  dismiss,
-}: {
-  toast: Toast;
-  exiting: boolean;
-  dismiss: (id: string) => void;
-}) {
+function ToastItem({ toast, exiting, dismiss }: { toast: Toast; exiting: boolean; dismiss: (id: string) => void }) {
   const [paused, setPaused] = useState(false);
   const action = toast.action;
 
@@ -86,12 +78,7 @@ function ToastItem({
           ×{toast.count}
         </span>
       )}
-      <button
-        type="button"
-        className="toast-close"
-        aria-label="关闭通知"
-        onClick={() => dismiss(toast.id)}
-      >
+      <button type="button" className="toast-close" aria-label="关闭通知" onClick={() => dismiss(toast.id)}>
         <X size={13} />
       </button>
       {toast.ttl > 0 && (
@@ -206,10 +193,7 @@ export function Toasts() {
             if (Math.abs(dy) >= 0.5) {
               safeAnimate(
                 el,
-                [
-                  { transform: `translate3d(0, ${dy.toFixed(1)}px, 0)` },
-                  { transform: 'translate3d(0, 0, 0)' },
-                ],
+                [{ transform: `translate3d(0, ${dy.toFixed(1)}px, 0)` }, { transform: 'translate3d(0, 0, 0)' }],
                 { duration: 240, easing: MOTION_EASE },
               );
             }
@@ -251,7 +235,11 @@ export function Toasts() {
           });
         };
         if (!anim) removeExited();
-        else void finishAnimations([anim]).then(removeExited);
+        else
+          void finishAnimations([anim]).then((completed) => {
+            // 若动画因同内容重新触发而被 cancel() 中断，不可误删刚恢复的新通知
+            if (completed) removeExited();
+          });
       }
     }
 

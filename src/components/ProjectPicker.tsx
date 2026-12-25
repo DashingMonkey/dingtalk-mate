@@ -10,7 +10,7 @@ import { ScrollArea } from './ScrollArea';
  * 点击项目名弹出全量项目库（支持多选），应用后更新任务路由；
  * 选好项目后再点「重新分析」即可按新项目重新分析。
  */
-export function ProjectPicker({ todo }: { todo: Todo }) {
+export function ProjectPicker({ todo, onProjectsReassigned }: { todo: Todo; onProjectsReassigned?: () => void }) {
   const projects = useApp((s) => s.projects);
   const setTodoProjects = useApp((s) => s.setTodoProjects);
   const toast = useApp((s) => s.toast);
@@ -73,7 +73,10 @@ export function ProjectPicker({ todo }: { todo: Todo }) {
     setSaving(true);
     try {
       const ok = await setTodoProjects(todo.id, selected);
-      if (ok) setOpen(false);
+      if (ok) {
+        onProjectsReassigned?.();
+        setOpen(false);
+      }
     } finally {
       setSaving(false);
     }

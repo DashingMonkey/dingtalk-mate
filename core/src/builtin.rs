@@ -38,6 +38,7 @@ const MAX_FILE_BYTES: u64 = 1_500_000;
 const MAX_LARGE_FILE_READ_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_SINGLE_FILE_SEARCH_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES: usize = 64 * 1024;
+const MAX_GIT_PIPE_BYTES: u64 = 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 60;
 const MAX_MATCHES_PER_FILE: usize = 6;
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -74,21 +75,45 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// 读取本地图片并编码为 OpenAI 兼容的 `image_url` data URL（base64），
-/// 与 Cline / Continue / Open WebUI 等主流客户端的多模态传图方式一致。
-fn image_content_part(path: &str, used_bytes: &mut u64, seen: &mut std::collections::HashSet<String>) -> Option<Value> {
+/// 若提供了 `allowed_roots` 则强制做 Fail-Closed 目录白名单二次校验，并用 `.take(MAX+1)` 防止读取期间文件膨胀。
+fn image_content_part(
+    path: &str,
+    allowed_roots: Option<&[PathBuf]>,
+    used_bytes: &mut u64,
+    seen: &mut std::collections::HashSet<String>,
+) -> Option<Value> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+    if trimmed.is_empty() {
         return None;
     }
-    let path_ref = Path::new(trimmed);
-    let meta = fs::metadata(path_ref).ok()?;
+    let canon = fs::canonicalize(trimmed).ok()?;
+    if let Some(roots) = allowed_roots {
+        if roots.is_empty() || !roots.iter().any(|r| canon.starts_with(r)) {
+            return None;
+        }
+    }
+    let canon_key = canon.to_string_lossy().to_string();
+    if !seen.insert(canon_key) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
         return None;
     }
     if used_bytes.saturating_add(meta.len()) > MAX_IMAGE_TOTAL_BYTES {
         return None;
     }
-    let bytes = fs::read(path_ref).ok()?;
+    let file = fs::File::open(&canon).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_IMAGE_FILE_BYTES) as usize);
+    file.take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty()
+        || bytes.len() as u64 > MAX_IMAGE_FILE_BYTES
+        || used_bytes.saturating_add(bytes.len() as u64) > MAX_IMAGE_TOTAL_BYTES
+    {
+        return None;
+    }
     let mime = sniff_image_mime(&bytes)?;
     *used_bytes += bytes.len() as u64;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -103,6 +128,7 @@ fn image_content_part(path: &str, used_bytes: &mut u64, seen: &mut std::collecti
 fn build_multimodal_content(
     text: String,
     labeled_images: &[(String, String)],
+    allowed_roots: Option<&[PathBuf]>,
 ) -> Value {
     let mut used_bytes = 0u64;
     let mut seen = std::collections::HashSet::new();
@@ -112,7 +138,8 @@ fn build_multimodal_content(
         if images_added >= MAX_IMAGES_PER_REQUEST {
             break;
         }
-        let Some(image_part) = image_content_part(path, &mut used_bytes, &mut seen) else {
+        let Some(image_part) = image_content_part(path, allowed_roots, &mut used_bytes, &mut seen)
+        else {
             continue;
         };
         if !label.trim().is_empty() {
@@ -590,7 +617,13 @@ fn extract_code_block(text: &str) -> Option<String> {
             }
         }
     }
-    if trimmed.len() >= 10 {
+    // 无代码围栏时必须包含真实 SQL 关键字，避免把「无相关 SQL 语句」等纯中文说明误渲染成 SQL 卡片
+    let upper = trimmed.to_ascii_uppercase();
+    const SQL_KWS: &[&str] = &[
+        "SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "ALTER ", "WITH ", "MERGE ",
+        "SELECT\n", "WITH\n",
+    ];
+    if trimmed.chars().count() >= 10 && SQL_KWS.iter().any(|kw| upper.contains(kw)) {
         Some(trimmed.to_string())
     } else {
         None
@@ -627,10 +660,26 @@ pub fn parse_output_for_intent(
     let mut report = Vec::<String>::new();
     let mut sql = Vec::<String>::new();
     let mut reply = Vec::<String>::new();
+    let mut in_fence: Option<&str> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("## ") {
+        let fence_marker = if trimmed.starts_with("```") {
+            Some("```")
+        } else if trimmed.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        if let Some(marker) = fence_marker {
+            if let Some(open) = in_fence {
+                if open == marker {
+                    in_fence = None;
+                }
+            } else {
+                in_fence = Some(marker);
+            }
+        } else if in_fence.is_none() && trimmed.starts_with("## ") {
             let heading = trimmed.trim_start_matches('#').trim();
             if heading.contains("建议回复") || heading.contains("回复草稿") {
                 section = "reply";
@@ -894,21 +943,58 @@ fn is_pinned_steer_or_routing(message: &Value) -> bool {
     }
 }
 
+fn extract_user_message_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| {
+                if p.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    p.get("text").and_then(|v| v.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// 追加 `user` 提示消息：绝不改动索引 0/1（system 与 initial_user，以保护 KV 缓存前缀），
-/// 仅当索引 ≥2 的上一条也是纯文本 `user` 消息时合并文本，避免多条相邻提示触发角色交替校验失败。
+/// 当索引 ≥2 的上一条也是 `user` 消息时自动合并（兼容纯文本与多模态数组），杜绝相邻 `user` 角色报错。
 fn push_user_message(messages: &mut Vec<Value>, msg: Value) {
-    if messages.len() > 2 {
-        let incoming_text = msg
-            .get("content")
+    if messages.len() > 2
+        && messages
+            .last()
+            .and_then(|m| m.get("role"))
             .and_then(|v| v.as_str())
-            .map(str::to_string);
-        if let (Some(new_text), Some(last)) = (incoming_text, messages.last_mut()) {
-            if last.get("role").and_then(|v| v.as_str()) == Some("user") {
-                if let Some(prev_text) = last.get("content").and_then(|v| v.as_str()) {
-                    let merged = format!("{prev_text}\n\n{new_text}");
-                    last["content"] = json!(merged);
+            == Some("user")
+    {
+        if let Some(last) = messages.last_mut() {
+            let prev = last.get("content").cloned();
+            let next = msg.get("content").cloned();
+            match (prev, next) {
+                (Some(Value::String(a)), Some(Value::String(b))) => {
+                    last["content"] = json!(format!("{a}\n\n{b}"));
                     return;
                 }
+                (Some(Value::Array(mut arr)), Some(Value::String(b))) => {
+                    arr.push(json!({ "type": "text", "text": b }));
+                    last["content"] = Value::Array(arr);
+                    return;
+                }
+                (Some(Value::String(a)), Some(Value::Array(mut arr))) => {
+                    arr.insert(0, json!({ "type": "text", "text": a }));
+                    last["content"] = Value::Array(arr);
+                    return;
+                }
+                (Some(Value::Array(mut a)), Some(Value::Array(b))) => {
+                    a.extend(b);
+                    last["content"] = Value::Array(a);
+                    return;
+                }
+                _ => {}
             }
         }
     }
@@ -917,8 +1003,10 @@ fn push_user_message(messages: &mut Vec<Value>, msg: Value) {
 
 /// 保 KV Prefix Cache 的滞后批量上下文裁剪（参考 OpenCode / Manus Context Engineering）：
 /// - 总长度未超 `budget` 时完全不动前缀，保持 100% Append-Only 缓存命中；
-/// - 一旦超过 `budget`，一次性裁回至 `55%` 目标水位（整组淘汰旧 assistant/tool 对，保证 `tool_call_id` 配对完整），
-///   永久保留中途注入的 `steer` 追问消息与路由升级通知，并使用静态提示文本，使接下来多轮重新恢复高 KV Cache 命中。
+/// - 一旦超过 `budget`，一次性裁回至 `55%` 目标水位（整组按时间顺序保留最近轮次，保证 `tool_call_id` 配对完整）：
+///   - 位于保留轮次内的最新 `steer` 追问保持原时间顺序不倒移、不留下孤立 `assistant` 尾消息；
+///   - 若较早被裁掉的轮次中含 `steer` 追问或路由升级通知，将其摘要并入单一 `【上下文压缩】` 提示；
+///   - 插入极简桥接 `assistant` 保证严格角色交替（`system -> user -> assistant -> user(压缩) -> assistant...`）。
 fn prune_context(messages: &mut Vec<Value>, budget: usize) -> bool {
     if messages.len() <= 2 {
         return false;
@@ -930,28 +1018,21 @@ fn prune_context(messages: &mut Vec<Value>, budget: usize) -> bool {
     let target_budget = (budget * 55 / 100).max(1);
     let system = messages[0].clone();
     let initial_user = messages[1].clone();
-    let mut pinned_users: Vec<Value> = Vec::new();
-    let mut rest: Vec<Value> = Vec::new();
-    for msg in messages.drain(2..) {
-        if is_context_notice(&msg) {
-            continue;
-        }
-        if is_pinned_steer_or_routing(&msg) {
-            pinned_users.push(msg);
-        } else {
-            rest.push(msg);
-        }
-    }
-    let pinned_cost: usize = pinned_users.iter().map(message_context_cost).sum();
-    let head_cost = message_context_cost(&system) + message_context_cost(&initial_user) + pinned_cost;
+    let rest: Vec<Value> = messages
+        .drain(2..)
+        .filter(|m| {
+            !is_context_notice(m)
+                && !(m.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                    && m.get("content").and_then(|v| v.as_str())
+                        == Some("已收到问题，正在结合代码库检索分析。")
+                    && m.get("tool_calls").is_none())
+        })
+        .collect();
     if rest.is_empty() {
-        let mut rebuilt = vec![system, initial_user];
-        for p in pinned_users {
-            push_user_message(&mut rebuilt, p);
-        }
-        *messages = rebuilt;
+        *messages = vec![system, initial_user];
         return false;
     }
+
     let mut groups: Vec<Vec<Value>> = Vec::new();
     for msg in rest {
         let is_assistant = msg.get("role").and_then(|v| v.as_str()) == Some("assistant");
@@ -961,39 +1042,77 @@ fn prune_context(messages: &mut Vec<Value>, budget: usize) -> bool {
             group.push(msg);
         }
     }
+
+    let head_cost = message_context_cost(&system) + message_context_cost(&initial_user);
     let total_groups = groups.len();
     let mut used = head_cost;
-    let mut kept_rev: Vec<Vec<Value>> = Vec::new();
-    for group in groups.into_iter().rev() {
+    let mut keep_count = 0usize;
+    for group in groups.iter().rev() {
         let cost: usize = group.iter().map(message_context_cost).sum();
-        // 至少保留最近一组，避免把当前轮工具结果全部裁掉
-        if !kept_rev.is_empty() && used.saturating_add(cost) > target_budget {
+        if keep_count > 0 && used.saturating_add(cost) > target_budget {
             break;
         }
         used = used.saturating_add(cost);
-        kept_rev.push(group);
+        keep_count += 1;
     }
-    let dropped = total_groups.saturating_sub(kept_rev.len());
-    let mut rebuilt = Vec::with_capacity(kept_rev.len() * 2 + pinned_users.len() + 3);
+    let dropped_count = total_groups.saturating_sub(keep_count);
+    let mut dropped_steers: Vec<String> = Vec::new();
+    for group in groups.iter().take(dropped_count) {
+        for m in group {
+            if is_pinned_steer_or_routing(m) {
+                let txt = extract_user_message_text(m);
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    dropped_steers.push(truncate_chars(trimmed, 600));
+                }
+            }
+        }
+    }
+
+    let mut rebuilt = Vec::with_capacity(keep_count * 2 + 4);
     rebuilt.push(system);
     rebuilt.push(initial_user);
-    for p in pinned_users {
-        push_user_message(&mut rebuilt, p);
-    }
-    if dropped > 0 {
-        push_user_message(
-            &mut rebuilt,
-            json!({
-                "role": "user",
-                "content": "【上下文压缩】为控制上下文长度，已批量省略较早的工具调用与结果，仅保留最近记录；请基于已有线索继续检索或收敛输出最终结论。"
-            }),
+    if dropped_count > 0 {
+        let mut notice = String::from(
+            "【上下文压缩】为控制上下文长度，已批量省略较早的工具调用与结果，仅保留最近记录；请基于已有线索继续检索或收敛输出最终结论。",
         );
+        if !dropped_steers.is_empty() {
+            notice.push_str("\n\n【较早轮次收到的追问/路由通知（已保留）】\n");
+            notice.push_str(&dropped_steers.join("\n---\n"));
+        }
+        rebuilt.push(json!({
+            "role": "assistant",
+            "content": "已收到问题，正在结合代码库检索分析。"
+        }));
+        rebuilt.push(json!({
+            "role": "user",
+            "content": notice
+        }));
     }
-    for group in kept_rev.into_iter().rev() {
-        rebuilt.extend(group);
+    for group in groups.into_iter().skip(dropped_count) {
+        for msg in group {
+            if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
+                push_user_message(&mut rebuilt, msg);
+            } else {
+                rebuilt.push(msg);
+            }
+        }
+    }
+    // 兜底：若末尾意外是无 tool_calls 的 assistant（非工具响应态），补一条短 user 引导防止网关拒绝
+    if rebuilt
+        .last()
+        .is_some_and(|m| {
+            m.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                && m.get("tool_calls").is_none()
+        })
+    {
+        rebuilt.push(json!({
+            "role": "user",
+            "content": "请基于以上线索继续完成最终「定位结论」与「建议回复」。"
+        }));
     }
     *messages = rebuilt;
-    dropped > 0
+    dropped_count > 0
 }
 
 // --------------------------------------------------------------------------- tools (Multi-Project Read-Only)
@@ -1178,8 +1297,8 @@ fn reject_hidden_path(normalized: &str) -> Result<()> {
     Ok(())
 }
 
-/// 在 `--` 之后追加可见文件 pathspec：无论是否指定路径，始终追加点文件/点目录排除规则，
-/// 防止 `path: "*.env"` 这类 glob pathspec 绕过 read_file 的点文件限制把 `.env`、`.git/config` 带出。
+/// 在 `--` 之后追加可见文件 pathspec：无论是否指定路径，始终追加点文件与点目录递归排除规则，
+/// 防止 `git grep`/`git log`/`git diff` 泄露 `.env`、`.secrets/prod.yaml`、`.github/workflows/` 等隐藏内容。
 fn push_visible_pathspec(cmd_args: &mut Vec<String>, path: Option<String>) {
     cmd_args.push("--".into());
     match path {
@@ -1188,6 +1307,8 @@ fn push_visible_pathspec(cmd_args: &mut Vec<String>, path: Option<String>) {
     }
     cmd_args.push(":(exclude,glob).*".into());
     cmd_args.push(":(exclude,glob)**/.*".into());
+    cmd_args.push(":(exclude,glob).*/**".into());
+    cmd_args.push(":(exclude,glob)**/.*/**".into());
 }
 
 fn resolve_in_root(root: &Path, rel: &str) -> Result<PathBuf> {
@@ -1408,19 +1529,41 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8
     thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut buf);
+            let _ = (&mut p).take(MAX_GIT_PIPE_BYTES).read_to_end(&mut buf);
+            // 读完上限后丢弃剩余管道数据，避免子进程阻塞在写管道，同时杜绝大 diff 爆内存
+            let _ = std::io::copy(&mut p, &mut std::io::sink());
         }
         buf
     })
 }
 
-fn run_git(root: &Path, args: &[String], timeout: Duration) -> Result<GitOutput> {
+fn run_git(
+    root: &Path,
+    args: &[String],
+    timeout: Duration,
+    budget: ToolBudget<'_>,
+) -> Result<GitOutput> {
+    budget.check()?;
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(root)
         .arg("--no-pager")
         .arg("-c")
         .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("diff.external=")
+        .arg("-c")
+        .arg("credential.helper=")
+        .arg("-c")
+        .arg("filter.lfs.smudge=")
+        .arg("-c")
+        .arg("filter.lfs.process=")
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1438,11 +1581,21 @@ fn run_git(root: &Path, args: &[String], timeout: Duration) -> Result<GitOutput>
         .map_err(|e| CoreError::msg(format!("无法启动 git：{e}")))?;
     let out_handle = drain(child.stdout.take());
     let err_handle = drain(child.stderr.take());
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
+    if let Some(budget_dl) = budget.deadline {
+        deadline = deadline.min(budget_dl);
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if let Err(e) = budget.check() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(e);
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1454,6 +1607,9 @@ fn run_git(root: &Path, args: &[String], timeout: Duration) -> Result<GitOutput>
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
                 return Err(CoreError::msg(format!("等待 git 结束失败：{e}")));
             }
         }
@@ -1472,16 +1628,19 @@ fn validate_ref(input: &str) -> Result<String> {
     if r.is_empty() {
         return Err(CoreError::msg("ref 不能为空"));
     }
-    if r.len() > 200 || r.starts_with('-') {
+    if r.len() > 200
+        || r.starts_with('-')
+        || r.contains(':')
+        || r.contains("@{")
+        || r.contains("..")
+        || r.contains("//")
+    {
         return Err(CoreError::msg("非法的 ref"));
     }
-    if r.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\0' | ';' | '&' | '|' | '$' | '`' | '<' | '>' | '"' | '\'' | '\\'
-            )
-    }) {
+    if !r
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'~' | b'^'))
+    {
         return Err(CoreError::msg("ref 含有非法字符"));
     }
     Ok(r.to_string())
@@ -1571,10 +1730,10 @@ impl ToolBox {
             "search_code" => self.search_code(args, false, budget),
             "search_sql" => self.search_code(args, true, budget),
             "git_branches" => self.git_branches(args, budget),
-            "git_show" => self.git_show(args),
+            "git_show" => self.git_show(args, budget),
             "git_grep" => self.git_grep(args, budget),
             "git_log" => self.git_log(args, budget),
-            "git_diff" => self.git_diff(args),
+            "git_diff" => self.git_diff(args, budget),
             other => Err(CoreError::msg(format!("未知工具：{other}"))),
         }?;
         budget.check()?;
@@ -2020,7 +2179,7 @@ impl ToolBox {
         Ok(truncate_chars(&out, MAX_TOOL_OUTPUT_CHARS))
     }
 
-    fn git_branches_for_repo(repo_root: &Path) -> Result<String> {
+    fn git_branches_for_repo(repo_root: &Path, budget: ToolBudget<'_>) -> Result<String> {
         let res = run_git(
             repo_root,
             &[
@@ -2030,6 +2189,7 @@ impl ToolBox {
                 "refs/remotes".into(),
             ],
             GIT_TIMEOUT,
+            budget,
         )?;
         if !res.success {
             return Err(CoreError::msg(format!(
@@ -2041,6 +2201,7 @@ impl ToolBox {
             repo_root,
             &["rev-parse".into(), "--abbrev-ref".into(), "HEAD".into()],
             GIT_TIMEOUT,
+            budget,
         )
         .ok()
         .filter(|o| o.success)
@@ -2070,11 +2231,12 @@ impl ToolBox {
                 let mut last_err: Option<CoreError> = None;
                 for (name, repo_root) in &sub_repos {
                     budget.check()?;
-                    match Self::git_branches_for_repo(repo_root) {
+                    match Self::git_branches_for_repo(repo_root, budget) {
                         Ok(info) => {
                             any_ok = true;
                             sections.push(format!("=== 子仓库：{name} ===\n{info}"));
                         }
+                        Err(e) if e.is_cancelled() => return Err(e),
                         Err(e) => last_err = Some(e),
                     }
                 }
@@ -2093,10 +2255,10 @@ impl ToolBox {
             }
         }
         let (repo_root, _) = self.resolve_git_target(path)?;
-        Self::git_branches_for_repo(&repo_root)
+        Self::git_branches_for_repo(&repo_root, budget)
     }
 
-    fn git_show(&self, args: &Value) -> Result<String> {
+    fn git_show(&self, args: &Value, budget: ToolBudget<'_>) -> Result<String> {
         let rev = validate_ref(&arg_str(args, "ref"))?;
         let raw_path = validate_rel_path(&arg_str(args, "path"))?;
         let (repo_root, path) = self.resolve_git_target(raw_path)?;
@@ -2105,11 +2267,13 @@ impl ToolBox {
                 &repo_root,
                 &["show".into(), format!("{rev}:{p}")],
                 GIT_TIMEOUT,
+                budget,
             )?,
             None => run_git(
                 &repo_root,
                 &["ls-tree".into(), "-r".into(), "--name-only".into(), rev],
                 GIT_TIMEOUT,
+                budget,
             )?,
         };
         if !res.success {
@@ -2161,7 +2325,7 @@ impl ToolBox {
                 cmd_args.push(r.clone());
             }
             push_visible_pathspec(&mut cmd_args, sub_path);
-            let res = run_git(repo_root, &cmd_args, Duration::from_secs(25))?;
+            let res = run_git(repo_root, &cmd_args, Duration::from_secs(25), budget)?;
             if res.success {
                 return Ok(Some(res.stdout));
             }
@@ -2190,6 +2354,7 @@ impl ToolBox {
                         Ok(None) => {
                             any_ok = true;
                         }
+                        Err(e) if e.is_cancelled() => return Err(e),
                         Err(e) => last_err = Some(e),
                     }
                 }
@@ -2245,7 +2410,7 @@ impl ToolBox {
                 cmd_args.push(r.clone());
             }
             push_visible_pathspec(&mut cmd_args, sub_path);
-            let res = run_git(repo_root, &cmd_args, GIT_TIMEOUT)?;
+            let res = run_git(repo_root, &cmd_args, GIT_TIMEOUT, budget)?;
             if !res.success {
                 return Err(CoreError::msg(format!(
                     "git log 失败：{}",
@@ -2270,6 +2435,7 @@ impl ToolBox {
                                 sections.push(format!("=== 子仓库：{name} ===\n{out}"));
                             }
                         }
+                        Err(e) if e.is_cancelled() => return Err(e),
                         Err(e) => last_err = Some(e),
                     }
                 }
@@ -2294,7 +2460,7 @@ impl ToolBox {
         Ok(truncate_chars(&run_one(&repo_root, sub_path)?, MAX_TOOL_OUTPUT_CHARS))
     }
 
-    fn git_diff(&self, args: &Value) -> Result<String> {
+    fn git_diff(&self, args: &Value, budget: ToolBudget<'_>) -> Result<String> {
         let from = validate_ref(&arg_str(args, "from"))?;
         let to_raw = arg_str(args, "to");
         let raw_path = validate_rel_path(&arg_str(args, "path"))?;
@@ -2315,7 +2481,7 @@ impl ToolBox {
             cmd_args.push(format!("{from}...{to}"));
         }
         push_visible_pathspec(&mut cmd_args, sub_path);
-        let res = run_git(&repo_root, &cmd_args, Duration::from_secs(25))?;
+        let res = run_git(&repo_root, &cmd_args, Duration::from_secs(25), budget)?;
         if !res.success {
             return Err(CoreError::msg(format!(
                 "git diff 失败：{}",
@@ -2707,10 +2873,11 @@ impl<'a> ChatClient<'a> {
                                 ));
                             }
                         }
-                        if sleep_cancellable(delay, cancel) {
-                            network_attempt += 1;
-                            continue;
+                        if !sleep_cancellable(delay, cancel) {
+                            return Err(CoreError::cancelled());
                         }
+                        network_attempt += 1;
+                        continue;
                     }
                     return Err(last_err);
                 }
@@ -2856,6 +3023,8 @@ pub struct TriageContext<'a> {
     pub now_ms: i64,
     pub history: &'a [HistoryMessage],
     pub images: &'a [String],
+    /// 允许读取多模态图片的根目录白名单（Some 时强制 Fail-Closed 二次校验）
+    pub allowed_image_roots: Option<&'a [PathBuf]>,
     pub bound_projects: &'a [Project],
     pub all_projects: &'a [Project],
     pub unfinished_todos: &'a [Todo],
@@ -3162,7 +3331,9 @@ pub fn triage_message_with_trace(
             if parts.len() >= MAX_IMAGES_PER_REQUEST {
                 break;
             }
-            if let Some(part) = image_content_part(path, &mut used_bytes, &mut seen) {
+            if let Some(part) =
+                image_content_part(path, ctx.allowed_image_roots, &mut used_bytes, &mut seen)
+            {
                 parts.push(part);
             }
         }
@@ -3485,11 +3656,17 @@ pub fn heuristic_triage(ctx: &TriageContext<'_>) -> TriageDecision {
                 "未匹配到合适的项目，请手动选择关联项目后点击「重新分析」".into(),
             )
         }
-    } else {
+    } else if !ctx.bound_projects.is_empty() {
         (
             ctx.bound_projects.iter().map(|p| p.id.clone()).collect(),
             "bound".into(),
             format!("按会话「{}」关联项目定位", ctx.conv_title),
+        )
+    } else {
+        (
+            Vec::new(),
+            "unassigned".into(),
+            "未匹配到合适的项目，请手动选择关联项目后点击「重新分析」".into(),
         )
     };
 
@@ -3888,7 +4065,10 @@ fn collect_accessed_files(
 }
 
 /// 将运行中注入的 `SteerMessage` 列表构造为多模态/文本 `user` 消息（OpenClaw `steer` 模式）。
-fn build_steer_user_message(steers: &[SteerMessage]) -> Value {
+fn build_steer_user_message(
+    steers: &[SteerMessage],
+    allowed_image_roots: Option<&[PathBuf]>,
+) -> Value {
     let lines = steers
         .iter()
         .map(|s| format!("[{}] {}：{}", format_time(s.msg_time), s.sender_name, s.content))
@@ -3912,7 +4092,7 @@ fn build_steer_user_message(steers: &[SteerMessage]) -> Value {
     );
     json!({
         "role": "user",
-        "content": build_multimodal_content(prompt, &labeled_images),
+        "content": build_multimodal_content(prompt, &labeled_images, allowed_image_roots),
     })
 }
 
@@ -3957,6 +4137,39 @@ pub fn run_detection_with_steer<F>(
     cancel: &AtomicBool,
     rounds_completed: Option<&AtomicU32>,
     steer_state: Option<&Mutex<SteerState>>,
+    on_round_usage: F,
+) -> DetectionOutcome
+where
+    F: FnMut(&TokenUsage),
+{
+    run_detection_with_steer_and_roots(
+        settings,
+        api_key,
+        todo,
+        projects,
+        all_projects,
+        allow_expand,
+        cancel,
+        rounds_completed,
+        steer_state,
+        None,
+        on_round_usage,
+    )
+}
+
+/// Stage 2（含运行中追问注入 `steer` + 图片根目录白名单二次校验 + 已完成轮次计数 + 逐轮用量回调）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_detection_with_steer_and_roots<F>(
+    settings: &ModelSettings,
+    api_key: &str,
+    todo: &Todo,
+    projects: &[Project],
+    all_projects: &[Project],
+    allow_expand: bool,
+    cancel: &AtomicBool,
+    rounds_completed: Option<&AtomicU32>,
+    steer_state: Option<&Mutex<SteerState>>,
+    allowed_image_roots: Option<&[PathBuf]>,
     mut on_round_usage: F,
 ) -> DetectionOutcome
 where
@@ -4064,7 +4277,8 @@ where
         ));
     }
     let image_entries = todo_image_entries(todo);
-    let user_content = build_multimodal_content(build_user_prompt(todo), &image_entries);
+    let user_content =
+        build_multimodal_content(build_user_prompt(todo), &image_entries, allowed_image_roots);
     let mut messages: Vec<Value> = vec![
         json!({ "role": "system", "content": sys_prompt }),
         json!({ "role": "user", "content": user_content }),
@@ -4125,7 +4339,10 @@ where
                 })
                 .unwrap_or_default();
             if !pending_steers.is_empty() {
-                push_user_message(&mut messages, build_steer_user_message(&pending_steers));
+                push_user_message(
+                    &mut messages,
+                    build_steer_user_message(&pending_steers, allowed_image_roots),
+                );
             }
         }
         if !wrap_up_prompted && max_rounds >= 3 && round + 1 >= wrap_up_round {
@@ -4216,7 +4433,7 @@ where
                         .unwrap_or_default();
                     if !mid_steers.is_empty() {
                         messages.push(json!({ "role": "assistant", "content": content }));
-                        messages.push(build_steer_user_message(&mid_steers));
+                        messages.push(build_steer_user_message(&mid_steers, allowed_image_roots));
                         continue;
                     }
                 }
@@ -4831,6 +5048,7 @@ mod tests {
             now_ms: 0,
             history: &[],
             images: &[],
+            allowed_image_roots: None,
             bound_projects: &[],
             all_projects: &projects,
             unfinished_todos: &[],
@@ -4963,7 +5181,7 @@ mod tests {
             "【附图】张三 发送的图片：".to_string(),
             png.to_string_lossy().to_string(),
         )];
-        let content = build_multimodal_content("看看这个截图".into(), &entries);
+        let content = build_multimodal_content("看看这个截图".into(), &entries, None);
         let Value::Array(parts) = content else {
             panic!("有图片时应输出 content 数组");
         };
@@ -4987,6 +5205,7 @@ mod tests {
                 "【附图】".into(),
                 "D:/not-exists/definitely-missing.png".into(),
             )],
+            None,
         );
         assert_eq!(content, Value::String("纯文本".into()));
     }
@@ -5637,12 +5856,15 @@ mod tests {
             json!({ "role": "user", "content": "初始提问" }),
             json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c1" }] }),
             json!({ "role": "tool", "tool_call_id": "c1", "content": "x".repeat(400) }),
-            build_steer_user_message(&[SteerMessage {
-                sender_name: "张三".into(),
-                msg_time: 1000,
-                content: "关键追问：仅在生产环境 2.4 分支复现".into(),
-                images: vec![],
-            }]),
+            build_steer_user_message(
+                &[SteerMessage {
+                    sender_name: "张三".into(),
+                    msg_time: 1000,
+                    content: "关键追问：仅在生产环境 2.4 分支复现".into(),
+                    images: vec![],
+                }],
+                None,
+            ),
             json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c2" }] }),
             json!({ "role": "tool", "tool_call_id": "c2", "content": "y".repeat(400) }),
             json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c3" }] }),
@@ -5822,5 +6044,182 @@ mod tests {
             .unwrap();
         assert!(read_out.contains("单行过长已截断"));
         assert!(read_out.contains("second_line"));
+    }
+
+    #[test]
+    fn git_sandbox_blocks_hidden_dirs_colon_ref_and_malicious_fsmonitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git must be installed for tests");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "tester"]);
+        fs::create_dir_all(root.join(".secrets")).unwrap();
+        fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".secrets/prod.yaml"), "DB_PASS=SUPER_SECRET_HIDDEN_TOKEN\n").unwrap();
+        fs::write(
+            root.join(".github/workflows/ci.yml"),
+            "env: SUPER_SECRET_HIDDEN_TOKEN\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/app.rs"), "pub fn hello() { /* visible */ }\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        // 注入恶意 core.fsmonitor 到 .git/config：只读 git 工具必须彻底禁止执行
+        let pwn_marker = root.join("fsmonitor_pwned.txt");
+        let hook_cmd = format!("touch \"{}\"", pwn_marker.display());
+        run(&["config", "core.fsmonitor", &hook_cmd]);
+
+        let tb = ToolBox::new("sec", root).unwrap();
+
+        // 1) 隐藏目录内的普通文件绝不能被 git_grep 泄露
+        let grep_out = tb
+            .execute("git_grep", &json!({ "pattern": "SUPER_SECRET_HIDDEN_TOKEN" }))
+            .unwrap();
+        assert!(
+            !grep_out.contains("SUPER_SECRET_HIDDEN_TOKEN") && !grep_out.contains("prod.yaml"),
+            "隐藏目录内文件不得被 git_grep 泄露：{grep_out}"
+        );
+
+        // 2) ref 含冒号（HEAD:.secrets）必须被 validate_ref 拒绝
+        assert!(
+            tb.execute(
+                "git_grep",
+                &json!({ "pattern": "SUPER_SECRET", "ref": "HEAD:.secrets" })
+            )
+            .is_err(),
+            "带冒号的子树 ref 必须被拒绝"
+        );
+        assert!(
+            tb.execute("git_show", &json!({ "ref": "HEAD:.secrets" }))
+                .is_err(),
+            "git_show(HEAD:.secrets) 必须被拒绝"
+        );
+
+        // 3) 运行 git_diff（对比工作区）不得触发 .git/config 中的 core.fsmonitor
+        fs::write(root.join("src/app.rs"), "pub fn hello() { /* changed */ }\n").unwrap();
+        let diff_out = tb.execute("git_diff", &json!({ "from": "HEAD" })).unwrap();
+        assert!(diff_out.contains("changed"));
+        assert!(
+            !pwn_marker.exists(),
+            "恶意 .git/config core.fsmonitor 绝不能被只读 git 工具执行"
+        );
+    }
+
+    #[test]
+    fn image_content_part_fail_closed_with_empty_or_outside_roots() {
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ok_img = allowed.path().join("ok.png");
+        let ext_img = outside.path().join("secret.png");
+        fs::write(&ok_img, b"\x89PNG\r\n\x1a\n1234").unwrap();
+        fs::write(&ext_img, b"\x89PNG\r\n\x1a\n5678").unwrap();
+        let root = fs::canonicalize(allowed.path()).unwrap();
+
+        // 空根目录白名单必须 Fail-Closed
+        let mut used = 0u64;
+        let mut seen = std::collections::HashSet::new();
+        assert!(image_content_part(ok_img.to_str().unwrap(), Some(&[]), &mut used, &mut seen).is_none());
+        // 允许目录外必须被拒绝
+        assert!(
+            image_content_part(
+                ext_img.to_str().unwrap(),
+                Some(std::slice::from_ref(&root)),
+                &mut used,
+                &mut seen
+            )
+            .is_none()
+        );
+        // 允许目录内正常编码
+        assert!(
+            image_content_part(
+                ok_img.to_str().unwrap(),
+                Some(std::slice::from_ref(&root)),
+                &mut used,
+                &mut seen
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn prune_context_maintains_role_alternation_and_keeps_tail_steer_in_order() {
+        let mut messages: Vec<Value> = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "初始问题" }),
+        ];
+        // 塞入足够多的大工具轮次触发上下文压缩，中间插入早期追问，末尾插入最新追问
+        for i in 0..8 {
+            let cid = format!("call_{i}");
+            messages.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{ "id": cid, "type": "function", "function": { "name": "read_file", "arguments": "{}" } }]
+            }));
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{i}"),
+                "content": "X".repeat(25_000)
+            }));
+            if i == 1 {
+                messages.push(json!({
+                    "role": "user",
+                    "content": "【分析期间收到对方最新追问/补充】早期补充线索 A"
+                }));
+            }
+        }
+        // 末尾：模型说了半截 + 收到最新追问 steer
+        messages.push(json!({ "role": "assistant", "content": "初步结论中..." }));
+        messages.push(json!({
+            "role": "user",
+            "content": "【分析期间收到对方最新追问/补充】最新追问 B"
+        }));
+
+        assert!(prune_context(&mut messages, 40_000));
+
+        // 1) 不得出现连续两条 role == "user"
+        for pair in messages.windows(2) {
+            let r0 = pair[0].get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let r1 = pair[1].get("role").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                !(r0 == "user" && r1 == "user"),
+                "压缩后不得出现相邻 user 消息：{:?}",
+                messages
+                    .iter()
+                    .map(|m| m.get("role").and_then(|v| v.as_str()).unwrap_or(""))
+                    .collect::<Vec<_>>()
+            );
+        }
+        // 2) 不得以 role == "assistant" 结尾
+        assert_ne!(
+            messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str()),
+            Some("assistant"),
+            "压缩后末尾不得停留在裸 assistant"
+        );
+        // 3) 最新追问 B 仍留在末尾而非被时间倒流到早期轮次之前
+        let last_text = messages
+            .last()
+            .and_then(|m| m.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            last_text.contains("最新追问 B"),
+            "最新追问应保持在时间线尾部：{last_text}"
+        );
+        // 4) 早期被裁轮次里的追问 A 仍被汇总保留在上下文压缩说明中
+        let full_dump = serde_json::to_string(&messages).unwrap();
+        assert!(full_dump.contains("早期补充线索 A"));
     }
 }

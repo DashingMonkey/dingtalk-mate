@@ -151,9 +151,29 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
       }
     });
 
+  const clearDirtyDraft = useCallback(() => {
+    dirtyRef.current = false;
+  }, []);
+
   const handleVoid = () =>
     void runAction(async () => {
+      clearDirtyDraft();
       await voidTodo(todo.id);
+    });
+
+  const handleStop = () =>
+    void runAction(async () => {
+      clearDirtyDraft();
+      await stopTodo(todo.id);
+    });
+
+  const handleRecheck = () =>
+    void runAction(async () => {
+      clearDirtyDraft();
+      lastServerDraftRef.current = '';
+      draftRef.current = '';
+      setDraft('');
+      await recheckTodo(todo.id);
     });
 
   const intentMeta = INTENT_META[todo.intent] ?? INTENT_META.general;
@@ -277,7 +297,17 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
           </div>
           <h2 className="detail-title">{todo.title || todo.content}</h2>
           <div className="detail-meta-row">
-            <ProjectPicker todo={todo} />
+            <ProjectPicker
+              todo={todo}
+              onProjectsReassigned={() => {
+                clearDirtyDraft();
+                if (active) {
+                  lastServerDraftRef.current = '';
+                  draftRef.current = '';
+                  setDraft('');
+                }
+              }}
+            />
           </div>
         </div>
 
@@ -292,7 +322,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               type="button"
               className="btn danger"
               disabled={busy}
-              onClick={() => void runAction(() => stopTodo(todo.id))}
+              onClick={handleStop}
               title="立即停止正在进行的分析，之后可更换项目并重新分析"
             >
               <Square size={12} fill="currentColor" />
@@ -326,7 +356,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                   type="button"
                   className="btn"
                   disabled={busy}
-                  onClick={() => void runAction(() => recheckTodo(todo.id))}
+                  onClick={handleRecheck}
                   title="基于当前关联项目与最新讨论时间线重新检索资料并生成回复"
                 >
                   <RotateCcw size={14} />
@@ -335,12 +365,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               )}
             </>
           ) : (
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() => void runAction(() => recheckTodo(todo.id))}
-            >
+            <button type="button" className="btn" disabled={busy} onClick={handleRecheck}>
               <RotateCcw size={14} />
               重新分析
             </button>

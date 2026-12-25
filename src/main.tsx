@@ -8,7 +8,7 @@ import './app.css';
 class Boundary extends React.Component<{ children: React.ReactNode }, { error: string }> {
   state = { error: '' };
   static getDerivedStateFromError(error: Error) {
-    return { error: error.message };
+    return { error: error?.message || String(error) || '未知界面错误' };
   }
   render() {
     if (this.state.error) {

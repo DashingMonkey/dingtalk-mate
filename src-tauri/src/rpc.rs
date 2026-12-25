@@ -1,6 +1,10 @@
 //! 白名单 RPC 路由：前端只通过 `dingtalkmate_rpc(method, params)` 访问后端用例。
 
-use std::sync::Arc;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+};
 
 use dingtalk_mate_core::{
     Service,
@@ -68,13 +72,129 @@ pub async fn dingtalkmate_rpc(
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
+    if !ALLOWED_METHODS.contains(&method.as_str()) {
+        return Err(format!("未知的方法：{method}"));
+    }
+    let params = params.unwrap_or(Value::Null);
+
+    // 原生文件/目录弹窗改用异步 AsyncFileDialog 并绑定父窗口，
+    // 避免在 spawn_blocking 中阻塞 macOS 主线程或引发 Windows 非模态 / COM 冲突。
+    match method.as_str() {
+        "app.pickDirectory" => return handle_pick_directory(&app, &params).await,
+        "audit.exportMarkdown" => return handle_audit_export(&app, params, false).await,
+        "audit.exportTodo" => return handle_audit_export(&app, params, true).await,
+        _ => {}
+    }
+
     let state = app.state::<AppState>();
     let service = state.service.clone();
     let wakes = state.wakes.clone();
-    let params = params.unwrap_or(Value::Null);
     tokio::task::spawn_blocking(move || dispatch(&app, &service, &wakes, &method, params))
         .await
         .map_err(|e| format!("内部任务失败：{e}"))?
+}
+
+async fn handle_pick_directory(app: &AppHandle, params: &Value) -> Result<Value, String> {
+    let initial: Option<String> = opt_field(params, "initial")?;
+    let mut dialog = rfd::AsyncFileDialog::new();
+    if let Some(win) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&win);
+    }
+    if let Some(dir) = initial.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let p = Path::new(&dir);
+        if p.is_dir() {
+            dialog = dialog.set_directory(p);
+        }
+    }
+    let picked = dialog.pick_folder().await;
+    Ok(json!({ "path": picked.map(|h| h.path().to_string_lossy().to_string()) }))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("保存导出文件失败：{e}"))?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        file.write_all(bytes)
+            .map_err(|e| format!("保存导出文件失败：{e}"))?;
+        file.flush()
+            .map_err(|e| format!("保存导出文件失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|e| format!("保存导出文件失败：{e}"))
+    }
+}
+
+async fn handle_audit_export(
+    app: &AppHandle,
+    params: Value,
+    single_todo: bool,
+) -> Result<Value, String> {
+    let mode: String = opt_field(&params, "mode")?.unwrap_or_else(|| "save".into());
+    let state = app.state::<AppState>();
+    let service = state.service.clone();
+
+    let mut res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        if !service.current_settings().audit_enabled {
+            return Err("请先在设置的高级选项中开启「诊断审计」".into());
+        }
+        let err = |e: dingtalk_mate_core::CoreError| e.to_string();
+        if single_todo {
+            let input: AuditTodoExportInput =
+                serde_json::from_value(params).map_err(|e| format!("任务导出参数错误：{e}"))?;
+            service.export_todo_audit_markdown(&input).map_err(err)
+        } else {
+            let input: AuditExportInput =
+                serde_json::from_value(params).map_err(|e| format!("导出参数错误：{e}"))?;
+            service.export_audit_markdown(&input).map_err(err)
+        }
+    })
+    .await
+    .map_err(|e| format!("内部任务失败：{e}"))??;
+
+    if mode == "copy" {
+        let app_clone = app.clone();
+        let md = std::mem::take(&mut res.markdown);
+        tokio::task::spawn_blocking(move || app_clone.state::<AppState>().set_clipboard_text(md))
+            .await
+            .map_err(|e| format!("内部任务失败：{e}"))??;
+        return to_value(res);
+    }
+
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_file_name(&res.suggested_filename)
+        .add_filter("Markdown", &["md"]);
+    if let Some(win) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&win);
+    }
+    let Some(handle) = dialog.save_file().await else {
+        res.markdown = String::new();
+        res.cancelled = true;
+        return to_value(res);
+    };
+    let path: PathBuf = handle.path().to_path_buf();
+    let md_bytes = std::mem::take(&mut res.markdown).into_bytes();
+    let path_for_write = path.clone();
+    tokio::task::spawn_blocking(move || write_private_file(&path_for_write, &md_bytes))
+        .await
+        .map_err(|e| format!("内部任务失败：{e}"))??;
+
+    if let Some(parent) = path.parent() {
+        app.state::<AppState>()
+            .record_export_dir(parent.to_path_buf());
+        res.saved_dir = Some(parent.to_string_lossy().to_string());
+    }
+    res.saved_path = Some(path.to_string_lossy().to_string());
+    to_value(res)
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, String> {
@@ -108,40 +228,152 @@ fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn normalize_windows_explorer_path(path: &std::path::Path) -> std::path::PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        return std::path::PathBuf::from(format!(r"\\{unc}"));
-    }
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        return std::path::PathBuf::from(stripped);
-    }
-    path.to_path_buf()
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
 }
 
-fn open_path(path: &str) -> Result<(), String> {
-    let p = std::path::Path::new(path);
+#[cfg(target_os = "windows")]
+fn windows_shell_open(target: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            5, // SW_SHOW
+        )
+    };
+    if res <= 32 {
+        return Err(format!("系统打开失败（错误码 {res}）"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_local_path(path: &Path) -> Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
+        return Err("安全限制：不支持打开远程 UNC 网络共享路径".to_string());
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_bundle_dir(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "workflow"
+            | "scptd"
+            | "action"
+            | "pkg"
+            | "mpkg"
+            | "bundle"
+            | "framework"
+            | "kext"
+            | "plugin"
+            | "prefpane"
+            | "xpc"
+    )
+}
+
+#[cfg(unix)]
+fn spawn_and_reap(mut cmd: std::process::Command, label: &str) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("{label}：{e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn is_allowed_open_dir(app: &AppHandle, service: &Service, canon: &Path) -> bool {
+    if let Ok(projects) = service.list_projects() {
+        for proj in projects {
+            if let Ok(p_canon) = Path::new(&proj.path).canonicalize()
+                && p_canon == canon
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        let dirs = state
+            .recent_export_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if dirs.iter().any(|d| d == canon) {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_path(app: &AppHandle, service: &Service, path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("安全限制：不支持打开远程 UNC 网络路径".to_string());
+    }
+    let p = Path::new(trimmed);
     if !p.exists() {
-        return Err(format!("路径不存在：{path}"));
+        return Err(format!("路径不存在：{trimmed}"));
     }
     if !p.is_dir() {
-        return Err(format!("只允许打开文件夹目录：{path}"));
+        return Err(format!("只允许打开文件夹目录：{trimmed}"));
     }
     let canon = p.canonicalize().map_err(|e| format!("路径无效：{e}"))?;
     if !canon.is_dir() {
-        return Err(format!("只允许打开文件夹目录：{path}"));
+        return Err(format!("只允许打开文件夹目录：{trimmed}"));
+    }
+    if !is_allowed_open_dir(app, service, &canon) {
+        return Err("安全限制：仅允许打开已登记的项目目录或本次导出目录".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if is_macos_bundle_dir(&canon) {
+            return Err("安全限制：不允许打开可执行应用包目录".to_string());
+        }
+        let mut cmd = std::process::Command::new("open");
+        cmd.args(["-a", "Finder", "--"]).arg(&canon);
+        spawn_and_reap(cmd, "无法打开目录")
     }
     #[cfg(target_os = "windows")]
-    let spawned = {
-        let target = normalize_windows_explorer_path(&canon);
-        std::process::Command::new("explorer").arg(&target).spawn()
-    };
-    #[cfg(target_os = "macos")]
-    let spawned = std::process::Command::new("open").arg(&canon).spawn();
+    {
+        let target = normalize_windows_local_path(&canon)?;
+        windows_shell_open(&target.to_string_lossy())
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = std::process::Command::new("xdg-open").arg(&canon).spawn();
-    spawned.map_err(|e| format!("无法打开：{e}"))?;
-    Ok(())
+    {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(&canon);
+        spawn_and_reap(cmd, "无法打开目录")
+    }
 }
 
 fn open_external_url(raw: &str) -> Result<(), String> {
@@ -154,13 +386,21 @@ fn open_external_url(raw: &str) -> Result<(), String> {
     }
     let href = parsed.as_str();
     #[cfg(target_os = "windows")]
-    let spawned = std::process::Command::new("explorer").arg(href).spawn();
+    {
+        windows_shell_open(href)
+    }
     #[cfg(target_os = "macos")]
-    let spawned = std::process::Command::new("open").arg(href).spawn();
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(href);
+        spawn_and_reap(cmd, "无法打开外部链接")
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = std::process::Command::new("xdg-open").arg(href).spawn();
-    spawned.map_err(|e| format!("无法打开外部链接：{e}"))?;
-    Ok(())
+    {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(href);
+        spawn_and_reap(cmd, "无法打开外部链接")
+    }
 }
 
 fn dispatch(
@@ -179,27 +419,12 @@ fn dispatch(
         "app.bootstrap" => to_value(service.bootstrap().map_err(err)?),
         "app.copy" => {
             let text: String = field(&params, "text")?;
-            let mut clipboard =
-                arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败：{e}"))?;
-            clipboard
-                .set_text(text)
-                .map_err(|e| format!("写入剪贴板失败：{e}"))?;
+            app.state::<AppState>().set_clipboard_text(text)?;
             ok()
-        }
-        "app.pickDirectory" => {
-            let initial: Option<String> = opt_field(&params, "initial")?;
-            let mut dialog = rfd::FileDialog::new();
-            if let Some(dir) = initial
-                && !dir.trim().is_empty()
-            {
-                dialog = dialog.set_directory(dir);
-            }
-            let picked = dialog.pick_folder();
-            Ok(json!({ "path": picked.map(|p| p.to_string_lossy().to_string()) }))
         }
         "app.openPath" => {
             let path: String = field(&params, "path")?;
-            open_path(&path)?;
+            open_path(app, service, &path)?;
             ok()
         }
         "app.openExternal" => {
@@ -209,15 +434,17 @@ fn dispatch(
         }
         "app.checkUpdates" => {
             let feed = updates::release_feed();
+            let current_version = app.package_info().version.to_string();
             updates::check_updates(
                 feed.as_deref(),
-                env!("CARGO_PKG_VERSION"),
+                &current_version,
                 crate::node_platform(),
                 crate::node_arch(),
             )
             .map_err(err)
         }
         "app.quit" => {
+            service.shutdown();
             app.exit(0);
             ok()
         }
@@ -246,7 +473,11 @@ fn dispatch(
         }
         "window.close" => {
             let window = main_window(app)?;
-            if service.minimize_to_tray() {
+            let hide_to_tray = app
+                .try_state::<AppState>()
+                .map(|s| s.tray_available.load(Ordering::Relaxed) && service.minimize_to_tray())
+                .unwrap_or(false);
+            if hide_to_tray {
                 window.hide().map_err(|e| format!("隐藏到托盘失败：{e}"))?;
             } else {
                 window.close().map_err(|e| format!("窗口操作失败：{e}"))?;
@@ -429,56 +660,6 @@ fn dispatch(
                     .map_err(err)?,
             )
         }
-        "audit.exportMarkdown" => {
-            if !service.current_settings().audit_enabled {
-                return Err("请先在设置的高级选项中开启「诊断审计」".into());
-            }
-            let mode: String = opt_field(&params, "mode")?.unwrap_or_else(|| "save".into());
-            let input: AuditExportInput =
-                serde_json::from_value(params).map_err(|e| format!("导出参数错误：{e}"))?;
-            let res = service.export_audit_markdown(&input).map_err(err)?;
-            finalize_audit_export(res, &mode)
-        }
-        "audit.exportTodo" => {
-            if !service.current_settings().audit_enabled {
-                return Err("请先在设置的高级选项中开启「诊断审计」".into());
-            }
-            let mode: String = opt_field(&params, "mode")?.unwrap_or_else(|| "save".into());
-            let input: AuditTodoExportInput =
-                serde_json::from_value(params).map_err(|e| format!("任务导出参数错误：{e}"))?;
-            let res = service.export_todo_audit_markdown(&input).map_err(err)?;
-            finalize_audit_export(res, &mode)
-        }
         _ => Err(format!("未知的方法：{method}")),
     }
-}
-
-fn finalize_audit_export(
-    mut res: dingtalk_mate_core::AuditExportResult,
-    mode: &str,
-) -> Result<Value, String> {
-    if mode == "copy" {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败：{e}"))?;
-        clipboard
-            .set_text(res.markdown)
-            .map_err(|e| format!("写入剪贴板失败：{e}"))?;
-        res.markdown = String::new();
-        return to_value(res);
-    }
-
-    let picked = rfd::FileDialog::new()
-        .set_file_name(&res.suggested_filename)
-        .add_filter("Markdown", &["md"])
-        .save_file();
-    let Some(path) = picked else {
-        res.markdown = String::new();
-        res.cancelled = true;
-        return to_value(res);
-    };
-    std::fs::write(&path, res.markdown.as_bytes()).map_err(|e| format!("保存导出文件失败：{e}"))?;
-    res.saved_path = Some(path.to_string_lossy().to_string());
-    res.saved_dir = path.parent().map(|p| p.to_string_lossy().to_string());
-    res.markdown = String::new();
-    to_value(res)
 }

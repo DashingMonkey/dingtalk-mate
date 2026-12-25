@@ -55,7 +55,7 @@ pub fn preceding_self_messages<'a>(
             continue;
         }
         if msg.created_at > current.created_at {
-            break;
+            continue;
         }
         if current.created_at - msg.created_at > SELF_CONTEXT_WINDOW_MS {
             break;
@@ -331,15 +331,20 @@ fn is_relevant_group_followup(
     if !msg.mentions_me && msg.mentions_others {
         return false;
     }
-    // 1) 必须在活跃任务最后一条消息之后的 30 分钟空闲窗内，且总跨度不超过 45 分钟（防止误归并滚雪球续命）
-    // 锚点用消息时间而非建库墙钟 updated_at，避免回补批次中旧消息/新消息差值失真
+    // 1) 下界锚定任务首条消息时间（避免 10s 静默期期间我方先回复把 last_msg_time 推后导致合法追问被丢弃），
+    //    上界保持相对最后消息 30 分钟空闲窗 + 相对首条消息 45 分钟总跨度上限。
     let anchor = active_task
         .messages
         .last()
         .map(|m| m.msg_time)
         .filter(|t| *t > 0)
         .unwrap_or(active_task.msg_time);
-    if msg.created_at < anchor || msg.created_at - anchor > FOLLOWUP_WINDOW_MS {
+    let lower_bound = if active_task.msg_time > 0 {
+        active_task.msg_time
+    } else {
+        anchor
+    };
+    if msg.created_at < lower_bound || msg.created_at - anchor > FOLLOWUP_WINDOW_MS {
         return false;
     }
     if active_task.msg_time > 0 && msg.created_at - active_task.msg_time > FOLLOWUP_MAX_SPAN_MS {
@@ -472,6 +477,17 @@ fn extract_quote_speaker(line: &str) -> Option<&str> {
     if speaker.eq_ignore_ascii_case("http") || speaker.eq_ignore_ascii_case("https") {
         return None;
     }
+    // 排除常见业务字段/标签前缀（「订单号：xxx」「错误：xxx」），防止被误认作另一位同事姓名
+    let lower = speaker.to_ascii_lowercase();
+    const NON_SPEAKER_LABELS: &[&str] = &[
+        "订单号", "单号", "表名", "字段", "错误", "报错", "原因", "备注", "提示", "路径", "地址",
+        "链接", "问题", "状态", "编号", "代码", "结果", "注意", "说明", "场景", "现象", "结论",
+        "建议", "时间", "版本", "环境", "接口", "参数", "标题", "名称", "类型", "sql", "error",
+        "warn", "info", "debug", "url", "uri", "id", "code", "msg", "data", "key", "value",
+    ];
+    if NON_SPEAKER_LABELS.contains(&lower.as_str()) {
+        return None;
+    }
     Some(speaker)
 }
 
@@ -565,7 +581,12 @@ pub fn is_batch_outbound_initiated_reply(
             }
             start_idx -= 1;
         }
-        if start_idx == 0 && !found_boundary && reached_limit {
+        if start_idx == 0
+            && !found_boundary
+            && (reached_limit
+                || batch.first_time.saturating_sub(prior[0].created_at)
+                    >= OUTBOUND_LOOKBACK_MS - SESSION_GAP_MS)
+        {
             return false;
         }
         return prior[start_idx].is_mine;
@@ -631,7 +652,12 @@ pub fn is_outbound_initiated_reply_with_quote(
             }
             start_idx -= 1;
         }
-        if start_idx == 0 && !found_boundary && reached_limit {
+        if start_idx == 0
+            && !found_boundary
+            && (reached_limit
+                || batch_first_time.saturating_sub(prior[0].created_at)
+                    >= OUTBOUND_LOOKBACK_MS - SESSION_GAP_MS)
+        {
             return false;
         }
         return prior[start_idx].is_mine;
@@ -768,16 +794,32 @@ pub fn is_human_deferral_or_question(text: &str) -> bool {
     DEFERRALS.iter().any(|k| lower.contains(k))
 }
 
-/// 判断我方在任务 `pending` 时是否已直接给出零歧义的确定性答复或已动手修复（如「对」「正常的」「不用」「我刚改好了，刷新一下就行」），
+/// 判断我方在任务 `pending` 时是否已直接给出零歧义的确定性答复或已动手修复（如「对」「正常的」「不用」「我刚改好了，刷新一下就行」「改好了你再试试」），
 /// 用于人工接管 0ms 自动刹车；刻意排除「好的/好/行/可以」等“收到马上查”类礼貌回应，避免误暂停。
 pub fn is_human_instant_direct_answer(text: &str) -> bool {
     let body = extract_reply_body(text);
     let trimmed = body.trim();
-    if trimmed.is_empty() || is_human_deferral_or_question(trimmed) {
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('？') {
         return false;
     }
     let char_len = trimmed.chars().count();
     let lower = trimmed.to_lowercase();
+    if char_len <= 80 {
+        const NEGATIONS: &[&str] = &["没改好", "没修好", "未修复", "未解决", "没解决", "还没"];
+        const RESOLUTION_MARKERS: &[&str] = &[
+            "改好了", "修好了", "已修复", "修复了", "已解决", "解决了", "已处理", "处理好了",
+            "已更新", "更新好了", "已补上", "补上了", "配好了", "配置好了", "已发布", "已重启",
+            "搞定了",
+        ];
+        if !NEGATIONS.iter().any(|n| lower.contains(n))
+            && RESOLUTION_MARKERS.iter().any(|m| lower.contains(m))
+        {
+            return true;
+        }
+    }
+    if is_human_deferral_or_question(trimmed) {
+        return false;
+    }
     let stripped = lower.trim_matches(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -789,24 +831,7 @@ pub fn is_human_instant_direct_answer(text: &str) -> bool {
         "对", "对的", "是的", "正常", "正常的", "没问题", "不用", "不需要", "不用了", "改好了",
         "已处理", "已解决", "解决了", "已修复", "修复了", "不改了", "先这样",
     ];
-    if char_len <= 24 && DIRECT_ANSWERS.contains(&stripped) {
-        return true;
-    }
-    if char_len <= 80 {
-        const NEGATIONS: &[&str] = &["没改好", "没修好", "未修复", "未解决", "没解决", "还没"];
-        if NEGATIONS.iter().any(|n| lower.contains(n)) {
-            return false;
-        }
-        const RESOLUTION_MARKERS: &[&str] = &[
-            "改好了", "修好了", "已修复", "修复了", "已解决", "解决了", "已处理", "处理好了",
-            "已更新", "更新好了", "已补上", "补上了", "配好了", "配置好了", "已发布", "已重启",
-            "搞定了",
-        ];
-        if RESOLUTION_MARKERS.iter().any(|m| lower.contains(m)) {
-            return true;
-        }
-    }
-    false
+    char_len <= 24 && DIRECT_ANSWERS.contains(&stripped)
 }
 
 /// 判断我方发出的消息是否值得交给独立轻量 AI 裁判，以确认我方是否已经一次性完整答复/结案：
@@ -824,7 +849,7 @@ pub fn needs_mine_supervisor_check(text: &str) -> bool {
 }
 
 /// 判断活跃任务是否已进入「我方正在钉钉实时乒乓沟通」状态（Chatwoot Human Takeover 模式）：
-/// 任务触发后近 15 分钟内我方已发出 ≥ 2 条消息且至少包含 1 条非延迟/非追问的实质回复。
+/// 任务触发后近 15 分钟内我方已发出 ≥ 2 条消息且至少包含 1 条非延迟/非追问、非纯礼貌确认的实质回复。
 pub fn is_live_human_takeover(todo: &Todo, now_ms: i64) -> bool {
     let mut my_count = 0usize;
     let mut has_substantive = false;
@@ -836,7 +861,7 @@ pub fn is_live_human_takeover(todo: &Todo, now_ms: i64) -> bool {
             continue;
         }
         my_count += 1;
-        if !is_human_deferral_or_question(&m.content) {
+        if !is_human_deferral_or_question(&m.content) && !is_short_non_actionable_ack(&m.content) {
             has_substantive = true;
         }
     }
@@ -846,11 +871,12 @@ pub fn is_live_human_takeover(todo: &Todo, now_ms: i64) -> bool {
 fn contains_ascii_word(lower: &str, word: &str) -> bool {
     let bytes = lower.as_bytes();
     let wlen = word.len();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut start = 0;
     while let Some(pos) = lower[start..].find(word) {
         let abs = start + pos;
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-        let right_ok = abs + wlen >= bytes.len() || !bytes[abs + wlen].is_ascii_alphanumeric();
+        let left_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+        let right_ok = abs + wlen >= bytes.len() || !is_ident(bytes[abs + wlen]);
         if left_ok && right_ok {
             return true;
         }
@@ -1010,19 +1036,23 @@ pub fn should_block_by_voided_cooldown(
         return !batch.mentions_me;
     }
     if conv_type == "single" && batch.sender_id == voided_todo.sender_id {
-        let lower = batch.combined_text.to_lowercase();
+        // 附带新截图/图片时不阻断，交由分诊复核，避免漏掉新故障截图
+        if !batch.images.is_empty() {
+            return false;
+        }
+        let reply_body = extract_batch_reply_body(batch);
+        let lower = reply_body.to_lowercase();
         const NEW_TOPIC: &[&str] = &["另外", "换个问题", "新问题", "顺便问"];
         if NEW_TOPIC.iter().any(|p| lower.contains(p)) {
             return false;
         }
-        if mentions_other_project(&batch.combined_text, &voided_todo.project_ids, projects) {
+        if mentions_other_project(&reply_body, &voided_todo.project_ids, projects) {
             return false;
         }
-        // 较长且带明确提问的实质新消息放给 Triage 复核，其余延续讨论直接拦截
-        let is_substantive_question = (batch.combined_text.contains('?')
-            || batch.combined_text.contains('？'))
-            && batch.combined_text.chars().count() > 30;
-        return !is_substantive_question;
+        // 包含明确故障/请求信号（如「订单导出报 500 了，麻烦帮看下」）或长问句时放行给 Triage 复核
+        let is_substantive_request = reply_body.chars().count() >= 10
+            && contains_request_or_problem_signal(&reply_body);
+        return !is_substantive_request;
     }
     false
 }
@@ -1167,11 +1197,29 @@ mod tests {
         let active = sample_todo(2000, 100_000, vec!["p1".into()]);
         let chatter = sample_msg(3000, "中午吃什么？", false, 110_000);
         assert!(
-            match_incoming(&chatter, &conv, &[], &[proj.clone()], true, Some(&active)).is_none()
+            match_incoming(
+                &chatter,
+                &conv,
+                &[],
+                std::slice::from_ref(&proj),
+                true,
+                Some(&active)
+            )
+            .is_none()
         );
 
         let stale = sample_msg(2000, "补充一句", false, 100_000 + FOLLOWUP_WINDOW_MS + 1000);
-        assert!(match_incoming(&stale, &conv, &[], &[proj.clone()], true, Some(&active)).is_none());
+        assert!(
+            match_incoming(
+                &stale,
+                &conv,
+                &[],
+                std::slice::from_ref(&proj),
+                true,
+                Some(&active)
+            )
+            .is_none()
+        );
 
         let followup = sample_msg(2000, "补充下报错日志", false, 120_000);
         let cand = match_incoming(&followup, &conv, &[], &[proj], true, Some(&active)).unwrap();
@@ -1310,7 +1358,7 @@ mod tests {
             &b1,
             "single",
             &voided,
-            &[proj_other.clone()],
+            std::slice::from_ref(&proj_other),
             125_000
         ));
         // 早于作废操作时间的历史消息不应被误拦截
@@ -1319,7 +1367,7 @@ mod tests {
             &b_old,
             "single",
             &voided,
-            &[proj_other.clone()],
+            std::slice::from_ref(&proj_other),
             125_000
         ));
 
@@ -1531,10 +1579,77 @@ mod tests {
         });
         assert!(is_live_human_takeover(&active, 150_000));
 
-        // 延迟查看/追问不应触发直接答复刹车，而明确结论短答会触发
+        // 延迟查看/追问不应触发直接答复刹车，而明确结论短答与「改好了你再试试」会触发
         assert!(!is_human_instant_direct_answer("我先看一下 OrderService"));
         assert!(!is_human_instant_direct_answer("第一次提交还是驳回后提交"));
         assert!(is_human_instant_direct_answer("正常的"));
         assert!(is_human_instant_direct_answer("对"));
+        assert!(is_human_instant_direct_answer("改好了你再试试"));
+
+        // 1) preceding_self_messages 遇到晚于 current 的消息必须 continue 而非 break
+        let mut mine_before = sample_msg(1000, "我先问个问题", false, 100_000);
+        mine_before.is_mine = true;
+        let current_msg = sample_msg(2000, "对方的回答", false, 110_000);
+        let future_msg = sample_msg(2000, "更晚的一条消息", false, 120_000);
+        let history_with_future = [mine_before.clone(), current_msg.clone(), future_msg];
+        let picked = preceding_self_messages(&history_with_future, &current_msg);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].mid, mine_before.mid);
+
+        // 2) 「好的」+「我先看一下」均非实质答复，不得触发人工接管杀掉 AI
+        let mut ack_todo = sample_todo(2000, 100_000, vec!["p1".into()]);
+        ack_todo.messages.push(crate::model::TaskMessage {
+            id: "a1".into(),
+            task_id: "t1".into(),
+            msg_key: "c:a1".into(),
+            sender_id: 1000,
+            sender_name: "我".into(),
+            is_mine: true,
+            content: "好的".into(),
+            images: vec![],
+            msg_time: 105_000,
+            auto_merged: true,
+        });
+        ack_todo.messages.push(crate::model::TaskMessage {
+            id: "a2".into(),
+            task_id: "t1".into(),
+            msg_key: "c:a2".into(),
+            sender_id: 1000,
+            sender_name: "我".into(),
+            is_mine: true,
+            content: "我先看一下".into(),
+            images: vec![],
+            msg_time: 106_000,
+            auto_merged: true,
+        });
+        assert!(
+            !is_live_human_takeover(&ack_todo, 110_000),
+            "纯确认+延迟查看不应误判为实时人工接管"
+        );
+
+        // 3) 作废冷却窗在单聊遇到新故障报错或附图时必须放行，不静默丢弃
+        let mut voided_single = sample_todo(2000, 100_000, vec!["p1".into()]);
+        voided_single.status = "voided".into();
+        let bug_batch = MessageBatch::from_single(sample_msg(
+            2000,
+            "订单导出报 500 了，麻烦帮看下",
+            false,
+            120_000,
+        ));
+        assert!(
+            !should_block_by_voided_cooldown(&bug_batch, "single", &voided_single, &[], 125_000),
+            "作废冷却窗内明确的新报错请求应放行给分诊"
+        );
+        let mut img_msg = sample_msg(2000, "[图片]", false, 121_000);
+        img_msg.images = vec!["/tmp/err.png".into()];
+        let img_batch = MessageBatch::from_single(img_msg);
+        assert!(
+            !should_block_by_voided_cooldown(&img_batch, "single", &voided_single, &[], 125_000),
+            "作废冷却窗内附带截图的新消息应放行给分诊"
+        );
+
+        // 4) 下划线属于标识符字符，不误命中短 ASCII 关键词
+        assert!(!is_closing_remark("order_ok_flag"));
+        assert!(!matches_project_keyword("my_ai_service 报错", "ai"));
     }
 }

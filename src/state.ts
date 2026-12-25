@@ -147,6 +147,8 @@ const DEFAULT_MODEL: ModelInfo = {
 };
 
 let loadSeq = 0;
+let settingsQueue: Promise<void> = Promise.resolve();
+const draftQueues = new Map<string, Promise<boolean>>();
 
 export const useApp = create<AppStore>((set, get) => ({
   loaded: false,
@@ -245,27 +247,35 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   saveSettings: async (patch) => {
-    const prev = get().settings;
-    const next = { ...prev, ...patch };
-    applyAppearance(next.theme, next.accent);
-    set({ settings: next });
-    try {
-      const saved = await rpc<Settings>('settings.save', next);
+    // 立即乐观更新界面外观，并将落盘请求按序串行化，防止快速连续切换多个开关时后端乱序覆写或错回滚
+    const optimistic = { ...get().settings, ...patch };
+    applyAppearance(optimistic.theme, optimistic.accent);
+    set({ settings: optimistic });
+
+    const run = settingsQueue.then(async () => {
+      const payload = { ...get().settings, ...patch };
+      const saved = await rpc<Settings>('settings.save', payload);
+      loadSeq += 1;
       applyAppearance(saved.theme, saved.accent);
       set({ settings: saved });
+    });
+    settingsQueue = run.catch(() => {});
+    try {
+      await run;
       return true;
     } catch (e) {
-      applyAppearance(prev.theme, prev.accent);
-      set({ settings: prev });
       get().toast(`保存设置失败：${String(e)}`, 'error');
+      await get().load();
       return false;
     }
   },
 
   refreshSource: async () => {
+    if (get().refreshingSource) return;
     set({ refreshingSource: true });
     try {
       const source = await rpc<SourceStatus>('source.refresh');
+      loadSeq += 1;
       set({ source });
       await get().load();
       if (source.paused) {
@@ -276,6 +286,7 @@ export const useApp = create<AppStore>((set, get) => ({
         get().toast(`同步失败：${source.error || '钉钉库未就绪'}`, 'error');
       }
     } catch (e) {
+      await get().load();
       get().toast(`同步失败：${String(e)}`, 'error');
     } finally {
       set({ refreshingSource: false });
@@ -285,6 +296,7 @@ export const useApp = create<AppStore>((set, get) => ({
   resetCursor: async () => {
     try {
       const source = await rpc<SourceStatus>('source.resetCursor');
+      loadSeq += 1;
       set({ source });
       get().toast('同步游标已推进到当前最新时间', 'success');
     } catch (e) {
@@ -521,15 +533,29 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   saveDraft: async (id, reply) => {
+    const prev = draftQueues.get(id) ?? Promise.resolve(true);
+    const task = prev
+      .catch(() => true)
+      .then(async () => {
+        try {
+          const updated = await rpc<Todo>('todo.saveDraft', { id, reply });
+          loadSeq += 1;
+          set((s) => ({
+            todos: s.todos.map((t) => (t.id === id ? updated : t)),
+          }));
+          return true;
+        } catch (e) {
+          get().toast(`保存草稿失败：${String(e)}`, 'error');
+          return false;
+        }
+      });
+    draftQueues.set(id, task);
     try {
-      const updated = await rpc<Todo>('todo.saveDraft', { id, reply });
-      set((s) => ({
-        todos: s.todos.map((t) => (t.id === id ? updated : t)),
-      }));
-      return true;
-    } catch (e) {
-      get().toast(`保存草稿失败：${String(e)}`, 'error');
-      return false;
+      return await task;
+    } finally {
+      if (draftQueues.get(id) === task) {
+        draftQueues.delete(id);
+      }
     }
   },
 
@@ -538,7 +564,13 @@ export const useApp = create<AppStore>((set, get) => ({
     try {
       await rpc('app.copy', { text });
       if (todoId) {
-        await rpc('todo.markCopied', { id: todoId }).catch(() => {});
+        const updated = await rpc<Todo>('todo.markCopied', { id: todoId }).catch(() => null);
+        if (updated) {
+          loadSeq += 1;
+          set((s) => ({
+            todos: s.todos.map((t) => (t.id === todoId ? updated : t)),
+          }));
+        }
       }
       get().toast(`已复制${label}，可直接粘贴到钉钉`, 'success');
       if (todoId) {
@@ -569,6 +601,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
   saveModel: async (input) => {
     const saved = await rpc<ModelInfo>('model.save', input);
+    loadSeq += 1;
     set({ model: saved });
     get().toast('AI 引擎配置已保存', 'success');
     return saved;

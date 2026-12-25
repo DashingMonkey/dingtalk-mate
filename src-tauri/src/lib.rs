@@ -4,15 +4,15 @@ mod worker;
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
 use dingtalk_mate_core::Service;
 use serde_json::json;
 use tauri::{
-    AppHandle, Emitter, Manager, Theme, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, Theme, WebviewWindow, WindowEvent,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     window::Color,
@@ -26,6 +26,49 @@ static LAST_WINDOW_STATE: AtomicU8 = AtomicU8::new(u8::MAX);
 pub struct AppState {
     pub service: Arc<Service>,
     pub wakes: worker::WorkerWakes,
+    pub tray_available: AtomicBool,
+    pub tray_sync_running: AtomicBool,
+    pub recent_export_dirs: Mutex<Vec<PathBuf>>,
+    pub clipboard: Mutex<Option<arboard::Clipboard>>,
+}
+
+impl AppState {
+    pub fn record_export_dir(&self, dir: PathBuf) {
+        let Ok(canon) = dir.canonicalize() else {
+            return;
+        };
+        let mut guard = self
+            .recent_export_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.retain(|p| p != &canon);
+        guard.push(canon);
+        if guard.len() > 16 {
+            let excess = guard.len() - 16;
+            guard.drain(0..excess);
+        }
+    }
+
+    pub fn set_clipboard_text(&self, text: String) -> Result<(), String> {
+        let mut guard = self.clipboard.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(
+                arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败：{e}"))?,
+            );
+        }
+        if let Some(cb) = guard.as_mut()
+            && let Err(first_err) = cb.set_text(text.clone())
+        {
+            // 剪贴板句柄失效时重建一次重试
+            let mut fresh = arboard::Clipboard::new()
+                .map_err(|e| format!("打开剪贴板失败（前次：{first_err}）：{e}"))?;
+            fresh
+                .set_text(text)
+                .map_err(|e| format!("写入剪贴板失败：{e}"))?;
+            *guard = Some(fresh);
+        }
+        Ok(())
+    }
 }
 
 pub fn node_platform() -> &'static str {
@@ -177,11 +220,21 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_show" => show_main_window(app),
             "tray_sync" => {
                 if let Some(state) = app.try_state::<AppState>() {
+                    if state
+                        .tray_sync_running
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return;
+                    }
                     let svc = state.service.clone();
                     let wakes = state.wakes.clone();
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = tokio::task::spawn_blocking(move || svc.poll_source(true)).await;
+                        if let Some(st) = handle.try_state::<AppState>() {
+                            st.tray_sync_running.store(false, Ordering::Release);
+                        }
                         wakes.wake_detect();
                         worker::emit_changed(&handle);
                     });
@@ -212,13 +265,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = std::env::var_os("DINGTALKMATE_DATA_DIR")
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| app.path().app_data_dir().ok())
                 .ok_or_else(|| "无法确定应用数据目录".to_string())?;
@@ -226,13 +280,21 @@ pub fn run() {
             let service = Arc::new(Service::new(&data_dir, &version).map_err(|e| e.to_string())?);
             let wakes = worker::WorkerWakes::new();
             let theme_pref = service.current_settings().theme;
+            let tray_ok = match setup_tray(app) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("[dingtalkmate] 初始化系统托盘失败：{err}");
+                    false
+                }
+            };
             app.manage(AppState {
                 service: service.clone(),
                 wakes: wakes.clone(),
+                tray_available: AtomicBool::new(tray_ok),
+                tray_sync_running: AtomicBool::new(false),
+                recent_export_dirs: Mutex::new(Vec::new()),
+                clipboard: Mutex::new(None),
             });
-            if let Err(err) = setup_tray(app) {
-                eprintln!("[dingtalkmate] 初始化系统托盘失败：{err}");
-            }
             worker::spawn(handle, service, wakes);
             if let Some(window) = app.get_webview_window("main") {
                 configure_macos_titlebar(&window);
@@ -257,8 +319,10 @@ pub fn run() {
                 let app = window.app_handle();
                 let hide_to_tray = app
                     .try_state::<AppState>()
-                    .map(|s| s.service.minimize_to_tray())
-                    .unwrap_or(true);
+                    .map(|s| {
+                        s.tray_available.load(Ordering::Relaxed) && s.service.minimize_to_tray()
+                    })
+                    .unwrap_or(false);
                 if hide_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
@@ -267,6 +331,22 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![rpc::dingtalkmate_rpc])
-        .run(tauri::generate_context!())
-        .expect("error while running DingTalkMate");
+        .build(tauri::generate_context!())
+        .expect("error while building DingTalkMate");
+
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.service.shutdown();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            show_main_window(app_handle);
+        }
+        _ => {}
+    });
 }

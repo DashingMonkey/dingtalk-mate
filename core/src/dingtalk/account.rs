@@ -162,7 +162,7 @@ fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
         f.seek(SeekFrom::Start(len - max_bytes)).ok()?;
     }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).to_string())
 }
 
@@ -178,27 +178,31 @@ pub fn uid_candidates(account_dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(&log_dir) else {
         return Vec::new();
     };
-    let mut cef: Vec<String> = Vec::new();
-    let mut gaea: Vec<String> = Vec::new();
+    let mut cef: Vec<(bool, i64, String)> = Vec::new();
+    let mut gaea: Vec<(bool, i64, String)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("cef_debug.log") {
-            cef.push(name);
+            let is_active = name == "cef_debug.log";
+            let mtime = modified_ms(&entry.path());
+            cef.push((is_active, mtime, name));
         } else if name.starts_with("gaea.log") {
-            gaea.push(name);
+            let is_active = name == "gaea.log";
+            let mtime = modified_ms(&entry.path());
+            gaea.push((is_active, mtime, name));
         }
     }
-    cef.sort();
-    gaea.sort();
-    if cef.len() > 12 {
-        cef = cef.split_off(cef.len() - 12);
-    }
-    if gaea.len() > 3 {
-        gaea = gaea.split_off(gaea.len() - 3);
-    }
+    // 优先保留当前活跃无后缀日志，其余按最近修改时间降序，避免字典序截断丢弃最新的 gaea.log / cef_debug.log
+    let sort_logs = |list: &mut Vec<(bool, i64, String)>| {
+        list.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    };
+    sort_logs(&mut cef);
+    sort_logs(&mut gaea);
+    cef.truncate(12);
+    gaea.truncate(3);
 
     let mut scores: BTreeMap<String, i64> = BTreeMap::new();
-    for name in cef.into_iter().chain(gaea) {
+    for (_, _, name) in cef.into_iter().chain(gaea) {
         let Some(text) = read_tail(&log_dir.join(name), 16 * 1024 * 1024) else {
             continue;
         };

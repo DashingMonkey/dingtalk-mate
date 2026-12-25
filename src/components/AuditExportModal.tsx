@@ -211,12 +211,13 @@ export function AuditExportModal() {
   const singleCount = conversations.filter((c) => c.type === 'single').length;
 
   return (
-    <div className="modal-backdrop" onClick={close}>
+    <div className="modal-backdrop" onMouseDown={close}>
       <div
         className="modal audit-export-modal"
         role="dialog"
+        aria-modal="true"
         aria-label="导出聊天与 AI 复盘记录"
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
           <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -319,8 +320,8 @@ export function AuditExportModal() {
                         {c.title}
                       </span>
                       <span className="audit-conv-kind">{c.type === 'group' ? '群聊' : '单聊'}</span>
-                      {c.boundProjectNames.map((pname) => (
-                        <span key={pname} className="proj-pill">
+                      {c.boundProjectNames.map((pname, idx) => (
+                        <span key={`${c.cid}-${idx}-${pname}`} className="proj-pill">
                           {pname}
                         </span>
                       ))}

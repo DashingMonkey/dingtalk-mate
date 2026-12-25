@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -79,6 +79,7 @@ export function SettingsModal() {
   const settings = useApp((s) => s.settings);
   const model = useApp((s) => s.model);
   const source = useApp((s) => s.source);
+  const refreshingSource = useApp((s) => s.refreshingSource);
   const appVersion = useApp((s) => s.appVersion);
   const saveSettings = useApp((s) => s.saveSettings);
   const saveModel = useApp((s) => s.saveModel);
@@ -97,7 +98,7 @@ export function SettingsModal() {
   const [baseUrl, setBaseUrl] = useState(model.baseUrl);
   const [modelName, setModelName] = useState(model.model);
   const [thinking, setThinking] = useState<ThinkingMode>(model.thinking);
-  const [timeoutSecs, setTimeoutSecs] = useState(model.timeoutSecs);
+  const [timeoutSecs, setTimeoutSecs] = useState(String(model.timeoutSecs));
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [clearKey, setClearKey] = useState(false);
@@ -112,28 +113,37 @@ export function SettingsModal() {
   // DingTalk draft state
   const [dingtalkDir, setDingtalkDir] = useState(settings.dingtalkDir);
   const [uid, setUid] = useState(settings.uid);
-  const [pollSecs, setPollSecs] = useState(settings.pollIntervalSecs);
+  const [pollSecs, setPollSecs] = useState(String(settings.pollIntervalSecs));
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
     setPresetId(model.presetId);
     setBaseUrl(model.baseUrl);
     setModelName(model.model);
     setThinking(model.thinking);
-    setTimeoutSecs(model.timeoutSecs);
+    setTimeoutSecs(String(model.timeoutSecs));
     setApiKey('');
     setShowKey(false);
     setClearKey(false);
-    setProbeRes(null);
-    setRemoteModels([]);
-    setManualModel('');
+    // 仅在弹窗新打开时重置探测结果与拉取到的模型列表，保存模型后不再误清空
+    if (justOpened) {
+      setProbeRes(null);
+      setRemoteModels([]);
+      setManualModel('');
+    }
   }, [open, model.presetId, model.baseUrl, model.model, model.thinking, model.timeoutSecs, model.hasKey]);
 
   useEffect(() => {
     if (!open) return;
     setDingtalkDir(settings.dingtalkDir);
     setUid(settings.uid);
-    setPollSecs(settings.pollIntervalSecs);
+    setPollSecs(String(settings.pollIntervalSecs));
   }, [open, settings.dingtalkDir, settings.uid, settings.pollIntervalSecs]);
 
   useEffect(() => {
@@ -538,7 +548,7 @@ export function SettingsModal() {
                       max={600}
                       className="input"
                       value={timeoutSecs}
-                      onChange={(e) => setTimeoutSecs(Number(e.target.value))}
+                      onChange={(e) => setTimeoutSecs(e.target.value)}
                     />
                   </label>
                 </div>
@@ -613,7 +623,7 @@ export function SettingsModal() {
 
                 <div className="routing-banner" style={{ marginTop: 12 }}>
                   <span>
-                    数据外传提示：使用云端模型时，AI 分诊会附带当前会话近 1 小时内最多 60 条非机器人聊天记录（含未
+                    数据外传提示：使用云端模型时，AI 分诊会附带当前会话近 1 小时内最多 40 条非机器人聊天记录（含未
                     @你的成员发言）作为上下文；代码分析阶段仅读取已授权项目目录内的非隐藏文件。
                   </span>
                 </div>
@@ -693,9 +703,14 @@ export function SettingsModal() {
                     钉钉本地 SQLite 只读监听
                   </h2>
                   <div className="section-actions">
-                    <button type="button" className="btn sm" onClick={() => void refreshSource()}>
-                      <RefreshCw size={12} />
-                      立即同步
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={refreshingSource}
+                      onClick={() => void refreshSource()}
+                    >
+                      <RefreshCw size={12} className={refreshingSource ? 'spin' : ''} />
+                      {refreshingSource ? '同步中...' : '立即同步'}
                     </button>
                     <button
                       type="button"
@@ -762,7 +777,7 @@ export function SettingsModal() {
                       placeholder="3~120"
                       className="input"
                       value={pollSecs}
-                      onChange={(e) => setPollSecs(Number(e.target.value))}
+                      onChange={(e) => setPollSecs(e.target.value)}
                     />
                   </div>
                 </div>
