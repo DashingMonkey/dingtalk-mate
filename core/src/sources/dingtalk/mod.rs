@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     chat::{
-        ChatConversation, ChatMessage, ChatSource, ConvKind, DEFAULT_DINGTALK_SOURCE_ID, Mentions,
-        MsgRef, QuoteRef, SelfIdentity, SourceCaps, SourceConvActivity, SourceSession, SourceStats,
-        source::SourceMeta,
+        ChatConversation, ChatMessage, ChatSource, ConvKind, DEFAULT_DINGTALK_SOURCE_ID,
+        LatestImagesBatch, Mentions, MsgRef, QuoteRef, SelfIdentity, SourceCaps,
+        SourceConvActivity, SourceSession, SourceStats, source::SourceMeta,
     },
     error::{CoreError, Result},
 };
@@ -386,6 +386,43 @@ impl SourceSession for DingTalkSession {
             })
             .cloned()
             .collect())
+    }
+
+    fn image_cache_fingerprint(&self) -> Option<String> {
+        Some(self.snapshot.image_cache_fingerprint())
+    }
+
+    fn latest_images_for(
+        &self,
+        candidates: &[(MsgRef, Vec<String>)],
+    ) -> Result<LatestImagesBatch> {
+        let targets: Vec<(String, i64, Vec<String>)> = candidates
+            .iter()
+            .filter(|(r, _)| r.source == self.source_id)
+            .filter_map(|(r, existing)| {
+                let mid = r.msg_id.parse::<i64>().ok()?;
+                Some((r.conv_id.clone(), mid, existing.clone()))
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(LatestImagesBatch::default());
+        }
+        let (found, has_unready_files) = self.snapshot.latest_images_for(&targets);
+        let mut images = HashMap::new();
+        for (r, _) in candidates {
+            if r.source != self.source_id {
+                continue;
+            }
+            if let Ok(mid) = r.msg_id.parse::<i64>() {
+                if let Some(paths) = found.get(&(r.conv_id.clone(), mid)) {
+                    images.insert(r.clone(), paths.clone());
+                }
+            }
+        }
+        Ok(LatestImagesBatch {
+            images,
+            has_unready_files,
+        })
     }
 
     fn participant_aliases(&self, user_ids: &HashSet<String>) -> Vec<Vec<String>> {

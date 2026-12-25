@@ -90,6 +90,14 @@ pub struct SourceMeta {
     pub uid: Option<String>,
 }
 
+/// 数据源批量查询最新本地图片缓存的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LatestImagesBatch {
+    pub images: HashMap<MsgRef, Vec<String>>,
+    /// 是否检测到缓存表已写入新路径但本地磁盘文件尚未落盘/仍为空（此时不应固化缓存指纹，等待后续重试）。
+    pub has_unready_files: bool,
+}
+
 /// 审计批量导出中的单个会话活跃度统计。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceConvActivity {
@@ -125,6 +133,17 @@ pub trait SourceSession {
     ) -> Result<Vec<ChatMessage>>;
     fn recalled(&self, _refs: &[MsgRef]) -> Result<HashSet<MsgRef>> {
         Ok(HashSet::new())
+    }
+    /// 当前会话本地图片缓存索引的轻量指纹（未变化时可直接跳过近期任务的静默高清升级扫描）。
+    fn image_cache_fingerprint(&self) -> Option<String> {
+        None
+    }
+    /// 批量查询指定 `(消息引用, 该消息自身已存图片路径)` 在当前数据源本地缓存中的最新图片路径（用于模糊预览图静默升级高清或延迟落盘补图）。
+    fn latest_images_for(
+        &self,
+        _candidates: &[(MsgRef, Vec<String>)],
+    ) -> Result<LatestImagesBatch> {
+        Ok(LatestImagesBatch::default())
     }
     fn participant_aliases(&self, _user_ids: &HashSet<String>) -> Vec<Vec<String>> {
         Vec::new()

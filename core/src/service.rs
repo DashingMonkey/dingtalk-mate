@@ -20,14 +20,14 @@ use crate::{
     },
     clock::{Clock, SystemClock},
     error::{CoreError, Result},
-    inference::{BuiltinEngine, InvestigateContext, InvestigateHooks, ReasoningEngine},
+    inference::{BuiltinEngine, InvestigateContext, InvestigateHooks, ReasoningEngine, media},
     ingest,
     model::{
         AUDIT_RETENTION_MS, AuditConversationSummary, AuditExportInput, AuditExportResult,
         AuditStats, AuditTodoExportInput, Binding, BindingInput, Bootstrap, ConversationInfo,
         DetectionRunEntry, FIXED_MAX_ROUNDS, ModelInfo, ModelProbe, ModelProbeInput,
         ModelSaveInput, ModelSettings, Project, ProjectInput, RemoteModelInfo, Settings,
-        SourceStatus, Todo, TokenUsage, ToolTraceEntry, TriageLogEntry,
+        SourceStatus, Todo, TodoImageData, TokenUsage, ToolTraceEntry, TriageLogEntry,
     },
     pipeline::{self, CANCEL_REASON_STOPPED, PipelineCtx, PipelineHost, SettledCache},
     secrets::{MODEL_API_KEY, SecretVault},
@@ -1155,6 +1155,48 @@ impl Service {
 
     pub fn mark_copied(&self, id: &str) -> Result<Todo> {
         self.lock().store.mark_copied(id)
+    }
+
+    /// 安全读取指定任务时间线里的本地图片（Fail-Closed：校验图片归属该任务 + 数据源目录白名单 + 魔数嗅探）。
+    pub fn read_todo_image(&self, todo_id: &str, path: &str) -> Result<TodoImageData> {
+        let requested = path.trim();
+        if requested.is_empty() {
+            return Err(CoreError::msg("图片路径不能为空"));
+        }
+        let todo = {
+            let inner = self.lock();
+            inner
+                .store
+                .get_todo(todo_id)?
+                .ok_or_else(|| CoreError::msg("任务不存在"))?
+        };
+        let belongs_to_todo = todo
+            .images
+            .iter()
+            .chain(todo.messages.iter().flat_map(|m| m.images.iter()))
+            .any(|p| p.trim() == requested);
+        if !belongs_to_todo {
+            return Err(CoreError::msg("该图片不属于当前任务"));
+        }
+        let mut allowed_roots = self.hub.allowed_image_roots(&todo.source);
+        #[cfg(feature = "source-dingtalk")]
+        if allowed_roots.is_empty() {
+            if let Some(ref dt) = self.default_dingtalk {
+                if dt.id() == todo.source {
+                    if let Ok(resolved) = dt.resolve_account() {
+                        allowed_roots =
+                            crate::sources::dingtalk::canonical_image_roots_for(&resolved.dir);
+                    }
+                }
+            }
+        }
+        let (data_url, mime, bytes) =
+            media::read_local_image_data_url(requested, &allowed_roots).map_err(CoreError::msg)?;
+        Ok(TodoImageData {
+            data_url,
+            mime: mime.to_string(),
+            bytes,
+        })
     }
 
     // ------------------------------------------------------------------ 复制答案时按提示沉淀关联

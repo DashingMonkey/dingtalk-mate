@@ -46,6 +46,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "todo.delete",
     "todo.saveDraft",
     "todo.markCopied",
+    "todo.readImage",
     "todo.bindingCandidates",
     "todo.rememberProjects",
     "project.save",
@@ -561,6 +562,11 @@ fn dispatch(
         "todo.markCopied" => {
             let id: String = field(&params, "id")?;
             to_value(service.mark_copied(&id).map_err(err)?)
+        }
+        "todo.readImage" => {
+            let id: String = field(&params, "id")?;
+            let path: String = field(&params, "path")?;
+            to_value(service.read_todo_image(&id, &path).map_err(err)?)
         }
         "todo.bindingCandidates" => {
             let id: String = field(&params, "id")?;

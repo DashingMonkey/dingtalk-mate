@@ -1298,6 +1298,150 @@ impl Snapshot {
         recalled
     }
 
+    /// 计算当前快照 `im_image_info` 内存缓存表的顺序无关轻量指纹（用于跳过无新缓存时的静默升级扫描）。
+    pub fn image_cache_fingerprint(&self) -> String {
+        fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+        let mut count = 0u64;
+        let mut sum = 0u64;
+        let mut xor = 0u64;
+        for (&mid, rows) in &self.images_by_mid {
+            for r in rows {
+                count = count.saturating_add(1);
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                h = fnv1a_bytes(h, &mid.to_le_bytes());
+                h = fnv1a_bytes(h, r.media_key.as_bytes());
+                h = fnv1a_bytes(h, &[0xff]);
+                h = fnv1a_bytes(h, r.local_path.as_bytes());
+                h = fnv1a_bytes(h, &r.size.to_le_bytes());
+                sum = sum.wrapping_add(h);
+                xor ^= h.rotate_left(17);
+            }
+        }
+        format!("{count}:{sum:016x}:{xor:016x}")
+    }
+
+    /// 针对指定 `(cid, mid, 单条消息自身已存路径)` 批量查询本地 `im_image_info` 缓存中的最新高清图片路径。
+    /// 返回 `(最新图片映射, 是否存在缓存表已入库但磁盘文件尚未就绪的新路径)`：
+    /// 先用内存中的 `images_by_mid` 过滤，无缓存记录或全部缓存路径均已在现有路径中时直接跳过，零分表查询。
+    pub fn latest_images_for(
+        &self,
+        targets: &[(String, i64, Vec<String>)],
+    ) -> (HashMap<(String, i64), Vec<String>>, bool) {
+        fn normalize_path(p: &str) -> String {
+            let trimmed = p.trim();
+            let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+            #[cfg(windows)]
+            {
+                stripped.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                stripped.to_string()
+            }
+        }
+
+        let mut out: HashMap<(String, i64), Vec<String>> = HashMap::new();
+        let mut has_unready_files = false;
+        if targets.is_empty() || self.allowed_image_roots.is_empty() {
+            return (out, has_unready_files);
+        }
+        let mut existing_by_key: HashMap<(String, i64), HashSet<String>> = HashMap::new();
+        let target_set: HashSet<(String, i64)> = targets
+            .iter()
+            .filter_map(|(cid, mid, existing)| {
+                let rows = self.images_by_mid.get(mid)?;
+                let known: HashSet<String> = existing.iter().map(|p| normalize_path(p)).collect();
+                if !known.is_empty() {
+                    let has_unseen_path = rows
+                        .iter()
+                        .any(|r| !known.contains(&normalize_path(&r.local_path)));
+                    if !has_unseen_path {
+                        return None;
+                    }
+                }
+                let key = (cid.clone(), *mid);
+                existing_by_key.insert(key.clone(), known);
+                Some(key)
+            })
+            .collect();
+        if target_set.is_empty() {
+            return (out, has_unready_files);
+        }
+        let mut unique_mids: Vec<i64> = target_set.iter().map(|(_, mid)| *mid).collect();
+        unique_mids.sort_unstable();
+        unique_mids.dedup();
+
+        for table in &self.tables {
+            for chunk in unique_mids.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT cid, mid, contentType, content FROM \"{table}\" \
+                     WHERE recallStatus = 0 AND mid IN ({placeholders})"
+                );
+                let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                    continue;
+                };
+                let params_vec: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|&m| rusqlite::types::Value::Integer(m))
+                    .collect();
+                let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+                    Ok((
+                        val_string(&r.get_ref(0)?),
+                        val_i64(&r.get_ref(1)?),
+                        val_i64(&r.get_ref(2)?),
+                        val_string(&r.get_ref(3)?),
+                    ))
+                }) else {
+                    continue;
+                };
+                for (cid, mid, content_type, content_raw) in rows.flatten() {
+                    let key = (cid, mid);
+                    if !target_set.contains(&key) {
+                        continue;
+                    }
+                    let Some(cached_rows) = self.images_by_mid.get(&mid) else {
+                        continue;
+                    };
+                    let content: Value = if content_raw.trim().is_empty() {
+                        Value::Object(Default::default())
+                    } else {
+                        normalize_content(
+                            serde_json::from_str(&content_raw)
+                                .unwrap_or(Value::String(content_raw)),
+                        )
+                    };
+                    let images = select_image_paths(
+                        cached_rows,
+                        content_type,
+                        &content,
+                        &self.allowed_image_roots,
+                    );
+                    let known = existing_by_key.get(&key);
+                    let found_new_ready = images.iter().any(|p| {
+                        known
+                            .map(|k| !k.contains(&normalize_path(p)))
+                            .unwrap_or(true)
+                    });
+                    if !found_new_ready {
+                        // im_image_info 存在未见的新路径但尚未成功选出（可能是 DB 先入库、磁盘文件尚未落盘或仍为 0 字节）
+                        has_unready_files = true;
+                    }
+                    if !images.is_empty() {
+                        out.insert(key, images);
+                    }
+                }
+            }
+        }
+        (out, has_unready_files)
+    }
+
     /// 返回 (消息总数, 最新消息时间 ms)。
     pub fn stats(&self) -> (i64, i64) {
         let mut total = 0i64;

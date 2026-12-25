@@ -15,6 +15,7 @@ import type {
   RemoteModelInfo,
   Settings,
   Todo,
+  TodoImageData,
 } from '../shared/api';
 import type { RpcMethod } from '../shared/methods';
 import { isLoopbackBaseUrl } from './lib';
@@ -174,6 +175,7 @@ const state: Bootstrap = {
           senderName: '陈静（实施）',
           isMine: false,
           content: '补充一下，整单全退的时候金额是对的，只有拆单部分退才不对。',
+          images: ['mock://refund-calc-screenshot.svg'],
           msgTime: now - 300_000,
           autoMerged: true,
         },
@@ -647,6 +649,13 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       );
       todo.copiedAt = Date.now();
       return clone(todo) as T;
+    }
+    case 'todo.readImage': {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="920" height="540" viewBox="0 0 920 540"><rect width="920" height="540" rx="16" fill="#182028"/><rect x="28" y="28" width="864" height="484" rx="12" fill="#0f151b" stroke="#2c3a47"/><text x="56" y="78" fill="#8fb3c9" font-family="ui-monospace,monospace" font-size="18">OMS 售后部分退款明细（预览示例截图）</text><rect x="56" y="106" width="808" height="1" fill="#25323e"/><text x="56" y="152" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="16">订单号: SO202612250089   实付: ¥280.00   优惠券: ¥40.00</text><text x="56" y="194" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="16">本次部分退款 SKU-A (原价 ¥160.00) 应分摊优惠券: ¥20.00</text><rect x="56" y="226" width="808" height="64" rx="8" fill="#3a1d22" stroke="#7a323b"/><text x="76" y="264" fill="#ff9da7" font-family="ui-monospace,monospace" font-size="17">实际可退金额异常: ¥120.00（重复扣减了整单优惠券 ¥40.00）</text><text x="56" y="340" fill="#7d90a1" font-family="ui-monospace,monospace" font-size="14">RefundCalcService.java:142 -> refundable = skuAmount - order.getCouponDiscount()</text></svg>`;
+      const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+      const bytes = new TextEncoder().encode(svg).length;
+      const res: TodoImageData = { dataUrl, mime: 'image/svg+xml', bytes };
+      return res as T;
     }
     case 'todo.bindingCandidates': {
       const todo = state.todos.find((t) => t.id === p.id);

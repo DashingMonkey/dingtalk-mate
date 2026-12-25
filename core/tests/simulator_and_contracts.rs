@@ -1572,3 +1572,222 @@ fn review_regressions_conv_kind_serde_push_upsert_readonly_version_and_error_pro
         st.cursor_ms
     );
 }
+
+#[test]
+fn timeline_image_read_and_silent_hd_upgrade_do_not_retrigger_ai() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    let cache_dir = dir.path().join("dingtalk_cache");
+    let other_dir = dir.path().join("other_dir");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let blurry_path = cache_dir.join("m1_blurred.png");
+    let hd_path = cache_dir.join("m1_hd.png");
+    let unrelated_path = cache_dir.join("unrelated.png");
+    let outside_path = other_dir.join("outside.png");
+
+    let mut blurry_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    blurry_bytes.extend_from_slice(&[1u8; 32]);
+    let mut hd_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    hd_bytes.extend_from_slice(&[2u8; 4096]);
+    fs::write(&blurry_path, &blurry_bytes).unwrap();
+    fs::write(&hd_path, &hd_bytes).unwrap();
+    fs::write(&unrelated_path, &blurry_bytes).unwrap();
+    fs::write(&outside_path, &blurry_bytes).unwrap();
+
+    let t0 = 1_700_200_000_000i64;
+    let clock = Arc::new(VirtualClock::new(t0));
+    let fake = Arc::new(
+        FakeSource::new(
+            "sim:img",
+            "dingtalk",
+            "钉钉",
+            SelfIdentity {
+                id: "1000".into(),
+                names: vec!["我".into()],
+            },
+        )
+        .with_allowed_image_roots(vec![cache_dir.clone()]),
+    );
+    fake.add_conversation(ChatConversation {
+        source: "sim:img".into(),
+        conv_id: "1000:2000".into(),
+        kind: ConvKind::Direct,
+        title: "张三".into(),
+        peer_id: "2000".into(),
+        member_count: 2,
+        last_active: t0,
+        is_bot: false,
+    });
+
+    // 1) 初始发送一条带模糊预览图的消息
+    let mut msg = mk_msg(
+        "sim:img",
+        "1000:2000",
+        "m_img_1",
+        "2000",
+        "张三",
+        t0 + 1_000,
+        "帮我看下这个报错截图 [图片]",
+    );
+    msg.images = vec![blurry_path.to_string_lossy().to_string()];
+    fake.push_message(msg.clone());
+
+    let llm = Arc::new(MockLlmProvider::from_replies(vec![
+        // 分诊：建任务
+        Ok(MockLlmProvider::text_reply(
+            serde_json::json!({
+                "action": "create",
+                "intent": "bug",
+                "title": "排查截图里的报错",
+                "projectIds": [],
+                "routingMode": "bound",
+                "routingReason": "私聊排查"
+            })
+            .to_string(),
+        )),
+        // 检测：产出结论
+        Ok(MockLlmProvider::text_reply(
+            "## 定位结论\n- 已定位问题。\n\n## 建议回复\n已确认原因，我来修复。",
+        )),
+    ]));
+    let engine = Arc::new(BuiltinEngine::new(llm.clone()));
+    let hub = Arc::new(SourceHub::new(vec![fake.clone()]));
+    let svc = Service::with_deps(
+        dir.path().join("data").as_path(),
+        "0.3.0",
+        clock.clone(),
+        engine,
+        hub,
+    )
+    .unwrap();
+    let proj = svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "OMS".into(),
+            aliases: vec!["oms".into()],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    svc.save_binding(BindingInput {
+        id: None,
+        source: Some("sim:img".into()),
+        kind: "direct".into(),
+        target_id: "2000".into(),
+        target_name: "张三".into(),
+        project_ids: vec![proj.id],
+        hint: String::new(),
+        enabled: true,
+    })
+    .unwrap();
+
+    clock.advance_secs(20);
+    assert!(svc.poll_source(true).unwrap());
+    assert!(svc.run_one_detection().unwrap());
+    let calls_before_upgrade = llm.recorded_requests().len();
+
+    let todos = svc.list_todos().unwrap();
+    assert_eq!(todos.len(), 1);
+    let todo = &todos[0];
+    assert_eq!(todo.status, "reviewing");
+    let blurry_canon = fs::canonicalize(&blurry_path)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(todo.messages[0].images, vec![blurry_canon.clone()]);
+
+    // 2) read_todo_image：归属当前任务且在白名单内可正常读取；未归属/越界路径均拒绝
+    let img_data = svc.read_todo_image(&todo.id, &blurry_canon).unwrap();
+    assert_eq!(img_data.mime, "image/png");
+    assert_eq!(img_data.bytes, blurry_bytes.len() as u64);
+    assert!(img_data.data_url.starts_with("data:image/png;base64,"));
+    assert!(
+        svc.read_todo_image(&todo.id, unrelated_path.to_str().unwrap())
+            .is_err(),
+        "不属于当前任务的同目录图片不得被读取"
+    );
+    assert!(
+        svc.read_todo_image(&todo.id, outside_path.to_str().unwrap())
+            .is_err(),
+        "越界目录图片不得被读取"
+    );
+
+    // 3) 游标推进后（新来一条无害消息把 cursor 推进到 m_img_1 之后），再把 m_img_1 升级为高清图
+    let mut newer_mine = mk_msg(
+        "sim:img",
+        "1000:2000",
+        "m_mine_after",
+        "1000",
+        "我",
+        t0 + 60_000,
+        "收到我看看",
+    );
+    newer_mine.is_mine = true;
+    fake.push_message(newer_mine);
+    clock.advance_secs(70);
+    let _ = svc.poll_source(true).unwrap();
+
+    // 模拟钉钉本地缓存落盘高清版本，更新同一条消息的图片路径
+    // 10s 内非强制轮询受 60s 独立节流保护，不重复扫描历史图片
+    let mut upgraded_msg = msg.clone();
+    upgraded_msg.images = vec![hd_path.to_string_lossy().to_string()];
+    fake.push_message(upgraded_msg);
+    clock.advance_secs(10);
+    assert!(
+        !svc.poll_source(false).unwrap(),
+        "60 秒节流窗口内的非强制轮询应跳过历史图片静默升级扫描"
+    );
+
+    // 超过 60 秒节流窗口后，下一次常规非强制轮询即可自动静默升级为高清图
+    let mut later_mine = mk_msg(
+        "sim:img",
+        "1000:2000",
+        "m_mine_later",
+        "1000",
+        "我",
+        t0 + 135_000,
+        "嗯看到了",
+    );
+    later_mine.is_mine = true;
+    fake.push_message(later_mine);
+    clock.advance_secs(60);
+    assert!(
+        svc.poll_source(false).unwrap(),
+        "节流窗口过后，模糊图升级高清应触发 changed 通知刷新前端"
+    );
+
+    let after = svc.list_todos().unwrap();
+    let hd_canon = fs::canonicalize(&hd_path)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(after[0].messages[0].images, vec![hd_canon.clone()]);
+    assert_eq!(after[0].images, vec![hd_canon.clone()]);
+    assert_eq!(
+        after[0].status, "reviewing",
+        "模糊图升级高清必须静默刷新，不得将任务重置为 pending"
+    );
+    assert!(
+        !svc.run_one_detection().unwrap(),
+        "静默升级高清后不应有待重跑任务"
+    );
+    assert_eq!(
+        llm.recorded_requests().len(),
+        calls_before_upgrade,
+        "静默升级高清不得额外消耗任何模型请求 / Token"
+    );
+
+    // 升级后可读取到新的高清图内容
+    let hd_data = svc.read_todo_image(&after[0].id, &hd_canon).unwrap();
+    assert_eq!(hd_data.bytes, hd_bytes.len() as u64);
+
+    // 4) 即使后续出现更小的模糊图也不会反向降级
+    fake.push_message(msg);
+    clock.advance_secs(10);
+    assert!(!svc.poll_source(true).unwrap());
+    let final_todos = svc.list_todos().unwrap();
+    assert_eq!(final_todos[0].messages[0].images, vec![hd_canon]);
+}

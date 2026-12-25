@@ -10,8 +10,8 @@ use std::{
 
 use crate::{
     chat::{
-        ChatConversation, ChatMessage, ChatSource, MsgRef, SelfIdentity, SourceCaps,
-        SourceConvActivity, SourceMeta, SourceSession, SourceStats,
+        ChatConversation, ChatMessage, ChatSource, LatestImagesBatch, MsgRef, SelfIdentity,
+        SourceCaps, SourceConvActivity, SourceMeta, SourceSession, SourceStats,
     },
     error::Result,
 };
@@ -252,6 +252,26 @@ impl SourceSession for FakeSession {
             .filter(|r| self.recalled.contains(*r))
             .cloned()
             .collect())
+    }
+
+    fn latest_images_for(
+        &self,
+        candidates: &[(MsgRef, Vec<String>)],
+    ) -> Result<LatestImagesBatch> {
+        let wanted: HashSet<&MsgRef> = candidates.iter().map(|(r, _)| r).collect();
+        let mut images = HashMap::new();
+        for m in &self.messages {
+            if wanted.contains(&m.msg_ref)
+                && !self.recalled.contains(&m.msg_ref)
+                && !m.images.is_empty()
+            {
+                images.insert(m.msg_ref.clone(), m.images.clone());
+            }
+        }
+        Ok(LatestImagesBatch {
+            images,
+            has_unready_files: false,
+        })
     }
 
     fn participant_aliases(&self, _user_ids: &HashSet<String>) -> Vec<Vec<String>> {

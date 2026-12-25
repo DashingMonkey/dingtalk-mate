@@ -29,6 +29,130 @@ pub const SCHEMA_VERSION: &str = "2";
 /// 推送型数据源默认本地消息缓存保留期（2 小时，覆盖 60 分钟上下文与合批/回补余量）。
 pub const INBOX_DEFAULT_RETENTION_MS: i64 = 2 * 60 * 60 * 1000;
 
+/// 在锁外批量统计本地图片路径的文件字节数（不存在、目录或空文件记为 0），
+/// 保证 `AppStore` 持锁期间只做纯 SQLite 与内存比对，绝不跨磁盘 I/O 阻塞并发 RPC。
+pub fn stat_image_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashMap<String, u64> {
+    let mut sizes = HashMap::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || sizes.contains_key(trimmed) {
+            continue;
+        }
+        let len = fs::metadata(trimmed)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        sizes.insert(trimmed.to_string(), len);
+    }
+    sizes
+}
+
+fn image_slice_quality_with_sizes(paths: &[String], sizes: &HashMap<String, u64>) -> (usize, u64) {
+    let mut valid = 0usize;
+    let mut bytes = 0u64;
+    for p in paths {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let len = sizes.get(trimmed).copied().unwrap_or(0);
+        if len > 0 {
+            valid += 1;
+            bytes = bytes.saturating_add(len);
+        }
+    }
+    (valid, bytes)
+}
+
+fn should_upgrade_images_with_sizes(
+    old: &[String],
+    new: &[String],
+    sizes: &HashMap<String, u64>,
+) -> bool {
+    if new.is_empty() || old == new {
+        return false;
+    }
+    let (new_valid, new_bytes) = image_slice_quality_with_sizes(new, sizes);
+    // 无论 old 是否为空，新路径列表必须至少包含 1 个有效非空本地文件，杜绝写入死链/无效路径
+    if new_valid == 0 {
+        return false;
+    }
+    if old.is_empty() {
+        return true;
+    }
+    let (old_valid, old_bytes) = image_slice_quality_with_sizes(old, sizes);
+    if new_valid > old_valid {
+        return true;
+    }
+    new_valid == old_valid && new_bytes > old_bytes
+}
+
+/// 单条消息在库中的图片存储快照：拆分「消息自身路径」与「需参与锁外 stat 的全量关联路径」，
+/// 避免把合批兄弟消息的图片混入单条消息比对或 `latest_images_for` 过滤。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredImageState {
+    /// 单条消息自身已存路径（优先 `task_messages.images_json`，无明细行时退回 `todos.images_json`）。
+    pub msg_images: Vec<String>,
+    /// 锁外 `stat_image_paths` 需预检的全部相关路径（含单条消息与所属 `todos.images_json`）。
+    pub all_paths: Vec<String>,
+    /// 直接对应的 `todos.images_json` 是否滞后于 `task_messages`（缺少 `msg_images` 中任意路径）。
+    pub todo_out_of_sync: bool,
+}
+
+fn parse_clean_images_json(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let list: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
+    for p in list {
+        let t = p.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn merge_replaced_images(
+    existing: &[String],
+    old_msg: &[String],
+    new_msg: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |p: &str| {
+        if !p.is_empty() && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    };
+    if old_msg.is_empty() {
+        for p in existing {
+            push_unique(p);
+        }
+        for p in new_msg {
+            push_unique(p);
+        }
+        return out;
+    }
+    let mut inserted_new = false;
+    for p in existing {
+        if old_msg.iter().any(|o| o == p) {
+            if !inserted_new {
+                for n in new_msg {
+                    push_unique(n);
+                }
+                inserted_new = true;
+            }
+        } else {
+            push_unique(p);
+        }
+    }
+    if !inserted_new {
+        for n in new_msg {
+            push_unique(n);
+        }
+    }
+    out
+}
+
 const SCHEMA_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
@@ -1287,52 +1411,345 @@ impl AppStore {
         self.require_todo(task_id)
     }
 
+    /// 读取指定消息的自身图片路径、需预检的关联路径及父表一致性标记（纯 SQLite，零磁盘 I/O）。
+    pub fn stored_image_state_for_ref(&self, msg_ref: &MsgRef) -> Result<StoredImageState> {
+        let mut state = StoredImageState::default();
+        let mut push_all = |paths: &[String]| {
+            for p in paths {
+                if !state.all_paths.iter().any(|x| x == p) {
+                    state.all_paths.push(p.clone());
+                }
+            }
+        };
+
+        let task_msg: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT task_id, images_json FROM task_messages WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 LIMIT 1",
+                params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let direct_todo: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, images_json FROM todos WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 LIMIT 1",
+                params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let direct_todo_images = direct_todo
+            .as_ref()
+            .map(|(_, json)| parse_clean_images_json(json));
+        if let Some(ref todo_imgs) = direct_todo_images {
+            push_all(todo_imgs);
+        }
+
+        if let Some((tm_task_id, tm_json)) = task_msg {
+            let tm_imgs = parse_clean_images_json(&tm_json);
+            push_all(&tm_imgs);
+            if let Some(ref todo_imgs) = direct_todo_images {
+                state.todo_out_of_sync =
+                    !tm_imgs.is_empty() && !tm_imgs.iter().all(|p| todo_imgs.iter().any(|o| o == p));
+            } else if let Some(parent_json) = self
+                .conn
+                .query_row(
+                    "SELECT images_json FROM todos WHERE id = ?1",
+                    params![tm_task_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let parent_imgs = parse_clean_images_json(&parent_json);
+                push_all(&parent_imgs);
+            }
+            state.msg_images = tm_imgs;
+        } else if let Some(todo_imgs) = direct_todo_images {
+            state.msg_images = todo_imgs;
+        }
+        Ok(state)
+    }
+
     pub fn backfill_message_images_by_ref(
         &self,
         msg_ref: &MsgRef,
         images: &[String],
     ) -> Result<bool> {
-        if images.is_empty() {
+        let existing = self.stored_image_state_for_ref(msg_ref)?;
+        let sizes = stat_image_paths(
+            existing
+                .all_paths
+                .iter()
+                .map(String::as_str)
+                .chain(images.iter().map(String::as_str)),
+        );
+        self.sync_message_images_with_sizes(msg_ref, images, &sizes, true)
+    }
+
+    /// 静默升级/补齐已有任务消息的图片路径（例如模糊预览图升级为高清缓存图），绝不触发 AI 重新分析。
+    pub fn upgrade_message_images_silent(
+        &self,
+        msg_ref: &MsgRef,
+        images: &[String],
+    ) -> Result<bool> {
+        let existing = self.stored_image_state_for_ref(msg_ref)?;
+        let sizes = stat_image_paths(
+            existing
+                .all_paths
+                .iter()
+                .map(String::as_str)
+                .chain(images.iter().map(String::as_str)),
+        );
+        self.sync_message_images_with_sizes(msg_ref, images, &sizes, false)
+    }
+
+    /// 单事务批量应用已在锁外完成磁盘 `stat_image_paths` 预检的图片补齐/升级（锁内零磁盘 I/O）。
+    pub fn sync_message_images_batch(
+        &self,
+        updates: &[(MsgRef, Vec<String>)],
+        sizes: &HashMap<String, u64>,
+        allow_requeue_on_initial: bool,
+    ) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        self.conn.execute_batch("SAVEPOINT sync_msg_images")?;
+        let res = (|| -> Result<usize> {
+            let mut changed = 0usize;
+            for (msg_ref, images) in updates {
+                if self.sync_message_images_with_sizes(
+                    msg_ref,
+                    images,
+                    sizes,
+                    allow_requeue_on_initial,
+                )? {
+                    changed += 1;
+                }
+            }
+            Ok(changed)
+        })();
+        match res {
+            Ok(changed) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT sync_msg_images")?;
+                Ok(changed)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT sync_msg_images; RELEASE SAVEPOINT sync_msg_images",
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn sync_message_images_with_sizes(
+        &self,
+        msg_ref: &MsgRef,
+        images: &[String],
+        sizes: &HashMap<String, u64>,
+        allow_requeue_on_initial: bool,
+    ) -> Result<bool> {
+        let cleaned: Vec<String> = images
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if cleaned.is_empty() || image_slice_quality_with_sizes(&cleaned, sizes).0 == 0 {
             return Ok(false);
         }
-        let images_json = serde_json::to_string(images)?;
-        let todo_id: Option<String> = self
+
+        let direct_todo: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT id FROM todos WHERE source = ?1 AND cid = ?2 AND msg_id = ?3",
+                "SELECT id, images_json FROM todos WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 LIMIT 1",
                 params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let msg_task_id: Option<String> = self
+        let task_msg: Option<(String, String, String)> = self
             .conn
             .query_row(
-                "SELECT task_id FROM task_messages WHERE source = ?1 AND cid = ?2 AND msg_id = ?3",
+                "SELECT id, task_id, images_json FROM task_messages WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 LIMIT 1",
                 params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let todo_changed = self.conn.execute(
-            "UPDATE todos SET images_json = ?4 WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 AND images_json = '[]'",
-            params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id, images_json],
-        )?;
-        let msg_changed = self.conn.execute(
-            "UPDATE task_messages SET images_json = ?4 WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 AND images_json = '[]'",
-            params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id, images_json],
-        )?;
-        if todo_changed == 0 && msg_changed == 0 {
+
+        if direct_todo.is_none() && task_msg.is_none() {
             return Ok(false);
         }
-        if let Some(task_id) = todo_id.or(msg_task_id) {
-            let now = self.now();
-            let _ = self.conn.execute(
-                "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
-                 status_version = status_version + 1 \
-                 WHERE id = ?1 AND status IN ('reviewing', 'failed')",
-                params![task_id, now],
-            );
+
+        let mut any_changed = false;
+        let mut initial_backfill = false;
+        let mut old_msg_images: Vec<String> = Vec::new();
+        let mut msg_upgraded = false;
+
+        if let Some((tm_id, _, tm_images_json)) = &task_msg {
+            let old_tm: Vec<String> = serde_json::from_str(tm_images_json).unwrap_or_default();
+            if should_upgrade_images_with_sizes(&old_tm, &cleaned, sizes) {
+                if old_tm.is_empty() {
+                    initial_backfill = true;
+                }
+                let next_json = serde_json::to_string(&cleaned)?;
+                let changed = self.conn.execute(
+                    "UPDATE task_messages SET images_json = ?2 WHERE id = ?1",
+                    params![tm_id, next_json],
+                )?;
+                if changed > 0 {
+                    any_changed = true;
+                    msg_upgraded = true;
+                    old_msg_images = old_tm;
+                }
+            }
+        }
+
+        if let Some((todo_id, todo_images_json)) = &direct_todo {
+            let old_todo: Vec<String> = parse_clean_images_json(todo_images_json);
+            let candidate_todo = if old_todo.is_empty() {
+                cleaned.clone()
+            } else if let Some((tm_id, _, _)) = &task_msg {
+                if msg_upgraded {
+                    merge_replaced_images(&old_todo, &old_msg_images, &cleaned)
+                } else if !cleaned.iter().all(|p| old_todo.iter().any(|o| o == p)) {
+                    // 兜底修复：task_messages 已是新路径，但历史 todos.images_json 仍滞留在旧路径。
+                    // 通过排除同任务兄弟消息占用的路径，精准替换本条消息遗留的旧路径，避免新旧两张图并存。
+                    let mut sibling_paths: HashSet<String> = HashSet::new();
+                    if let Ok(mut stmt) = self.conn.prepare(
+                        "SELECT images_json FROM task_messages \
+                         WHERE task_id = ?1 AND id != ?2 AND images_json != '[]'",
+                    ) {
+                        if let Ok(rows) =
+                            stmt.query_map(params![todo_id, tm_id], |r| r.get::<_, String>(0))
+                        {
+                            for raw in rows.flatten() {
+                                for p in parse_clean_images_json(&raw) {
+                                    sibling_paths.insert(p);
+                                }
+                            }
+                        }
+                    }
+                    let stale_for_this_msg: Vec<String> = old_todo
+                        .iter()
+                        .filter(|p| !sibling_paths.contains(p.as_str()))
+                        .cloned()
+                        .collect();
+                    merge_replaced_images(&old_todo, &stale_for_this_msg, &cleaned)
+                } else {
+                    old_todo.clone()
+                }
+            } else {
+                cleaned.clone()
+            };
+            if should_upgrade_images_with_sizes(&old_todo, &candidate_todo, sizes) {
+                if old_todo.is_empty() {
+                    initial_backfill = true;
+                }
+                let next_json = serde_json::to_string(&candidate_todo)?;
+                let changed = self.conn.execute(
+                    "UPDATE todos SET images_json = ?2 WHERE id = ?1",
+                    params![todo_id, next_json],
+                )?;
+                if changed > 0 {
+                    any_changed = true;
+                }
+            }
+        } else if msg_upgraded && !old_msg_images.is_empty() {
+            // 合批触发消息中非首条消息发生模糊图 -> 高清图升级时，同步替换父 todo.images_json 中的旧路径
+            // （后续追问消息的图片仅归属对应 task_messages 行，原样保留不混入触发批次 todos.images_json）。
+            if let Some((_, parent_task_id, _)) = &task_msg {
+                if let Some(parent_json) = self
+                    .conn
+                    .query_row(
+                        "SELECT images_json FROM todos WHERE id = ?1",
+                        params![parent_task_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    let old_parent: Vec<String> =
+                        serde_json::from_str(&parent_json).unwrap_or_default();
+                    if old_parent.iter().any(|p| old_msg_images.contains(p)) {
+                        let next_parent =
+                            merge_replaced_images(&old_parent, &old_msg_images, &cleaned);
+                        if should_upgrade_images_with_sizes(&old_parent, &next_parent, sizes) {
+                            let next_json = serde_json::to_string(&next_parent)?;
+                            let _ = self.conn.execute(
+                                "UPDATE todos SET images_json = ?2 WHERE id = ?1",
+                                params![parent_task_id, next_json],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_changed {
+            return Ok(false);
+        }
+
+        // 仅当任务原本 0 张图首次补齐图片且允许重入队时，才触发重新分析；
+        // 模糊预览图升级为高清缓存图时静默刷新路径，绝不额外消耗 Token。
+        if initial_backfill && allow_requeue_on_initial {
+            let target_task_id = direct_todo
+                .as_ref()
+                .map(|(id, _)| id.as_str())
+                .or_else(|| task_msg.as_ref().map(|(_, tid, _)| tid.as_str()));
+            if let Some(task_id) = target_task_id {
+                let now = self.now();
+                let _ = self.conn.execute(
+                    "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
+                     status_version = status_version + 1 \
+                     WHERE id = ?1 AND status IN ('reviewing', 'failed')",
+                    params![task_id, now],
+                );
+            }
         }
         Ok(true)
+    }
+
+    /// 列出近期非忽略任务中含有图片（或文本含 `[图片]`）的消息引用及其图片存储状态，
+    /// 供轮询快照时按单条消息自身路径跳过未变更消息，并在锁外预检本地高清缓存后静默升级。
+    pub fn list_recent_image_candidates(
+        &self,
+        source_id: &str,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(MsgRef, StoredImageState)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT cid, msg_id FROM ( \
+                 SELECT m.cid AS cid, m.msg_id AS msg_id, MAX(m.msg_time) AS t \
+                 FROM task_messages m \
+                 JOIN todos td ON td.id = m.task_id \
+                 WHERE m.source = ?1 AND td.status != 'ignored' AND m.msg_time >= ?2 \
+                   AND (m.images_json != '[]' OR m.content LIKE '%[图片]%') \
+                 GROUP BY m.cid, m.msg_id \
+                 UNION \
+                 SELECT td.cid AS cid, td.msg_id AS msg_id, MAX(td.msg_time) AS t \
+                 FROM todos td \
+                 WHERE td.source = ?1 AND td.status != 'ignored' AND td.msg_time >= ?2 \
+                   AND (td.images_json != '[]' OR td.content LIKE '%[图片]%') \
+                 GROUP BY td.cid, td.msg_id \
+             ) ORDER BY t DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![source_id, since_ms, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for (cid, msg_id) in rows.flatten() {
+            if !cid.is_empty() && !msg_id.is_empty() && seen.insert((cid.clone(), msg_id.clone())) {
+                let msg_ref = MsgRef::new(source_id, cid, msg_id);
+                let state = self.stored_image_state_for_ref(&msg_ref)?;
+                out.push((msg_ref, state));
+            }
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3683,5 +4100,109 @@ mod tests {
         let remain = store.inbox_fetch_since("wechat:main", 0, 100).unwrap();
         assert_eq!(remain.len(), 1);
         assert_eq!(remain[0].msg_id(), "m2");
+    }
+
+    #[test]
+    fn image_sync_rejects_missing_files_on_empty_and_repairs_stale_parent_todo() {
+        let (dir, store) = open_temp();
+        let blurry = dir.path().join("blurry.png");
+        let hd = dir.path().join("hd.png");
+        let missing = dir.path().join("does_not_exist.png");
+        fs::write(&blurry, b"\x89PNG\r\n\x1a\n1234").unwrap();
+        fs::write(&hd, vec![b'x'; 2048]).unwrap();
+        let blurry_s = blurry.to_string_lossy().to_string();
+        let hd_s = hd.to_string_lossy().to_string();
+        let missing_s = missing.to_string_lossy().to_string();
+
+        // 1) 空列表时传入不存在或 0 字节路径，必须拒绝写入
+        let empty_new = new_todo_base("cid_img", "10");
+        let t1 = store.insert_todo_if_new(&empty_new).unwrap().unwrap();
+        let r1 = MsgRef::new(DEFAULT_DINGTALK_SOURCE_ID, "cid_img", "10");
+        assert!(!store.backfill_message_images_by_ref(&r1, &[missing_s]).unwrap());
+        assert!(store.get_todo(&t1.id).unwrap().unwrap().images.is_empty());
+
+        // 2) task_messages 已是高清路径但历史 todos.images_json 停留在旧模糊路径时，应兜底修复父表
+        let mut stale_new = new_todo_base("cid_img", "11");
+        stale_new.images = vec![blurry_s.clone()];
+        let t2 = store
+            .insert_todo_with_first_message(&stale_new, "截图", "截图", &[hd_s.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2.images, vec![blurry_s.clone()]);
+        assert_eq!(t2.messages[0].images, vec![hd_s.clone()]);
+
+        let r2 = MsgRef::new(DEFAULT_DINGTALK_SOURCE_ID, "cid_img", "11");
+        assert!(store.upgrade_message_images_silent(&r2, &[hd_s.clone()]).unwrap());
+        let repaired = store.get_todo(&t2.id).unwrap().unwrap();
+        assert_eq!(repaired.images, vec![hd_s.clone()]);
+        assert_eq!(repaired.messages[0].images, vec![hd_s.clone()]);
+
+        // 3) 多图合批场景：m1 已是高清路径、m2 持有 img2、父表滞留 [blurry, img2]（blurry 仍在磁盘），
+        //    修复父表必须精准替换 blurry 为 hd，不能出现 [blurry, img2, hd] 新旧并存；
+        //    且 m2 自身 msg_images 与 m1 隔离，不会混入父表的其他消息路径。
+        let img2 = dir.path().join("img2.png");
+        fs::write(&img2, vec![b'y'; 1024]).unwrap();
+        let img2_s = img2.to_string_lossy().to_string();
+
+        let mut coalesced = new_todo_base("cid_img", "12");
+        coalesced.images = vec![blurry_s.clone(), img2_s.clone()];
+        let t3 = store
+            .insert_todo_with_first_message(&coalesced, "图1", "图1", &[hd_s.clone()])
+            .unwrap()
+            .unwrap();
+        let r_m1 = MsgRef::new(DEFAULT_DINGTALK_SOURCE_ID, "cid_img", "12");
+        let r_m2 = MsgRef::new(DEFAULT_DINGTALK_SOURCE_ID, "cid_img", "13");
+        let r_m3 = MsgRef::new(DEFAULT_DINGTALK_SOURCE_ID, "cid_img", "14");
+        store
+            .insert_task_message_with_images(
+                &t3.id,
+                &r_m2,
+                "2000",
+                "张三",
+                false,
+                "图2",
+                "图2",
+                t3.msg_time + 1000,
+                true,
+                &[img2_s.clone()],
+            )
+            .unwrap();
+        store
+            .insert_task_message_with_images(
+                &t3.id,
+                &r_m3,
+                "2000",
+                "张三",
+                false,
+                "[图片]",
+                "[图片]",
+                t3.msg_time + 2000,
+                true,
+                &[],
+            )
+            .unwrap();
+
+        let st_m1 = store.stored_image_state_for_ref(&r_m1).unwrap();
+        assert_eq!(st_m1.msg_images, vec![hd_s.clone()]);
+        assert!(st_m1.todo_out_of_sync);
+        let st_m2 = store.stored_image_state_for_ref(&r_m2).unwrap();
+        assert_eq!(st_m2.msg_images, vec![img2_s.clone()]);
+        assert!(!st_m2.todo_out_of_sync);
+        let st_m3 = store.stored_image_state_for_ref(&r_m3).unwrap();
+        assert!(
+            st_m3.msg_images.is_empty(),
+            "待补图的合批子消息 msg_images 不得混入父任务已有图片"
+        );
+
+        assert!(store.upgrade_message_images_silent(&r_m1, &[hd_s.clone()]).unwrap());
+        let fixed_t3 = store.get_todo(&t3.id).unwrap().unwrap();
+        assert_eq!(
+            fixed_t3.images,
+            vec![hd_s.clone(), img2_s],
+            "多图合批父表修复后必须精准替换旧模糊图，不得新旧并存"
+        );
+        let st_m1_after = store.stored_image_state_for_ref(&r_m1).unwrap();
+        assert_eq!(st_m1_after.msg_images, vec![hd_s]);
+        assert!(!st_m1_after.todo_out_of_sync);
     }
 }

@@ -127,6 +127,12 @@ export interface TaskMessage {
   autoMerged: boolean;
 }
 
+export interface TodoImageData {
+  dataUrl: string;
+  mime: string;
+  bytes: number;
+}
+
 export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;

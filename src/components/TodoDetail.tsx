@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   CheckCircle2,
@@ -37,6 +37,7 @@ import { ProjectPicker } from './ProjectPicker';
 import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
 import { StatusPill } from './StatusPill';
+import { ImageLightbox, TimelineImageGallery, type TimelineImageItem } from './TimelineImages';
 import { TokenUsagePill } from './TokenUsagePill';
 
 const REPLY_DEFAULT_MIN_HEIGHT = 220;
@@ -55,6 +56,8 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
 
   const [draft, setDraft] = useState(todo.replyDraft ?? '');
   const [subTab, setSubTab] = useState<'evidence' | 'timeline'>('evidence');
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [loadedPaths, setLoadedPaths] = useState<Record<string, true>>({});
   const [busy, setBusy] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
@@ -180,11 +183,85 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const active = isActiveStatus(todo.status);
   const running = isRunningStatus(todo.status);
   const usage = normalizeUsage(todo.usage);
-  const imageCount = new Set([...(todo.images ?? []), ...todo.messages.flatMap((m) => m.images ?? [])]).size;
+
+  const timelineMessages = useMemo(() => {
+    const base =
+      todo.messages.length > 0
+        ? todo.messages
+        : [
+            {
+              id: todo.id,
+              taskId: todo.id,
+              msgKey: todo.msgKey,
+              senderId: todo.senderId,
+              senderName: todo.senderName,
+              isMine: false,
+              content: todo.content,
+              images: todo.images ?? [],
+              msgTime: todo.msgTime,
+              autoMerged: false,
+            },
+          ];
+    // 兜底：若 todo.images 里存在尚未出现在任何 task_message 中的图片路径，挂到对应触发消息上
+    const inMessages = new Set(base.flatMap((m) => (m.images ?? []).map((p) => p.trim())).filter(Boolean));
+    const orphanTodoImages = (todo.images ?? []).map((p) => p.trim()).filter((p) => p && !inMessages.has(p));
+    const triggerIdx =
+      orphanTodoImages.length > 0
+        ? Math.max(
+            0,
+            base.findIndex((m) => m.msgKey === todo.msgKey || !m.isMine),
+          )
+        : -1;
+    return base.map((m, idx) => {
+      const merged = idx === triggerIdx ? [...(m.images ?? []), ...orphanTodoImages] : (m.images ?? []);
+      const uniqueImages = Array.from(new Set(merged.map((p) => p.trim()).filter(Boolean)));
+      return { ...m, images: uniqueImages };
+    });
+  }, [todo]);
+
+  const lightboxItems = useMemo<TimelineImageItem[]>(() => {
+    const seen = new Set<string>();
+    const items: TimelineImageItem[] = [];
+    for (const m of timelineMessages) {
+      const senderLabel = m.isMine ? '我（钉钉）' : m.senderName;
+      for (const path of m.images) {
+        if (!seen.has(path)) {
+          seen.add(path);
+          items.push({
+            path,
+            senderLabel,
+            msgTime: m.msgTime,
+          });
+        }
+      }
+    }
+    return items;
+  }, [timelineMessages]);
+
+  const imageCount = lightboxItems.length;
+  const openLightboxByPath = useCallback(
+    (path: string) => {
+      const idx = lightboxItems.findIndex((item) => item.path === path);
+      if (idx >= 0) setLightboxIdx(idx);
+    },
+    [lightboxItems],
+  );
+  const markPathLoaded = useCallback((path: string) => {
+    setLoadedPaths((prev) => (prev[path] ? prev : { ...prev, [path]: true }));
+  }, []);
+
   useEffect(() => {
     setTraceOpen(false);
     setExportMenuOpen(false);
+    setLightboxIdx(null);
+    setLoadedPaths({});
   }, [todo.id]);
+
+  useEffect(() => {
+    if (lightboxIdx !== null && lightboxIdx >= lightboxItems.length) {
+      setLightboxIdx(lightboxItems.length > 0 ? lightboxItems.length - 1 : null);
+    }
+  }, [lightboxIdx, lightboxItems.length]);
 
   useEffect(() => {
     if (!exportMenuOpen) return;
@@ -266,9 +343,14 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
             {todo.routingMode === 'fallback' && <span className="proj-pill fallback">全量项目兜底命中</span>}
             {todo.routingMode === 'unassigned' && <span className="proj-pill fallback">未匹配项目</span>}
             {imageCount > 0 && (
-              <span className="proj-pill" title="消息附带的截图/图片会随请求一起发送给多模态模型">
+              <button
+                type="button"
+                className="proj-pill clickable"
+                title="点击查看附图大图预览（消息附带的截图会随请求发送给多模态模型）"
+                onClick={() => setLightboxIdx(0)}
+              >
                 <ImageIcon size={11} />含 {imageCount} 张图片
-              </span>
+              </button>
             )}
             <span>·</span>
             <span>{sourceLabel(todo)}</span>
@@ -599,52 +681,51 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
             </>
           ) : (
             <div className="timeline">
-              {(todo.messages.length > 0
-                ? todo.messages
-                : [
-                    {
-                      id: todo.id,
-                      taskId: todo.id,
-                      msgKey: todo.msgKey,
-                      senderId: todo.senderId,
-                      senderName: todo.senderName,
-                      isMine: false,
-                      content: todo.content,
-                      images: todo.images ?? [],
-                      msgTime: todo.msgTime,
-                      autoMerged: false,
-                    },
-                  ]
-              ).map((m) => (
-                <div key={m.id} className={`timeline-msg${m.isMine ? ' mine' : ''}`}>
-                  <div className="timeline-msg-head">
-                    <span className="timeline-sender">
-                      <MessageSquare size={12} />
-                      {m.isMine ? '我（钉钉）' : m.senderName}
-                      {m.autoMerged && (
-                        <span className="proj-pill">
-                          <GitMerge size={10} />
-                          AI 自动归并
-                        </span>
+              {timelineMessages.map((m) => {
+                const hasImages = m.images.length > 0;
+                const anyImageLoaded = hasImages && m.images.some((p) => loadedPaths[p]);
+                const hideImagePlaceholder = anyImageLoaded && m.content.trim() === '[图片]';
+                return (
+                  <div key={m.id} className={`timeline-msg${m.isMine ? ' mine' : ''}`}>
+                    <div className="timeline-msg-head">
+                      <span className="timeline-sender">
+                        <MessageSquare size={12} />
+                        {m.isMine ? '我（钉钉）' : m.senderName}
+                        {m.autoMerged && (
+                          <span className="proj-pill">
+                            <GitMerge size={10} />
+                            AI 自动归并
+                          </span>
+                        )}
+                      </span>
+                      <span style={{ color: 'var(--text-3)' }}>{formatTime(m.msgTime)}</span>
+                    </div>
+                    <div className="timeline-body">
+                      {!hideImagePlaceholder && m.content}
+                      {hasImages && (
+                        <TimelineImageGallery
+                          todoId={todo.id}
+                          images={m.images}
+                          onOpen={openLightboxByPath}
+                          onImageLoaded={markPathLoaded}
+                        />
                       )}
-                    </span>
-                    <span style={{ color: 'var(--text-3)' }}>{formatTime(m.msgTime)}</span>
+                    </div>
                   </div>
-                  <div className="timeline-body">
-                    {m.content}
-                    {(m.images?.length ?? 0) > 0 && (
-                      <div className="timeline-images-note">
-                        <ImageIcon size={11} />
-                        附带 {m.images!.length} 张图片（已发送给 AI）
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
       </ScrollArea>
+
+      <ImageLightbox
+        todoId={todo.id}
+        items={lightboxItems}
+        index={lightboxIdx}
+        onChangeIndex={setLightboxIdx}
+        onClose={() => setLightboxIdx(null)}
+      />
     </section>
   );
 }

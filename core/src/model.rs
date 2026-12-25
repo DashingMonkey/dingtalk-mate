@@ -943,6 +943,14 @@ pub struct AuditStats {
     pub detection_run_count: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoImageData {
+    pub data_url: String,
+    pub mime: String,
+    pub bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

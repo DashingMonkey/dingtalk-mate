@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 
 use crate::{
-    chat::ChatMessage,
+    chat::{ChatMessage, MsgRef},
     error::Result,
     ingest,
     pipeline::PipelineHost,
+    store,
 };
 
 pub enum PollEvent {
@@ -21,7 +22,7 @@ pub struct CoalescedEvents {
     pub backfill_candidates: Vec<(String, usize)>,
 }
 
-/// 过滤已落库/已忽略消息（同步补图并收集待回补前文的任务），
+/// 过滤已落库/已忽略消息（锁外预检图片文件后批量补图，并收集待回补前文的任务），
 /// 并按 `(conv_id, sender_id)` 在 15s 间隔且总跨度 <= 30s、相同 `merge_bucket` / `quote_msg_id` / `mentions.others` 内合批。
 pub fn build_poll_events<H: PipelineHost>(
     host: &H,
@@ -31,16 +32,21 @@ pub fn build_poll_events<H: PipelineHost>(
     let mut events: Vec<PollEvent> = Vec::new();
     let mut open_batches: HashMap<(String, String), usize> = HashMap::new();
     let mut max_settled_ms = start_cursor;
-    let mut backfilled_images = 0usize;
     let mut backfill_candidates: Vec<(String, usize)> = Vec::new();
+    let mut pending_image_syncs: Vec<(MsgRef, Vec<String>, Vec<String>)> = Vec::new();
 
     host.with_store_and_settled(|store, settled| {
         for (msg_idx, message) in messages.iter().enumerate() {
             if store.has_msg_ref(&message.msg_ref)? {
-                if !message.images.is_empty()
-                    && store.backfill_message_images_by_ref(&message.msg_ref, &message.images)?
-                {
-                    backfilled_images += 1;
+                if !message.images.is_empty() {
+                    let stored = store.stored_image_state_for_ref(&message.msg_ref)?;
+                    if stored.msg_images != message.images || stored.todo_out_of_sync {
+                        pending_image_syncs.push((
+                            message.msg_ref.clone(),
+                            stored.all_paths,
+                            message.images.clone(),
+                        ));
+                    }
                 }
                 if !message.is_mine
                     && !message.is_system
@@ -106,6 +112,22 @@ pub fn build_poll_events<H: PipelineHost>(
         }
         Ok(())
     })?;
+
+    let backfilled_images = if pending_image_syncs.is_empty() {
+        0
+    } else {
+        // 在锁外完成磁盘 fs::metadata 统计，再以单事务短持锁写库
+        let sizes = store::stat_image_paths(pending_image_syncs.iter().flat_map(|(_, old, new)| {
+            old.iter()
+                .map(String::as_str)
+                .chain(new.iter().map(String::as_str))
+        }));
+        let updates: Vec<(MsgRef, Vec<String>)> = pending_image_syncs
+            .into_iter()
+            .map(|(r, _, new)| (r, new))
+            .collect();
+        host.with_store(|store| store.sync_message_images_batch(&updates, &sizes, true))?
+    };
 
     Ok(CoalescedEvents {
         events,

@@ -33,6 +33,46 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// 安全读取本地图片并编码为 `data:<mime>;base64,...`（供前端时间线展示）。
+/// 强制执行 Fail-Closed 目录白名单、单图体积上限与文件头魔数嗅探。
+pub(crate) fn read_local_image_data_url(
+    path: &str,
+    allowed_roots: &[PathBuf],
+) -> std::result::Result<(String, &'static str, u64), &'static str> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("图片路径为空");
+    }
+    if allowed_roots.is_empty() {
+        return Err("未解析到允许读取图片的本地目录");
+    }
+    let canon = fs::canonicalize(trimmed).map_err(|_| "本地图片缓存已失效或不存在")?;
+    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+        return Err("图片路径超出允许的数据源目录边界");
+    }
+    let meta = fs::metadata(&canon).map_err(|_| "无法读取图片文件元信息")?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("图片文件无效或为空");
+    }
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err("图片超过 8 MB 预览限制");
+    }
+    let file = fs::File::open(&canon).map_err(|_| "无法打开本地图片文件")?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_IMAGE_FILE_BYTES) as usize);
+    file.take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "读取本地图片失败")?;
+    if bytes.is_empty() {
+        return Err("图片文件为空");
+    }
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err("图片超过 8 MB 预览限制");
+    }
+    let mime = sniff_image_mime(&bytes).ok_or("不支持的图片格式")?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok((format!("data:{mime};base64,{encoded}"), mime, bytes.len() as u64))
+}
+
 /// 读取本地图片并编码为 OpenAI 兼容的 `image_url` data URL（base64），
 /// 若提供了 `allowed_roots` 则强制做 Fail-Closed 目录白名单二次校验，并用 `.take(MAX+1)` 防止读取期间文件膨胀。
 pub(crate) fn image_content_part(
@@ -397,6 +437,36 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn read_local_image_data_url_enforces_roots_and_magic_bytes() {
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ok_img = allowed.path().join("shot.png");
+        let fake_img = allowed.path().join("fake.png");
+        let ext_img = outside.path().join("ext.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nhello-png";
+        fs::write(&ok_img, png_bytes).unwrap();
+        fs::write(&fake_img, b"not actually a png").unwrap();
+        fs::write(&ext_img, png_bytes).unwrap();
+        let root = fs::canonicalize(allowed.path()).unwrap();
+
+        assert!(read_local_image_data_url(ok_img.to_str().unwrap(), &[]).is_err());
+        assert!(
+            read_local_image_data_url(ext_img.to_str().unwrap(), std::slice::from_ref(&root))
+                .is_err()
+        );
+        assert!(
+            read_local_image_data_url(fake_img.to_str().unwrap(), std::slice::from_ref(&root))
+                .is_err()
+        );
+        let (data_url, mime, bytes) =
+            read_local_image_data_url(ok_img.to_str().unwrap(), std::slice::from_ref(&root))
+                .unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, png_bytes.len() as u64);
+        assert!(data_url.starts_with("data:image/png;base64,"));
     }
 
     #[test]

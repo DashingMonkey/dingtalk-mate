@@ -13,6 +13,6 @@ pub use model::{
     QuoteRef, SelfIdentity,
 };
 pub use source::{
-    ChatSource, SourceCaps, SourceConfig, SourceConvActivity, SourceMeta, SourceSession,
-    SourceStats,
+    ChatSource, LatestImagesBatch, SourceCaps, SourceConfig, SourceConvActivity, SourceMeta,
+    SourceSession, SourceStats,
 };

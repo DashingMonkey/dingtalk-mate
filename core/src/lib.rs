@@ -34,7 +34,7 @@ pub use model::{
     AuditConversationSummary, AuditExportInput, AuditExportResult, AuditExportTarget, AuditStats,
     AuditTodoExportInput, Binding, BindingInput, Bootstrap, ConversationInfo, DetectionRunEntry,
     ModelInfo, ModelProbe, ModelProbeInput, ModelSaveInput, NewTodo, Project, ProjectInput,
-    RemoteModelInfo, Settings, SourceStatus, TaskMessage, Todo, TokenUsage, ToolTraceEntry,
-    TriageLogEntry,
+    RemoteModelInfo, Settings, SourceStatus, TaskMessage, Todo, TodoImageData, TokenUsage,
+    ToolTraceEntry, TriageLogEntry,
 };
 pub use service::Service;

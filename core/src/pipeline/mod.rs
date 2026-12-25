@@ -9,7 +9,7 @@ pub mod recall;
 pub mod triage;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
 };
 
@@ -20,11 +20,17 @@ use crate::{
     inference::{HISTORY_WINDOW_MS, ReasoningEngine},
     ingest,
     model::{ModelSettings, Project, Settings, TokenUsage, TriageLogEntry},
-    store::{AppStore, PrecedingMessage},
+    store::{self, AppStore, PrecedingMessage},
 };
 
 /// 单次扫描拉取的消息上限（达到上限说明仍有积压，本轮不持久化指纹以便下轮继续补扫）。
 pub const MAX_MESSAGES_PER_SCAN: usize = 1000;
+/// 静默升级近期任务高清图片缓存的回溯窗口（7 天）、独立节流间隔（60 秒）、
+/// 指纹未变时的低频兜底重试间隔（5 分钟）与单次检查消息上限。
+const IMAGE_UPGRADE_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const IMAGE_UPGRADE_MIN_INTERVAL_MS: i64 = 60 * 1000;
+const IMAGE_UPGRADE_FALLBACK_INTERVAL_MS: i64 = 5 * 60 * 1000;
+const MAX_IMAGE_UPGRADE_REFS: usize = 200;
 
 pub const CANCEL_REASON_STOPPED: &str = "已停止分析";
 pub const CANCEL_REASON_FOLLOWUP: &str = "因新追问消息归并重新分析";
@@ -40,11 +46,13 @@ pub fn human_takeover_reason(platform_label: &str) -> String {
     format!("我方已在{label}实时回复，已自动暂停分析")
 }
 
-/// 已处理消息的轻量内存去重环形缓存（按 `MsgRef` 跨数据源隔离）。
+/// 已处理消息的轻量内存去重环形缓存（按 `MsgRef` 跨数据源隔离），
+/// 同时记录各数据源最近一次静默图片升级扫描的时间与图片缓存指纹，避免高频轮询重复扫描历史分表。
 #[derive(Default)]
 pub struct SettledCache {
     keys: HashSet<MsgRef>,
     order: VecDeque<MsgRef>,
+    image_refresh_state: HashMap<String, (i64, Option<String>)>,
 }
 
 impl SettledCache {
@@ -64,6 +72,40 @@ impl SettledCache {
                 self.keys.remove(&oldest);
             }
         }
+    }
+
+    pub(crate) fn should_run_image_refresh(
+        &self,
+        source_id: &str,
+        now_ms: i64,
+        cache_fp: Option<&str>,
+        force: bool,
+    ) -> bool {
+        if force {
+            return true;
+        }
+        let Some((last_ms, last_fp)) = self.image_refresh_state.get(source_id) else {
+            return true;
+        };
+        if let (Some(cur), Some(prev)) = (cache_fp, last_fp.as_deref()) {
+            // 数据源提供了图片缓存指纹（如钉钉 im_image_info）：变化时立即响应，
+            // 未变化时保留 5 分钟低频兜底重试（覆盖极端场景下的延迟落盘/原路径覆盖）。
+            if cur != prev {
+                return true;
+            }
+            return now_ms.saturating_sub(*last_ms) >= IMAGE_UPGRADE_FALLBACK_INTERVAL_MS;
+        }
+        now_ms.saturating_sub(*last_ms) >= IMAGE_UPGRADE_MIN_INTERVAL_MS
+    }
+
+    pub(crate) fn record_image_refresh(
+        &mut self,
+        source_id: &str,
+        now_ms: i64,
+        cache_fp: Option<String>,
+    ) {
+        self.image_refresh_state
+            .insert(source_id.to_string(), (now_ms, cache_fp));
     }
 }
 
@@ -145,6 +187,9 @@ pub fn run_source_poll<H: PipelineHost>(
     new_count += coalesced.backfilled_images;
     let mut max_settled_ms = coalesced.max_settled_ms;
 
+    // 3.5) 静默检查近期任务的本地高清缓存（如模糊预览图已下载清晰图），仅刷新路径不触发 AI 重跑
+    new_count += refresh_recent_task_images(host, ctx)?;
+
     // 4) 在互斥锁外读取会话前文并回补旧任务的「我主动发起」前序消息
     if ctx.caps.history_query {
         for (task_id, msg_idx) in coalesced.backfill_candidates {
@@ -220,6 +265,114 @@ pub fn run_source_poll<H: PipelineHost>(
         new_count,
         has_deferred,
         truncated_batch,
+    })
+}
+
+/// 静默检查近期任务的消息是否已有更高清（或延迟落盘）的本地图片缓存；
+/// 具备缓存指纹跳过 + 独立节流，且所有磁盘 `fs::metadata` 预检均在锁外完成；
+/// 仅静默更新展示路径，不将任务改回 `pending`，确保不会产生额外 AI Token 消耗。
+fn refresh_recent_task_images<H: PipelineHost>(
+    host: &H,
+    ctx: &PipelineCtx<'_>,
+) -> Result<usize> {
+    if !ctx.caps.images {
+        return Ok(0);
+    }
+    let now_ms = ctx.clock.now_ms();
+    let cache_fp = ctx.session.image_cache_fingerprint();
+    let since_ms = now_ms.saturating_sub(IMAGE_UPGRADE_WINDOW_MS);
+
+    let candidates = host.with_store_and_settled(|store, settled| {
+        if !settled.should_run_image_refresh(ctx.source_id, now_ms, cache_fp.as_deref(), ctx.force)
+        {
+            return Ok(None);
+        }
+        let list =
+            store.list_recent_image_candidates(ctx.source_id, since_ms, MAX_IMAGE_UPGRADE_REFS)?;
+        if list.is_empty() {
+            settled.record_image_refresh(ctx.source_id, now_ms, cache_fp.clone());
+        }
+        Ok(Some(list))
+    })?;
+    let Some(candidates) = candidates else {
+        return Ok(0);
+    };
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let query_candidates: Vec<(MsgRef, Vec<String>)> = candidates
+        .iter()
+        .map(|(r, st)| (r.clone(), st.msg_images.clone()))
+        .collect();
+    let latest_batch = ctx.session.latest_images_for(&query_candidates)?;
+    let mut has_unready = latest_batch.has_unready_files;
+    if latest_batch.images.is_empty() {
+        let fp_to_record = if has_unready { None } else { cache_fp };
+        host.with_store_and_settled(|_, settled| {
+            settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record);
+            Ok(())
+        })?;
+        return Ok(0);
+    }
+
+    let mut updates: Vec<(MsgRef, Vec<String>)> = Vec::new();
+    let mut state_by_ref: HashMap<&MsgRef, &store::StoredImageState> =
+        HashMap::with_capacity(candidates.len());
+    for (r, st) in &candidates {
+        state_by_ref.insert(r, st);
+    }
+    for (msg_ref, new_images) in latest_batch.images {
+        if new_images.is_empty() {
+            continue;
+        }
+        if state_by_ref
+            .get(&msg_ref)
+            .is_some_and(|st| st.msg_images == new_images && !st.todo_out_of_sync)
+        {
+            continue;
+        }
+        updates.push((msg_ref, new_images));
+    }
+    if updates.is_empty() {
+        let fp_to_record = if has_unready { None } else { cache_fp };
+        host.with_store_and_settled(|_, settled| {
+            settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record);
+            Ok(())
+        })?;
+        return Ok(0);
+    }
+
+    // 在互斥锁外批量统计所有新旧图片路径（含父表路径）的文件字节数
+    let sizes = store::stat_image_paths(updates.iter().flat_map(|(r, new)| {
+        let old_all = state_by_ref
+            .get(r)
+            .map(|st| st.all_paths.as_slice())
+            .unwrap_or(&[]);
+        old_all
+            .iter()
+            .map(String::as_str)
+            .chain(new.iter().map(String::as_str))
+    }));
+    let before_retain = updates.len();
+    updates.retain(|(_, new)| {
+        new.iter()
+            .any(|p| sizes.get(p.trim()).copied().unwrap_or(0) > 0)
+    });
+    if updates.len() < before_retain {
+        has_unready = true;
+    }
+
+    // 若存在缓存表有记录但磁盘尚未落盘/0 字节的候选，不固化 cache_fp，确保后续在 60s 节流后自动重试
+    let fp_to_record = if has_unready { None } else { cache_fp };
+    host.with_store_and_settled(|store, settled| {
+        let changed = if updates.is_empty() {
+            0
+        } else {
+            store.sync_message_images_batch(&updates, &sizes, false)?
+        };
+        settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record);
+        Ok(changed)
     })
 }
 
@@ -355,4 +508,45 @@ pub(crate) fn append_project_compatible(
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_refresh_respects_fingerprint_unready_retry_and_fallback() {
+        let mut cache = SettledCache::default();
+        let sid = "dingtalk:main";
+        let t0 = 1_000_000i64;
+
+        // 首次必须放行
+        assert!(cache.should_run_image_refresh(sid, t0, Some("fp1"), false));
+        cache.record_image_refresh(sid, t0, Some("fp1".into()));
+
+        // 指纹未变且未到 5 分钟兜底：跳过
+        assert!(!cache.should_run_image_refresh(sid, t0 + 30_000, Some("fp1"), false));
+        assert!(!cache.should_run_image_refresh(sid, t0 + 299_000, Some("fp1"), false));
+
+        // 指纹变化：立即放行
+        assert!(cache.should_run_image_refresh(sid, t0 + 10_000, Some("fp2"), false));
+
+        // 指纹未变但超过 5 分钟兜底：放行一次
+        assert!(cache.should_run_image_refresh(
+            sid,
+            t0 + IMAGE_UPGRADE_FALLBACK_INTERVAL_MS,
+            Some("fp1"),
+            false
+        ));
+
+        // 存在 DB 已入库但文件未落盘时，不固化 cache_fp（记为 None），60s 后即使指纹不变也能重试
+        cache.record_image_refresh(sid, t0 + 10_000, None);
+        assert!(!cache.should_run_image_refresh(sid, t0 + 40_000, Some("fp2"), false));
+        assert!(cache.should_run_image_refresh(
+            sid,
+            t0 + 10_000 + IMAGE_UPGRADE_MIN_INTERVAL_MS,
+            Some("fp2"),
+            false
+        ));
+    }
 }
