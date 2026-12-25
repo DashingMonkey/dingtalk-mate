@@ -33,7 +33,7 @@ export function MarkdownText({ text }: { text: string }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          a: ({ href, children, ...rest }) => {
+          a: ({ node: _node, href, children, ...rest }) => {
             const safeUrl = parseSafeHttpUrl(href);
             return (
               <a
@@ -47,9 +47,9 @@ export function MarkdownText({ text }: { text: string }) {
               </a>
             );
           },
-          pre: ({ children }) => (
-            <ScrollArea axis="x" viewportAs="pre">
-              {children}
+          table: ({ node: _node, children, ...rest }) => (
+            <ScrollArea axis="x" className="md-table-wrap">
+              <table {...rest}>{children}</table>
             </ScrollArea>
           ),
         }}

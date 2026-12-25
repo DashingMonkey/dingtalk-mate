@@ -740,6 +740,10 @@ textarea {
 }
 
 /* Markdown */
+.md {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .md h1,
 .md h2,
 .md h3 {
@@ -779,13 +783,66 @@ textarea {
   color: var(--code-text);
   padding: 10px 12px;
   border-radius: 8px;
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   margin: 8px 0;
 }
 .md pre code {
   background: transparent;
   padding: 0;
   color: inherit;
+  white-space: inherit;
+}
+.md-table-wrap {
+  margin: 10px 0;
+}
+.md-table-wrap > .xscroll-viewport {
+  overflow-x: auto;
+}
+.md-table-wrap[data-has-x='true'] > .xscroll-viewport {
+  padding-bottom: 10px;
+}
+.md table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  overflow-wrap: break-word;
+}
+.md th,
+.md td {
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 6px 9px;
+  text-align: left;
+  vertical-align: top;
+}
+.md th:last-child,
+.md td:last-child {
+  border-right: 0;
+}
+.md tr:last-child td {
+  border-bottom: 0;
+}
+.md th {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.md td {
+  color: var(--text-2);
+}
+.md blockquote {
+  margin: 8px 0;
+  padding: 2px 12px;
+  border-left: 2.5px solid var(--accent);
+  color: var(--text-2);
+}
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 14px 0;
 }
 
 /* Fatal */

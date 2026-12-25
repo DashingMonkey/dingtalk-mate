@@ -488,9 +488,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                 复制 SQL
               </button>
             </div>
-            <ScrollArea axis="x" viewportAs="pre" viewportClassName="mono">
-              {todo.sqlSnippet}
-            </ScrollArea>
+            <pre className="mono">{todo.sqlSnippet}</pre>
           </div>
         )}
 
