@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Ban,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   GitMerge,
   Image as ImageIcon,
   MessageSquare,
+  MoreHorizontal,
   RotateCcw,
   ShieldCheck,
   Square,
@@ -61,12 +63,28 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const [loadedPaths, setLoadedPaths] = useState<Record<string, true>>({});
   const [busy, setBusy] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [moreMenuPos, setMoreMenuPos] = useState<{ top: number; right: number; maxHeight: number }>({
+    top: 88,
+    right: 20,
+    maxHeight: 420,
+  });
   const [exportRedact, setExportRedact] = useState(true);
   const [exportRedactProjects, setExportRedactProjects] = useState(false);
   const [exportingMode, setExportingMode] = useState<'save' | 'copy' | null>(null);
-  const exportWrapRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuId = useId();
+  const moreWrapRef = useRef<HTMLDivElement | null>(null);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const skipNextBlurRef = useRef(false);
+  const skipBlurCleanupRef = useRef<(() => void) | null>(null);
+  const unmountedRef = useRef(false);
+  const confirmingDeleteRef = useRef(false);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
+  const exportingRef = useRef<'save' | 'copy' | null>(null);
+  exportingRef.current = exportingMode;
   const lastAutoHeightRef = useRef<number | null>(null);
   const manuallyResizedRef = useRef(false);
   const dirtyRef = useRef(false);
@@ -110,6 +128,13 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     } else if (incoming && incoming !== draftRef.current) {
       // 用户草稿处于脏态时后台 AI 生成了新版回复：提示用户选择，绝不静默覆盖或掩盖
       setIncomingServerDraft(incoming);
+    } else if (incoming === draftRef.current) {
+      lastServerDraftRef.current = incoming;
+      dirtyRef.current = false;
+      setIncomingServerDraft(null);
+    } else {
+      lastServerDraftRef.current = incoming;
+      setIncomingServerDraft(null);
     }
   }, [todo.replyDraft]);
 
@@ -134,23 +159,67 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
 
   const flushRef = useRef(flushDraft);
   flushRef.current = flushDraft;
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
       // 切换/关闭详情面板时兜底保存尚未失焦的草稿（若任务已删除则跳过）
+      unmountedRef.current = true;
+      skipBlurCleanupRef.current?.();
+      skipBlurCleanupRef.current = null;
       void flushRef.current();
-    },
-    [],
-  );
+    };
+  }, []);
+
+  const armSkipNextBlur = useCallback(() => {
+    skipBlurCleanupRef.current?.();
+    skipNextBlurRef.current = true;
+    let timerId: number | null = null;
+    const cleanup = () => {
+      window.removeEventListener('mouseup', scheduleReset, true);
+      window.removeEventListener('blur', scheduleReset);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+    const scheduleReset = () => {
+      window.removeEventListener('mouseup', scheduleReset, true);
+      window.removeEventListener('blur', scheduleReset);
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        skipNextBlurRef.current = false;
+        if (skipBlurCleanupRef.current === cleanup) {
+          skipBlurCleanupRef.current = null;
+        }
+      }, 0);
+    };
+    window.addEventListener('mouseup', scheduleReset, true);
+    window.addEventListener('blur', scheduleReset);
+    skipBlurCleanupRef.current = cleanup;
+  }, []);
 
   const runAction = async (fn: () => Promise<unknown>) => {
-    if (busy) return;
+    if (busyRef.current || exportingRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await fn();
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
+
+  const closeMoreMenu = useCallback((opts?: { restoreFocus?: boolean; flushIfDirty?: boolean }) => {
+    setMoreMenuOpen(false);
+    if (opts?.restoreFocus) {
+      moreBtnRef.current?.focus();
+    }
+    if (opts?.flushIfDirty && dirtyRef.current && !deletedRef.current) {
+      void flushRef.current();
+    }
+  }, []);
 
   const handleCopyReply = async () => {
     if (!draft.trim()) return;
@@ -174,11 +243,37 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     setIncomingServerDraft(null);
   }, []);
 
-  const handleVoid = () =>
+  const handleVoid = () => {
+    if (busyRef.current || exportingRef.current) return;
+    setMoreMenuOpen(false);
     void runAction(async () => {
       const ok = await voidTodo(todo.id);
       if (ok) clearDirtyDraft();
     });
+  };
+
+  const handleDelete = () => {
+    if (busyRef.current || exportingRef.current || confirmingDeleteRef.current) return;
+    confirmingDeleteRef.current = true;
+    setMoreMenuOpen(false);
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        confirmingDeleteRef.current = false;
+        if (unmountedRef.current || busyRef.current || exportingRef.current) return;
+        if (!window.confirm('确定要永久删除这条任务记录吗？此操作不可恢复。')) {
+          if (dirtyRef.current && !deletedRef.current) void flushRef.current();
+          return;
+        }
+        void runAction(async () => {
+          const ok = await deleteTodo(todo.id);
+          if (ok) {
+            deletedRef.current = true;
+            dirtyRef.current = false;
+          }
+        });
+      }, 0);
+    });
+  };
 
   const handleStop = () =>
     void runAction(async () => {
@@ -270,7 +365,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
 
   useEffect(() => {
     setTraceOpen(false);
-    setExportMenuOpen(false);
+    setMoreMenuOpen(false);
     setLightboxIdx(null);
     setLoadedPaths({});
   }, [todo.id]);
@@ -281,27 +376,66 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     }
   }, [lightboxIdx, lightboxItems.length]);
 
+  useLayoutEffect(() => {
+    if (!moreMenuOpen) return;
+    const syncPos = () => {
+      const rect = moreBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const top = Math.max(8, rect.bottom + 6);
+      setMoreMenuPos({
+        top,
+        right: Math.max(8, window.innerWidth - rect.right),
+        maxHeight: Math.max(120, window.innerHeight - top - 8),
+      });
+    };
+    syncPos();
+    window.addEventListener('resize', syncPos);
+    return () => window.removeEventListener('resize', syncPos);
+  }, [moreMenuOpen]);
+
   useEffect(() => {
-    if (!exportMenuOpen) return;
+    if (!moreMenuOpen) return;
+    moreMenuRef.current?.focus({ preventScroll: true });
+    const isInsideMenu = (node: Node | null) =>
+      Boolean(node && (moreWrapRef.current?.contains(node) || moreMenuRef.current?.contains(node)));
+    const shouldSkipFlush = (node: Node | null) =>
+      node === replyTextareaRef.current ||
+      Boolean(
+        node instanceof Element && node.closest('[data-skip-draft-blur="true"]') && !node.closest('button:disabled'),
+      );
     const onPointerDown = (e: MouseEvent) => {
-      if (exportingMode) return;
-      if (exportWrapRef.current && !exportWrapRef.current.contains(e.target as Node)) {
-        setExportMenuOpen(false);
+      if (exportingRef.current) return;
+      const target = e.target as Node | null;
+      if (!isInsideMenu(target)) {
+        closeMoreMenu({ flushIfDirty: !shouldSkipFlush(target) });
+      }
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (exportingRef.current) return;
+      const target = e.target as Node | null;
+      if (!isInsideMenu(target)) {
+        closeMoreMenu({ flushIfDirty: !shouldSkipFlush(target) });
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !exportingMode) setExportMenuOpen(false);
+      if (e.key === 'Escape' && !exportingRef.current) {
+        e.stopPropagation();
+        closeMoreMenu({ restoreFocus: true, flushIfDirty: true });
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('keydown', onKey, true);
     };
-  }, [exportMenuOpen, exportingMode]);
+  }, [moreMenuOpen, closeMoreMenu]);
 
   const handleExportTodo = async (mode: 'save' | 'copy') => {
-    if (exportingMode) return;
+    if (busyRef.current || exportingRef.current) return;
+    exportingRef.current = mode;
     setExportingMode(mode);
     try {
       await flushDraft();
@@ -312,7 +446,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
         mode,
       });
       if (res.cancelled) return;
-      setExportMenuOpen(false);
+      setMoreMenuOpen(false);
       if (mode === 'copy') {
         toast(`已复制任务复盘 Markdown（${res.messageCount} 条消息）`, 'success');
       } else {
@@ -346,199 +480,269 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     } catch (e) {
       toast(`导出任务复盘失败：${String(e)}`, 'error');
     } finally {
+      exportingRef.current = null;
       setExportingMode(null);
     }
   };
 
+  const sourceText = sourceLabel(todo);
+  const hasSecondaryMeta =
+    imageCount > 0 ||
+    Boolean(usage) ||
+    Boolean(todo.durationMs) ||
+    (todo.status === 'done' && Boolean(todo.completedAt));
+  const actionDisabled = busy || Boolean(exportingMode);
+
   return (
-    <section className="detail-pane">
-      {/* Action-First Sticky Header */}
-      <div className="detail-sticky-head">
-        <div className="detail-head-main">
-          <div className="detail-meta-row">
-            <span className={`badge ${intentMeta.cls}`}>{intentMeta.label}</span>
-            <StatusPill status={todo.status} />
-            <span className="proj-pill">{triggerLabel(todo.trigger)}</span>
-            {todo.routingMode === 'fallback' && <span className="proj-pill fallback">全量项目兜底命中</span>}
-            {todo.routingMode === 'unassigned' && <span className="proj-pill fallback">未匹配项目</span>}
-            {imageCount > 0 && (
-              <button
-                type="button"
-                className="proj-pill clickable"
-                title="点击查看附图大图预览（消息附带的截图会随请求发送给多模态模型）"
-                onClick={() => setLightboxIdx(0)}
-              >
-                <ImageIcon size={11} />含 {imageCount} 张图片
-              </button>
-            )}
-            <span>·</span>
-            <span>{sourceLabel(todo)}</span>
-            {usage && (
-              <TokenUsagePill
-                usage={usage}
-                toolCalls={todo.toolTrace.length}
-                model={todo.usageModel || undefined}
-                live={todo.status === 'detecting'}
-              />
-            )}
-            {todo.durationMs ? (
-              <>
-                <span>·</span>
-                <span>分析耗时 {formatDuration(todo.durationMs)}</span>
-              </>
-            ) : null}
-            {todo.status === 'done' && todo.completedAt ? (
-              <>
-                <span>·</span>
-                <span title={formatDateTime(todo.completedAt)}>
-                  完成于 {formatRelativeTime(todo.completedAt, nowMs)}
-                </span>
-              </>
-            ) : null}
-          </div>
-          <h2 className="detail-title">{todo.title || todo.content}</h2>
-          <div className="detail-meta-row">
-            <ProjectPicker
-              todo={todo}
-              onProjectsReassigned={() => {
-                clearDirtyDraft();
-                if (active) {
-                  lastServerDraftRef.current = '';
-                  draftRef.current = '';
-                  setDraft('');
-                }
-              }}
-            />
-          </div>
+    <section
+      className="detail-pane"
+      onMouseDownCapture={(e) => {
+        if (e.button !== 0) return;
+        if (document.activeElement !== replyTextareaRef.current) return;
+        const target = e.target as HTMLElement | null;
+        if (!target) return;
+        const skipEl = target.closest?.('[data-skip-draft-blur="true"]');
+        if (skipEl && !target.closest?.('button:disabled')) {
+          armSkipNextBlur();
+        }
+      }}
+    >
+      {/* Chatwoot-style Single-Row Sticky Topbar */}
+      <header className="detail-topbar">
+        <div className="detail-topbar-left">
+          {sourceText && (
+            <>
+              <span className="detail-source" title={sourceText}>
+                {sourceText}
+              </span>
+              <span className="detail-topbar-dot" aria-hidden="true">
+                ·
+              </span>
+            </>
+          )}
+          <span className="detail-trigger">{triggerLabel(todo.trigger)}</span>
+          <StatusPill status={todo.status} />
         </div>
 
-        <div className="detail-actions">
-          <button
-            type="button"
-            className="btn primary"
-            data-skip-draft-blur="true"
-            disabled={!draft.trim()}
-            onClick={() => void handleCopyReply()}
-          >
-            <Copy size={14} />
-            复制答案
-          </button>
-
+        <div className="detail-topbar-right">
           {running && (
             <button
               type="button"
-              className="btn danger"
+              className="btn sm danger"
               data-skip-draft-blur="true"
-              disabled={busy}
+              disabled={actionDisabled}
               onClick={handleStop}
               title="立即停止正在进行的分析，之后可更换项目并重新分析"
             >
-              <Square size={12} fill="currentColor" />
+              <Square size={11} fill="currentColor" />
               停止分析
             </button>
           )}
-          {active ? (
-            <>
-              <button
-                type="button"
-                className="btn soft"
-                data-skip-draft-blur="true"
-                disabled={busy}
-                onClick={handleComplete}
-                title={running ? '标记完成并立即停止当前 AI 分析' : '标记任务已完成'}
-              >
-                <CheckCircle2 size={14} />
-                任务完成
-              </button>
-              <button
-                type="button"
-                className="btn"
-                data-skip-draft-blur="true"
-                disabled={busy}
-                onClick={handleVoid}
-                title={running ? '作废并立即停止当前 AI 分析' : '标记为作废（非有效需求或已无需处理）'}
-              >
-                <Ban size={14} />
-                作废
-              </button>
-              {!running && (
-                <button
-                  type="button"
-                  className="btn"
-                  data-skip-draft-blur="true"
-                  disabled={busy}
-                  onClick={handleRecheck}
-                  title="基于当前关联项目与最新讨论时间线重新检索资料并生成回复"
-                >
-                  <RotateCcw size={14} />
-                  重新分析
-                </button>
-              )}
-            </>
-          ) : (
-            <button type="button" className="btn" data-skip-draft-blur="true" disabled={busy} onClick={handleRecheck}>
-              <RotateCcw size={14} />
+          {active && (
+            <button
+              type="button"
+              className="btn sm soft"
+              data-skip-draft-blur="true"
+              disabled={actionDisabled}
+              onClick={handleComplete}
+              title={running ? '标记完成并立即停止当前 AI 分析' : '标记任务已完成'}
+            >
+              <CheckCircle2 size={13} />
+              任务完成
+            </button>
+          )}
+          {!running && (
+            <button
+              type="button"
+              className="btn sm"
+              data-skip-draft-blur="true"
+              disabled={actionDisabled}
+              onClick={handleRecheck}
+              title="基于当前关联项目与最新讨论时间线重新检索资料并生成回复"
+            >
+              <RotateCcw size={13} />
               重新分析
             </button>
           )}
 
-          {auditEnabled && (
-            <div className="audit-todo-wrap" ref={exportWrapRef}>
-              <button
-                type="button"
-                className="btn"
-                title="导出本任务的前后聊天记录、AI 分析快照与你的后续回复 (.md)"
-                onClick={() => setExportMenuOpen((v) => !v)}
-              >
-                <FileDown size={14} />
-                导出复盘
-              </button>
-              {exportMenuOpen && (
-                <div className="audit-todo-popover" role="dialog" aria-label="导出单任务复盘">
-                  <label className="audit-opt-check">
-                    <input type="checkbox" checked={exportRedact} onChange={(e) => setExportRedact(e.target.checked)} />
-                    <ShieldCheck size={13} style={{ color: 'var(--accent)' }} />
-                    <span>脱敏导出（人名/群名/路径/凭据）</span>
-                  </label>
-                  {exportRedact && (
-                    <label className="audit-opt-check">
-                      <input
-                        type="checkbox"
-                        checked={exportRedactProjects}
-                        onChange={(e) => setExportRedactProjects(e.target.checked)}
-                      />
-                      <span>同时脱敏项目名</span>
-                    </label>
+          <div className="detail-more-wrap" ref={moreWrapRef}>
+            <button
+              ref={moreBtnRef}
+              type="button"
+              className={`detail-icon-btn${moreMenuOpen ? ' active' : ''}`}
+              data-skip-draft-blur="true"
+              aria-haspopup="dialog"
+              aria-expanded={moreMenuOpen}
+              aria-controls={moreMenuOpen ? moreMenuId : undefined}
+              aria-busy={Boolean(exportingMode)}
+              aria-label="更多操作"
+              title="更多操作"
+              onClick={() => {
+                if (exportingRef.current) return;
+                if (moreMenuOpen) {
+                  closeMoreMenu({ flushIfDirty: true });
+                } else {
+                  setMoreMenuOpen(true);
+                }
+              }}
+            >
+              <MoreHorizontal size={15} />
+            </button>
+            {moreMenuOpen &&
+              createPortal(
+                <div
+                  ref={moreMenuRef}
+                  id={moreMenuId}
+                  tabIndex={-1}
+                  className={`detail-more-menu${auditEnabled ? ' has-export' : ''}`}
+                  role="dialog"
+                  aria-label="更多任务操作"
+                  style={{ top: moreMenuPos.top, right: moreMenuPos.right, maxHeight: moreMenuPos.maxHeight }}
+                >
+                  {auditEnabled && (
+                    <>
+                      <div className="detail-menu-export">
+                        <div
+                          className="detail-menu-section-title"
+                          title="导出本任务的前后聊天记录、AI 分析快照与你的后续回复 (.md)"
+                        >
+                          <FileDown size={13} />
+                          <span>导出复盘 (.md)</span>
+                        </div>
+                        <label className="audit-opt-check">
+                          <input
+                            type="checkbox"
+                            checked={exportRedact}
+                            disabled={Boolean(exportingMode)}
+                            onChange={(e) => setExportRedact(e.target.checked)}
+                          />
+                          <ShieldCheck size={13} style={{ color: 'var(--accent)' }} />
+                          <span>脱敏导出（人名/群名/路径/凭据）</span>
+                        </label>
+                        {exportRedact && (
+                          <label className="audit-opt-check detail-menu-subcheck">
+                            <input
+                              type="checkbox"
+                              checked={exportRedactProjects}
+                              disabled={Boolean(exportingMode)}
+                              onChange={(e) => setExportRedactProjects(e.target.checked)}
+                            />
+                            <span>同时脱敏项目名</span>
+                          </label>
+                        )}
+                        <div className="detail-menu-export-actions">
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={actionDisabled}
+                            onClick={() => void handleExportTodo('copy')}
+                          >
+                            <Copy size={12} />
+                            {exportingMode === 'copy' ? '复制中...' : '复制 .md'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary sm"
+                            disabled={actionDisabled}
+                            onClick={() => void handleExportTodo('save')}
+                          >
+                            <FileDown size={12} />
+                            {exportingMode === 'save' ? '保存中...' : '保存 .md'}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="detail-menu-sep" />
+                    </>
                   )}
-                  <div className="audit-todo-popover-actions">
+                  {active && (
                     <button
                       type="button"
-                      className="btn sm"
-                      disabled={Boolean(exportingMode)}
-                      onClick={() => void handleExportTodo('copy')}
+                      className="detail-menu-item"
+                      data-skip-draft-blur="true"
+                      disabled={actionDisabled}
+                      onClick={handleVoid}
+                      title={running ? '作废并立即停止当前 AI 分析' : '标记为作废（非有效需求或已无需处理）'}
                     >
-                      <Copy size={12} />
-                      {exportingMode === 'copy' ? '复制中...' : '复制 .md'}
+                      <Ban size={14} />
+                      <span>作废任务</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn primary sm"
-                      disabled={Boolean(exportingMode)}
-                      onClick={() => void handleExportTodo('save')}
-                    >
-                      <FileDown size={12} />
-                      {exportingMode === 'save' ? '保存中...' : '保存 .md'}
-                    </button>
-                  </div>
-                </div>
+                  )}
+                  <button
+                    type="button"
+                    className="detail-menu-item danger"
+                    data-skip-draft-blur="true"
+                    disabled={actionDisabled}
+                    onClick={handleDelete}
+                    title="永久删除该记录"
+                  >
+                    <Trash2 size={14} />
+                    <span>永久删除</span>
+                  </button>
+                </div>,
+                document.body,
               )}
-            </div>
-          )}
+          </div>
         </div>
-      </div>
+      </header>
 
       {/* Scrollable Body */}
       <ScrollArea layout="fill" viewportClassName="detail-scroll">
+        {/* Full-width Title & Aligned Property Strip */}
+        <div className="detail-doc-head">
+          <h2 className="detail-title">{todo.title || todo.content}</h2>
+          <div className="detail-prop-row">
+            <div className="detail-prop-group">
+              <span className={`badge ${intentMeta.cls}`}>{intentMeta.label}</span>
+              {todo.routingMode === 'fallback' && <span className="proj-pill fallback">全量项目兜底命中</span>}
+              {todo.routingMode === 'unassigned' && <span className="proj-pill fallback">未匹配项目</span>}
+            </div>
+            <div className="detail-prop-group">
+              <ProjectPicker
+                todo={todo}
+                disabled={actionDisabled}
+                onProjectsReassigned={() => {
+                  clearDirtyDraft();
+                  if (active) {
+                    lastServerDraftRef.current = '';
+                    draftRef.current = '';
+                    setDraft('');
+                  }
+                }}
+              />
+            </div>
+            {hasSecondaryMeta && (
+              <div className="detail-prop-group">
+                {imageCount > 0 && (
+                  <button
+                    type="button"
+                    className="proj-pill clickable"
+                    title="点击查看附图大图预览（消息附带的截图会随请求发送给多模态模型）"
+                    onClick={() => setLightboxIdx(0)}
+                  >
+                    <ImageIcon size={11} />含 {imageCount} 张图片
+                  </button>
+                )}
+                {usage && (
+                  <TokenUsagePill
+                    usage={usage}
+                    toolCalls={todo.toolTrace.length}
+                    model={todo.usageModel || undefined}
+                    live={todo.status === 'detecting'}
+                  />
+                )}
+                {todo.durationMs ? (
+                  <span className="detail-meta-text">耗时 {formatDuration(todo.durationMs)}</span>
+                ) : null}
+                {todo.status === 'done' && todo.completedAt ? (
+                  <span className="detail-meta-text" title={formatDateTime(todo.completedAt)}>
+                    完成于 {formatRelativeTime(todo.completedAt, nowMs)}
+                  </span>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </div>
+
         {todo.error && (
           <div className="error-box">
             <strong>分析失败：</strong>
@@ -553,12 +757,26 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               <ClipboardCheck size={15} />
               AI 建议回复
             </div>
-            {incomingServerDraft !== null && (
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
-                <span style={{ color: 'var(--warn)', fontWeight: 500 }}>后台已生成新版回复</span>
+            <button
+              type="button"
+              className="btn sm primary"
+              data-skip-draft-blur="true"
+              disabled={!draft.trim()}
+              onClick={() => void handleCopyReply()}
+            >
+              <Copy size={13} />
+              复制答案
+            </button>
+          </div>
+
+          {incomingServerDraft !== null && (
+            <div className="hero-draft-banner">
+              <span>后台已生成新版回复</span>
+              <div className="hero-draft-banner-actions">
                 <button
                   type="button"
                   className="btn sm soft"
+                  data-skip-draft-blur="true"
                   onClick={() => {
                     lastServerDraftRef.current = incomingServerDraft;
                     draftRef.current = incomingServerDraft;
@@ -573,21 +791,29 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                 <button
                   type="button"
                   className="btn sm ghost"
+                  data-skip-draft-blur="true"
                   onClick={() => {
                     lastServerDraftRef.current = incomingServerDraft;
                     setIncomingServerDraft(null);
+                    dirtyRef.current = true;
+                    void flushDraft();
                   }}
                 >
                   保留当前
                 </button>
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
           <textarea
             ref={replyTextareaRef}
             className="reply-textarea"
             value={draft}
+            onFocus={() => {
+              skipBlurCleanupRef.current?.();
+              skipBlurCleanupRef.current = null;
+              skipNextBlurRef.current = false;
+            }}
             onChange={(e) => {
               dirtyRef.current = true;
               draftRef.current = e.target.value;
@@ -595,7 +821,13 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               fitReplyHeight();
             }}
             onBlur={(e) => {
-              // 点击任务状态流转/复制/删除按钮时跳过失焦草稿写盘，避免与生命周期操作竞态
+              // 点击任务状态流转/复制/删除/冲突处理按钮时跳过失焦草稿写盘（含 macOS WKWebView 兜底），避免竞态
+              if (skipNextBlurRef.current) {
+                skipBlurCleanupRef.current?.();
+                skipBlurCleanupRef.current = null;
+                skipNextBlurRef.current = false;
+                return;
+              }
               const nextTarget = e.relatedTarget as HTMLElement | null;
               if (nextTarget?.closest?.('[data-skip-draft-blur="true"]')) return;
               void flushDraft();
@@ -652,27 +884,6 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                 },
               ]}
             />
-            <button
-              type="button"
-              className="btn sm ghost"
-              data-skip-draft-blur="true"
-              disabled={busy}
-              onClick={() => {
-                if (window.confirm('确定要永久删除这条任务记录吗？此操作不可恢复。')) {
-                  void runAction(async () => {
-                    const ok = await deleteTodo(todo.id);
-                    if (ok) {
-                      deletedRef.current = true;
-                      dirtyRef.current = false;
-                    }
-                  });
-                }
-              }}
-              title="永久删除该记录"
-            >
-              <Trash2 size={13} />
-              删除
-            </button>
           </div>
 
           {subTab === 'evidence' ? (

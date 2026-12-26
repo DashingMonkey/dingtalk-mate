@@ -11,7 +11,15 @@ import { ScrollArea } from './ScrollArea';
  * 点击项目名弹出全量项目库（支持多选），应用后更新任务路由；
  * 选好项目后再点「重新分析」即可按新项目重新分析。
  */
-export function ProjectPicker({ todo, onProjectsReassigned }: { todo: Todo; onProjectsReassigned?: () => void }) {
+export function ProjectPicker({
+  todo,
+  disabled = false,
+  onProjectsReassigned,
+}: {
+  todo: Todo;
+  disabled?: boolean;
+  onProjectsReassigned?: () => void;
+}) {
   const projects = useApp((s) => s.projects);
   const setTodoProjects = useApp((s) => s.setTodoProjects);
   const toast = useApp((s) => s.toast);
@@ -23,6 +31,8 @@ export function ProjectPicker({ todo, onProjectsReassigned }: { todo: Todo; onPr
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 8, top: 8 });
   const rootRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const savingRef = useRef(false);
+  savingRef.current = saving;
   const sessionRef = useRef(0);
 
   const linkedProjects = todo.projectIds
@@ -30,25 +40,71 @@ export function ProjectPicker({ todo, onProjectsReassigned }: { todo: Todo; onPr
     .filter((p): p is NonNullable<typeof p> => Boolean(p));
   const currentIds = linkedProjects.map((p) => p.id);
 
+  useEffect(() => {
+    if (disabled && open && !saving) setOpen(false);
+  }, [disabled, open, saving]);
+
   useLayoutEffect(() => {
     if (!open) return;
+    const getScrollClipTop = (el: HTMLElement | null): number => {
+      let cur = el?.parentElement ?? null;
+      let clipTop = 0;
+      while (cur) {
+        const { overflowY } = window.getComputedStyle(cur);
+        if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'clip' || overflowY === 'hidden') {
+          clipTop = Math.max(clipTop, cur.getBoundingClientRect().top);
+        }
+        cur = cur.parentElement;
+      }
+      return clipTop;
+    };
     const reposition = () => {
-      const anchor = rootRef.current?.getBoundingClientRect();
-      if (!anchor) return;
+      const anchorEl = rootRef.current;
+      if (!anchorEl) return;
+      const anchor = anchorEl.getBoundingClientRect();
       const popW = popoverRef.current?.offsetWidth || 360;
       const popH = popoverRef.current?.offsetHeight || 320;
       const margin = 8;
+      const minTop = Math.max(margin, getScrollClipTop(anchorEl) + 6);
       const left = Math.max(margin, Math.min(anchor.left, window.innerWidth - popW - margin));
       const fitsBelow = anchor.bottom + 6 + popH <= window.innerHeight - margin;
-      const top = fitsBelow ? anchor.bottom + 6 : Math.max(margin, anchor.top - popH - 6);
+      const rawTop = fitsBelow ? anchor.bottom + 6 : anchor.top - popH - 6;
+      const top = Math.max(minTop, Math.min(rawTop, window.innerHeight - popH - margin));
       setCoords({ left, top });
     };
+    const onResize = () => reposition();
+    const onScroll = (event: Event) => {
+      const anchorEl = rootRef.current;
+      if (!anchorEl) return;
+      const target = event.target;
+      const isAncestorScroll =
+        target === document || target === window || (target instanceof Node && target.contains(anchorEl));
+      if (!isAncestorScroll) return;
+      const anchor = anchorEl.getBoundingClientRect();
+      const clipRect = target instanceof Element ? target.getBoundingClientRect() : null;
+      const clipTop = clipRect ? Math.max(0, clipRect.top) : 0;
+      const clipBottom = clipRect ? Math.min(window.innerHeight, clipRect.bottom) : window.innerHeight;
+      const clipLeft = clipRect ? Math.max(0, clipRect.left) : 0;
+      const clipRight = clipRect ? Math.min(window.innerWidth, clipRect.right) : window.innerWidth;
+      if (
+        anchor.bottom <= clipTop ||
+        anchor.top >= clipBottom ||
+        anchor.right <= clipLeft ||
+        anchor.left >= clipRight
+      ) {
+        if (!savingRef.current) {
+          setOpen(false);
+          return;
+        }
+      }
+      reposition();
+    };
     reposition();
-    window.addEventListener('resize', reposition);
-    window.addEventListener('scroll', reposition, true);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
-      window.removeEventListener('resize', reposition);
-      window.removeEventListener('scroll', reposition, true);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [open, projects.length]);
 
@@ -74,7 +130,7 @@ export function ProjectPicker({ todo, onProjectsReassigned }: { todo: Todo; onPr
   }, [open, saving]);
 
   const toggleOpen = () => {
-    if (saving) return;
+    if (saving || disabled) return;
     sessionRef.current += 1;
     if (!open) {
       setSelected(currentIds);
@@ -130,13 +186,14 @@ export function ProjectPicker({ todo, onProjectsReassigned }: { todo: Todo; onPr
             key={p.id}
             type="button"
             className={`proj-pill clickable${open ? ' active' : ''}`}
+            disabled={disabled}
             onClick={toggleOpen}
             title={`点击更换关联项目（当前目录：${p.path}）`}
             aria-haspopup="dialog"
             aria-expanded={open}
           >
             <FolderOpen size={11} />
-            {p.name}
+            <span className="proj-pill-label">{p.name}</span>
             <ChevronDown size={10} className="proj-pill-caret" />
           </button>
         ))}
@@ -144,13 +201,14 @@ export function ProjectPicker({ todo, onProjectsReassigned }: { todo: Todo; onPr
           <button
             type="button"
             className={`proj-pill clickable${open ? ' active' : ''}`}
+            disabled={disabled}
             onClick={toggleOpen}
             title="点击选择关联项目"
             aria-haspopup="dialog"
             aria-expanded={open}
           >
             <FolderOpen size={11} />
-            {todo.projectPath || '未关联项目'}
+            <span className="proj-pill-label">{todo.projectPath || '未关联项目'}</span>
             <ChevronDown size={10} className="proj-pill-caret" />
           </button>
         )}

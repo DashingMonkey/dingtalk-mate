@@ -162,7 +162,12 @@ export function TokenUsagePill({ usage, toolCalls, model, prefix, live = false }
       if (!isAncestorScroll) return;
       if (pinned) {
         const rect = btn.getBoundingClientRect();
-        if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+        const clipRect = target instanceof Element ? target.getBoundingClientRect() : null;
+        const clipTop = clipRect ? Math.max(0, clipRect.top) : 0;
+        const clipBottom = clipRect ? Math.min(window.innerHeight, clipRect.bottom) : window.innerHeight;
+        const clipLeft = clipRect ? Math.max(0, clipRect.left) : 0;
+        const clipRight = clipRect ? Math.min(window.innerWidth, clipRect.right) : window.innerWidth;
+        if (rect.bottom <= clipTop || rect.top >= clipBottom || rect.right <= clipLeft || rect.left >= clipRight) {
           closeAll();
         } else {
           setPos(computePosition(rect));
