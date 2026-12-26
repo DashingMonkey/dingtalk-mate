@@ -9,12 +9,21 @@ export type TaskIntent = 'bug' | 'field' | 'feasibility' | 'sql' | 'general' | '
 export type TodoStatus = 'pending' | 'detecting' | 'reviewing' | 'failed' | 'stopped' | 'done' | 'voided' | 'ignored';
 export type Trigger = 'mention' | 'direct' | 'mention_all' | 'followup' | (string & {});
 
+export interface SourceConfig {
+  id: string;
+  platform: string;
+  enabled: boolean;
+  pollIntervalSecs: number;
+  options: Record<string, unknown>;
+}
+
 export interface Settings {
   theme: ThemePref;
   accent: Accent;
   dingtalkDir: string;
   uid: string;
   pollIntervalSecs: number;
+  sources?: SourceConfig[];
   fallbackAllProjects: boolean;
   autoMergeFollowups: boolean;
   filterChitchat: boolean;
@@ -42,6 +51,7 @@ export interface ProjectSaveInput {
 
 export interface Binding {
   id: string;
+  source?: string;
   kind: BindingKind;
   targetId: string;
   targetName: string;
@@ -56,6 +66,7 @@ export interface Binding {
 
 export interface BindingSaveInput {
   id?: string | null;
+  source?: string | null;
   kind: BindingKind;
   targetId: string;
   targetName: string;
@@ -91,6 +102,8 @@ export interface ModelProbeInput {
   model?: string;
   timeoutSecs?: number;
   apiKey?: string;
+  /** 为 true 时忽略本地已保存的 Key（例如点选清除后尚未保存或切换不同源前测活） */
+  ignoreStoredKey?: boolean;
 }
 
 export interface ModelProbe {
@@ -105,6 +118,7 @@ export interface RemoteModelInfo {
 }
 
 export interface ConversationInfo {
+  source?: string;
   cid: string;
   type: ConversationType;
   title: string;
@@ -116,11 +130,15 @@ export interface ConversationInfo {
 export interface TaskMessage {
   id: string;
   taskId: string;
+  source?: string;
+  cid?: string;
+  msgId?: string;
   msgKey: string;
   senderId: string | number;
   senderName: string;
   isMine: boolean;
   content: string;
+  replyBody?: string;
   /** 该消息附带的本地图片路径（会随消息发送给多模态模型） */
   images?: string[];
   msgTime: number;
@@ -150,6 +168,7 @@ export interface ToolTraceEntry {
 
 export interface Todo {
   id: string;
+  source?: string;
   msgKey: string;
   msgId: string | number;
   cid: string;
@@ -187,6 +206,8 @@ export interface Todo {
 }
 
 export interface SourceStatus {
+  sourceId?: string;
+  platform?: string;
   configured: boolean;
   dir: string | null;
   version: string | null;
@@ -211,6 +232,7 @@ export interface Bootstrap {
   todos: Todo[];
   conversations: ConversationInfo[];
   source: SourceStatus;
+  sources?: SourceStatus[];
   model: ModelInfo;
   cursorMs: number | null;
   appVersion: string;
@@ -238,6 +260,7 @@ export interface AuditStats {
 }
 
 export interface AuditConversationSummary {
+  source?: string;
   cid: string;
   type: ConversationType;
   title: string;
@@ -250,8 +273,14 @@ export interface AuditConversationSummary {
   boundProjectNames: string[];
 }
 
+export interface AuditExportTarget {
+  source: string;
+  cid: string;
+}
+
 export interface AuditExportInput {
   cids: string[];
+  targets?: AuditExportTarget[];
   days: number;
   redact: boolean;
   redactProjects: boolean;

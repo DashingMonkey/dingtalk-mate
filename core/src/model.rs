@@ -316,6 +316,9 @@ pub struct ModelProbeInput {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// 为 true 时忽略本地凭据库已保存的 Key（例如用户点选“清除”后尚未保存前测试连接）
+    #[serde(default)]
+    pub ignore_stored_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

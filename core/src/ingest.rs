@@ -19,6 +19,10 @@ pub const COALESCE_QUIET_MS: i64 = 10 * 1000;
 pub const COALESCE_MAX_WAIT_MS: i64 = 30 * 1000;
 /// 同一发送人连续消息自动合批的最大间隔（15 秒）。
 pub const COALESCE_GAP_MS: i64 = 15 * 1000;
+/// 单个入站合批最多合并的消息条数，避免刷屏消息撑爆上下文。
+pub const MAX_BATCH_MESSAGES: usize = 20;
+/// 单个入站合批拼接正文的最大字符数上限。
+pub const MAX_BATCH_CHARS: usize = 8_000;
 /// 单聊未审阅任务（pending/detecting）同人 3 分钟内续发直接归并，不重新走新建判断。
 pub const DIRECT_FAST_MERGE_WINDOW_MS: i64 = 3 * 60 * 1000;
 /// 对话轮次切分间隔（15 分钟）：超过此静默视为新一轮对话。
@@ -328,12 +332,26 @@ pub fn match_incoming(
             if !msg.mentions.me && !followup_allowed {
                 return None;
             }
-            let binding = pick_binding(bindings, &conv.source, "group", |b| {
+            let group_binding = pick_binding(bindings, &conv.source, "group", |b| {
                 b.target_id == conv.conv_id
-            })
-            .or_else(|| pick_binding(bindings, &conv.source, "direct", |b| b.target_id == sender));
-            let (bound_projects, hint) = resolve_bound_projects(binding, projects);
-            if binding.is_none() && !fallback_all_projects && !followup_allowed {
+            });
+            let (mut bound_projects, mut hint) = resolve_bound_projects(group_binding, projects);
+            // 群绑定不存在、或已启用但未关联任何现存项目时，允许回退到发起人的直聊绑定
+            if bound_projects.is_empty() {
+                let direct_binding =
+                    pick_binding(bindings, &conv.source, "direct", |b| b.target_id == sender);
+                let (direct_projects, direct_hint) =
+                    resolve_bound_projects(direct_binding, projects);
+                if !direct_projects.is_empty() {
+                    bound_projects = direct_projects;
+                    if hint.trim().is_empty() {
+                        hint = direct_hint;
+                    }
+                } else if group_binding.is_none() {
+                    hint = direct_hint;
+                }
+            }
+            if bound_projects.is_empty() && !fallback_all_projects && !followup_allowed {
                 return None;
             }
             Some(IncomingCandidate {
@@ -354,7 +372,8 @@ pub fn match_incoming(
                     || (!other.is_empty() && b.target_id == other)
             });
             let (bound_projects, hint) = resolve_bound_projects(binding, projects);
-            if binding.is_none() && !fallback_all_projects && active_task_in_conv.is_none() {
+            if bound_projects.is_empty() && !fallback_all_projects && active_task_in_conv.is_none()
+            {
                 return None;
             }
             Some(IncomingCandidate {
@@ -598,7 +617,18 @@ pub fn is_human_deferral_or_question(reply_body: &str) -> bool {
     DEFERRALS.iter().any(|k| lower.contains(k))
 }
 
-/// 判断我方在任务 `pending` 时是否已直接给出零歧义的确定性答复或已动手修复，用于人工接管 0ms 自动刹车。
+fn contains_positive_resolution_marker(lower: &str) -> bool {
+    const NEGATIONS: &[&str] = &["没改好", "没修好", "未修复", "未解决", "没解决", "还没"];
+    const RESOLUTION_MARKERS: &[&str] = &[
+        "改好了", "修好了", "已修复", "修复了", "已解决", "解决了", "已处理", "处理好了",
+        "已更新", "更新好了", "已补上", "补上了", "配好了", "配置好了", "已发布", "已重启",
+        "搞定了",
+    ];
+    !NEGATIONS.iter().any(|n| lower.contains(n))
+        && RESOLUTION_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// 判断我方在任务 `pending`/`detecting` 时是否已直接给出零歧义的确定性答复或已动手修复，用于人工接管 0ms 自动刹车。
 pub fn is_human_instant_direct_answer(reply_body: &str) -> bool {
     let body = strip_markdown_quote(reply_body);
     let trimmed = body.trim();
@@ -607,18 +637,8 @@ pub fn is_human_instant_direct_answer(reply_body: &str) -> bool {
     }
     let char_len = trimmed.chars().count();
     let lower = trimmed.to_lowercase();
-    if char_len <= 80 {
-        const NEGATIONS: &[&str] = &["没改好", "没修好", "未修复", "未解决", "没解决", "还没"];
-        const RESOLUTION_MARKERS: &[&str] = &[
-            "改好了", "修好了", "已修复", "修复了", "已解决", "解决了", "已处理", "处理好了",
-            "已更新", "更新好了", "已补上", "补上了", "配好了", "配置好了", "已发布", "已重启",
-            "搞定了",
-        ];
-        if !NEGATIONS.iter().any(|n| lower.contains(n))
-            && RESOLUTION_MARKERS.iter().any(|m| lower.contains(m))
-        {
-            return true;
-        }
+    if char_len <= 80 && contains_positive_resolution_marker(&lower) {
+        return true;
     }
     if is_human_deferral_or_question(trimmed) {
         return false;
@@ -643,6 +663,14 @@ pub fn needs_mine_supervisor_check(reply_body: &str) -> bool {
     let trimmed = body.trim();
     if trimmed.chars().count() < 4 {
         return false;
+    }
+    // 包含明确修复/解决标记的长回复（即使末尾带「你再试试」）也应交由轻裁判判断是否结案
+    let lower = trimmed.to_lowercase();
+    if !trimmed.contains('?')
+        && !trimmed.contains('？')
+        && contains_positive_resolution_marker(&lower)
+    {
+        return true;
     }
     if is_human_deferral_or_question(trimmed) || is_short_non_actionable_ack(trimmed) {
         return false;
@@ -671,9 +699,44 @@ pub fn is_live_human_takeover(todo: &Todo, now_ms: i64) -> bool {
     my_count >= 2 && has_substantive
 }
 
+/// 预判将本次我方回复追加后是否会满足 0ms 实时接管条件（无需先落库，供可取消的异步裁判前判定使用）。
+pub fn would_be_live_human_takeover(
+    todo: &Todo,
+    incoming_reply_body: &str,
+    incoming_time_ms: i64,
+) -> bool {
+    let mut my_count = 0usize;
+    let mut has_substantive = false;
+    for m in &todo.messages {
+        if !m.is_mine || m.msg_time < todo.msg_time {
+            continue;
+        }
+        if incoming_time_ms.saturating_sub(m.msg_time) > LIVE_TAKEOVER_WINDOW_MS {
+            continue;
+        }
+        my_count += 1;
+        let text = m.effective_reply_body();
+        if !is_human_deferral_or_question(text) && !is_short_non_actionable_ack(text) {
+            has_substantive = true;
+        }
+    }
+    if incoming_time_ms >= todo.msg_time {
+        my_count += 1;
+        if !is_human_deferral_or_question(incoming_reply_body)
+            && !is_short_non_actionable_ack(incoming_reply_body)
+        {
+            has_substantive = true;
+        }
+    }
+    my_count >= 2 && has_substantive
+}
+
 fn contains_ascii_word(lower: &str, word: &str) -> bool {
-    let bytes = lower.as_bytes();
     let wlen = word.len();
+    if wlen == 0 {
+        return false;
+    }
+    let bytes = lower.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut start = 0;
     while let Some(pos) = lower[start..].find(word) {
@@ -683,7 +746,12 @@ fn contains_ascii_word(lower: &str, word: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs + wlen;
+        let step = lower[abs..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        start = abs + step;
     }
     false
 }
@@ -811,22 +879,23 @@ pub fn should_fast_merge_direct(
 }
 
 /// 任务被手动 `voided`（作废）后，在冷却窗内抑制同一会话原发送人的延续消息。
+/// 冷却窗基于消息时间戳 `batch.first_time` 评估，防止重启或延后重扫时因挂钟推进而绕过冷却。
 pub fn should_block_by_voided_cooldown(
     batch: &MessageBatch,
     conv_kind: ConvKind,
     voided_todo: &Todo,
     projects: &[Project],
-    now_ms: i64,
+    _now_ms: i64,
 ) -> bool {
     if voided_todo.status != "voided" {
-        return false;
-    }
-    if now_ms < voided_todo.updated_at || now_ms - voided_todo.updated_at > VOIDED_COOLDOWN_MS {
         return false;
     }
     if batch.first_time < voided_todo.msg_time
         || batch.first_time < voided_todo.updated_at.saturating_sub(CLOCK_SKEW_TOLERANCE_MS)
     {
+        return false;
+    }
+    if batch.first_time.saturating_sub(voided_todo.updated_at) > VOIDED_COOLDOWN_MS {
         return false;
     }
     if conv_kind == ConvKind::Group {

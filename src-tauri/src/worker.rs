@@ -4,22 +4,31 @@ use std::{sync::Arc, time::Duration};
 
 use dingtalk_mate_core::Service;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 pub const CHANGED_EVENT: &str = "dingtalkmate://changed";
 
-/// 分离采集循环与检测循环的唤醒信号，避免 `notify_one()` 错唤醒另一条协程导致分析延迟或丢通知。
-#[derive(Clone, Default)]
+/// 分离采集循环与检测循环的唤醒信号与停机广播，避免 `notify_one()` 错唤醒并支持退出时优雅停机。
+#[derive(Clone)]
 pub struct WorkerWakes {
     ingest: Arc<Notify>,
     detect: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Default for WorkerWakes {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WorkerWakes {
     pub fn new() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             ingest: Arc::new(Notify::new()),
             detect: Arc::new(Notify::new()),
+            shutdown_tx,
         }
     }
 
@@ -34,6 +43,19 @@ impl WorkerWakes {
     pub fn wake_all(&self) {
         self.wake_ingest();
         self.wake_detect();
+    }
+
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.wake_all();
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
     }
 }
 
@@ -57,7 +79,11 @@ pub fn spawn(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
 async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
     let mut first = true;
     let mut last_error: Option<String> = None;
+    let mut shutdown_rx = wakes.subscribe_shutdown();
     loop {
+        if wakes.is_shutting_down() || service.is_shutting_down() {
+            break;
+        }
         let svc = service.clone();
         // 把 poll 与 settings 读取放在同一 blocking 线程内，避免在 Tokio 异步协程中直接持 std::sync::Mutex + 读 SQLite
         let result = tokio::task::spawn_blocking(move || {
@@ -66,6 +92,9 @@ async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
             (poll, interval)
         })
         .await;
+        if wakes.is_shutting_down() || service.is_shutting_down() {
+            break;
+        }
         let interval = match &result {
             Ok((Ok(true), secs)) => {
                 last_error = None;
@@ -101,6 +130,11 @@ async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {},
             _ = wakes.ingest.notified() => {},
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -108,9 +142,16 @@ async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
 async fn detect_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
     let mut last_error: Option<String> = None;
     let mut consecutive_errors: u32 = 0;
+    let mut shutdown_rx = wakes.subscribe_shutdown();
     loop {
+        if wakes.is_shutting_down() || service.is_shutting_down() {
+            break;
+        }
         // 连续消费所有 pending，直到队列为空
         loop {
+            if wakes.is_shutting_down() || service.is_shutting_down() {
+                break;
+            }
             let svc = service.clone();
             let started_app = app.clone();
             match tokio::task::spawn_blocking(move || {
@@ -141,9 +182,14 @@ async fn detect_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
                 Err(err) => {
                     eprintln!("[dingtalkmate] 检测任务异常：{err}");
                     consecutive_errors = consecutive_errors.saturating_add(1);
+                    // ActiveDetectionGuard 已将库中状态回落为 failed，通知前端刷新避免卡片永久卡在「分析中」
+                    emit_changed(&app);
                     break;
                 }
             }
+        }
+        if wakes.is_shutting_down() || service.is_shutting_down() {
+            break;
         }
         let sleep_ms = if consecutive_errors == 0 {
             900
@@ -155,6 +201,11 @@ async fn detect_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
             _ = wakes.detect.notified() => {
                 consecutive_errors = 0;
             },
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 }

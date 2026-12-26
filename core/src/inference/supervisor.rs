@@ -1,14 +1,17 @@
 //! 独立轻量 AI 后续交流裁判：无工具、强制关 thinking、独立极简上下文，快速完成 4 选 1 调度研判。
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use serde_json::json;
 
 use crate::{
     inference::{
         DEFAULT_PLATFORM_LABEL, FollowupSupervision, FollowupSupervisionOutcome,
-        MAX_TRIAGE_RETRIES, SUPERVISOR_MAX_TOKENS,
-        media::{format_time, summarize_line, truncate_chars},
+        MAX_TRIAGE_RETRIES, SUPERVISOR_MAX_TOKENS, extract_json_object,
+        media::{format_time, is_cancelled, summarize_line, truncate_chars},
         provider::{ChatRequest, LlmProvider, OpenAiCompatProvider},
     },
     model::{ModelSettings, Todo},
@@ -23,16 +26,11 @@ pub struct FollowupSupervisionContext<'a> {
     pub new_sender_name: &'a str,
     pub new_text: &'a str,
     pub new_images: &'a [String],
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 fn parse_supervision_json(raw: &str) -> Option<FollowupSupervision> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    serde_json::from_str::<FollowupSupervision>(&trimmed[start..=end]).ok()
+    extract_json_object::<FollowupSupervision>(raw)
 }
 
 /// 独立轻量 AI 后续交流裁判（默认使用 OpenAI 兼容 HTTP Provider）。
@@ -179,21 +177,27 @@ pub fn supervise_followup_with_provider(
         truncate_chars(ctx.new_text.trim(), 800)
     );
 
+    if is_cancelled(ctx.cancel) {
+        return make_fallback("裁判请求已取消".into(), String::new(), None);
+    }
     let messages = vec![
         json!({ "role": "system", "content": sys }),
         json!({ "role": "user", "content": user }),
     ];
     let req = ChatRequest {
         settings: &sup_settings,
-        api_key,
+        api_key: api_key.trim(),
         messages: &messages,
         tools: &[],
         deadline: Some(deadline),
         max_retries: MAX_TRIAGE_RETRIES,
         max_tokens: SUPERVISOR_MAX_TOKENS,
     };
-    let reply = match provider.chat(&req, None) {
+    let reply = match provider.chat(&req, ctx.cancel) {
         Ok(r) => r,
+        Err(e) if e.is_cancelled() || is_cancelled(ctx.cancel) => {
+            return make_fallback("裁判请求已取消".into(), String::new(), None);
+        }
         Err(e) => return make_fallback(format!("裁判请求失败：{e}"), String::new(), None),
     };
     let raw = reply
@@ -217,14 +221,16 @@ pub fn supervise_followup_with_provider(
             "append_silent" | "append_steer" | "stop_resolved" | "new_task"
         )
     };
+    let mut fallback_used = false;
     if !valid {
         parsed.action = fallback_action.into();
+        fallback_used = true;
     }
     FollowupSupervisionOutcome {
         decision: parsed,
         raw_response: raw,
         duration_ms: started.elapsed().as_millis() as i64,
         usage: reply.usage,
-        fallback_used: false,
+        fallback_used,
     }
 }

@@ -26,6 +26,7 @@ import {
   formatRelativeTime,
   isLoopbackBaseUrl,
   presetById,
+  sameApiOrigin,
 } from '../lib';
 import { useApp } from '../state';
 import type {
@@ -114,11 +115,22 @@ export function SettingsModal() {
   const [dingtalkDir, setDingtalkDir] = useState(settings.dingtalkDir);
   const [uid, setUid] = useState(settings.uid);
   const [pollSecs, setPollSecs] = useState(String(settings.pollIntervalSecs));
+  const [savingSource, setSavingSource] = useState(false);
   const wasOpenRef = useRef(false);
+  const probeReqRef = useRef(0);
+  const modelsReqRef = useRef(0);
+  const dirPickSessionRef = useRef(0);
+
+  const busyModal = savingModel || savingSource || clearingAudit;
 
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      probeReqRef.current += 1;
+      modelsReqRef.current += 1;
+      dirPickSessionRef.current += 1;
+      setProbing(false);
+      setFetchingModels(false);
       return;
     }
     const justOpened = !wasOpenRef.current;
@@ -164,16 +176,18 @@ export function SettingsModal() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        close();
+        if (!busyModal) close();
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, close]);
+  }, [open, close, busyModal]);
 
   const activePreset = presetById(presetId);
   const endpointPreview = chatEndpointPreview(baseUrl);
-  const keyReady = Boolean(model.hasKey) || isLoopbackBaseUrl(baseUrl);
+  const sameOriginAsSaved = sameApiOrigin(model.baseUrl, baseUrl);
+  const storedKeyApplies = Boolean(model.hasKey) && sameOriginAsSaved;
+  const keyReady = (storedKeyApplies && !clearKey) || Boolean(apiKey.trim()) || isLoopbackBaseUrl(baseUrl);
 
   const remoteCtxMap = useMemo(() => new Map(remoteModels.map((m) => [m.id, m.contextTokens])), [remoteModels]);
 
@@ -187,11 +201,24 @@ export function SettingsModal() {
 
   if (!open) return null;
 
+  const tryClose = () => {
+    if (busyModal) return;
+    close();
+  };
+
   const selectPreset = (id: string) => {
     const p = presetById(id);
+    // 切换服务商时立即清空已输入 Key 并作废在途探活/拉模型请求，严禁将 A 厂商 Key 带入 B 厂商
+    probeReqRef.current += 1;
+    modelsReqRef.current += 1;
+    setProbing(false);
+    setFetchingModels(false);
     setPresetId(p.id);
     setBaseUrl(p.baseUrl);
     setModelName(p.defaultModel || '');
+    setApiKey('');
+    setClearKey(false);
+    setShowKey(false);
     setRemoteModels([]);
     setProbeRes(null);
     setManualModel('');
@@ -204,18 +231,35 @@ export function SettingsModal() {
     setManualModel('');
   };
 
+  const parseIntegerInRange = (raw: string, min: number, max: number, label: string): number | null => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      toast(`${label}须为 ${min}~${max} 之间的整数`, 'error');
+      return null;
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < min || n > max) {
+      toast(`${label}须在 ${min}~${max} 秒之间`, 'error');
+      return null;
+    }
+    return n;
+  };
+
   const handleSaveModel = async () => {
+    const parsedTimeout = parseIntegerInRange(timeoutSecs, 15, 600, '单轮超时');
+    if (parsedTimeout === null) return;
     setSavingModel(true);
     try {
-      await saveModel({
+      const saved = await saveModel({
         presetId,
         baseUrl: baseUrl.trim(),
         model: modelName.trim(),
         thinking,
-        timeoutSecs: Number(timeoutSecs) || 120,
+        timeoutSecs: parsedTimeout,
         apiKey: apiKey.trim() || undefined,
-        clearKey,
+        clearKey: clearKey || (!sameOriginAsSaved && !apiKey.trim()),
       });
+      setTimeoutSecs(String(saved.timeoutSecs));
       setApiKey('');
       setClearKey(false);
       setShowKey(false);
@@ -227,6 +271,9 @@ export function SettingsModal() {
   };
 
   const handleProbe = async () => {
+    const parsedTimeout = parseIntegerInRange(timeoutSecs, 15, 600, '单轮超时');
+    if (parsedTimeout === null) return;
+    const reqId = ++probeReqRef.current;
     setProbing(true);
     setProbeRes(null);
     try {
@@ -234,42 +281,55 @@ export function SettingsModal() {
         presetId,
         baseUrl: baseUrl.trim(),
         model: modelName.trim(),
-        timeoutSecs: Number(timeoutSecs) || 30,
+        timeoutSecs: parsedTimeout,
         apiKey: apiKey.trim() || undefined,
+        ignoreStoredKey: clearKey || !sameOriginAsSaved,
       });
+      if (reqId !== probeReqRef.current) return;
       setProbeRes(res);
     } catch (e) {
+      if (reqId !== probeReqRef.current) return;
       setProbeRes({ ok: false, message: String(e), latencyMs: null });
     } finally {
-      setProbing(false);
+      if (reqId === probeReqRef.current) {
+        setProbing(false);
+      }
     }
   };
 
   const handleFetchModels = async () => {
+    const reqId = ++modelsReqRef.current;
     setFetchingModels(true);
     try {
       const list = await fetchRemoteModels({
         presetId,
         baseUrl: baseUrl.trim(),
         apiKey: apiKey.trim() || undefined,
+        ignoreStoredKey: clearKey || !sameOriginAsSaved,
       });
+      if (reqId !== modelsReqRef.current) return;
       setRemoteModels(list);
       toast(`已拉取 ${list.length} 个可用模型`, 'success');
     } catch (e) {
+      if (reqId !== modelsReqRef.current) return;
       toast(`拉取模型列表失败：${String(e)}`, 'error');
     } finally {
-      setFetchingModels(false);
+      if (reqId === modelsReqRef.current) {
+        setFetchingModels(false);
+      }
     }
   };
 
   const pickDingtalkDir = async () => {
+    const session = dirPickSessionRef.current;
     try {
       const res = await rpc<PickDirectoryResult>('app.pickDirectory', {
         initial: dingtalkDir || undefined,
       });
+      if (session !== dirPickSessionRef.current) return;
       if (res.path) setDingtalkDir(res.path);
     } catch (e) {
-      toast(String(e), 'error');
+      if (session === dirPickSessionRef.current) toast(String(e), 'error');
     }
   };
 
@@ -300,7 +360,7 @@ export function SettingsModal() {
   };
 
   return (
-    <div className="modal-backdrop settings-backdrop" onMouseDown={close}>
+    <div className="modal-backdrop settings-backdrop" onMouseDown={tryClose}>
       <div
         className="settings-modal"
         role="dialog"
@@ -319,7 +379,14 @@ export function SettingsModal() {
               只读工具沙箱
             </span>
           </div>
-          <button type="button" className="icon-btn" aria-label="关闭设置" title="关闭（Esc）" onClick={close}>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭设置"
+            title="关闭（Esc）"
+            disabled={busyModal}
+            onClick={tryClose}
+          >
             <X size={15} />
           </button>
         </header>
@@ -403,13 +470,15 @@ export function SettingsModal() {
                         ·{' '}
                         {clearKey
                           ? '保存后清除'
-                          : model.hasKey
+                          : storedKeyApplies
                             ? '已保存'
-                            : activePreset.needsKey
-                              ? '未保存'
-                              : '可留空'}
+                            : isLoopbackBaseUrl(baseUrl) || !activePreset.needsKey
+                              ? '可留空'
+                              : model.hasKey && !sameOriginAsSaved
+                                ? '跨服务商需重填'
+                                : '未保存'}
                       </span>
-                      <InfoTip text="API Key 使用 AES-256-GCM 加密保存在本机，不会回显，也不写入设置文件。" />
+                      <InfoTip text="API Key 使用 AES-256-GCM 加密保存在本机，不会回显，也不写入设置文件；切换不同服务商地址后旧 Key 不会跨源复用。" />
                     </span>
                   </div>
                   <div className="secret-input-wrap">
@@ -425,11 +494,11 @@ export function SettingsModal() {
                       placeholder={
                         clearKey
                           ? '保存后清除'
-                          : model.hasKey
+                          : storedKeyApplies
                             ? '留空则保持不变'
-                            : activePreset.needsKey
-                              ? 'sk-...'
-                              : '可留空'
+                            : isLoopbackBaseUrl(baseUrl) || !activePreset.needsKey
+                              ? '可留空'
+                              : 'sk-...'
                       }
                     />
                     <button
@@ -441,7 +510,7 @@ export function SettingsModal() {
                     >
                       {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
                     </button>
-                    {model.hasKey && !clearKey && (
+                    {storedKeyApplies && !clearKey && (
                       <button
                         type="button"
                         className="btn"
@@ -472,7 +541,21 @@ export function SettingsModal() {
                   <input
                     className="input mono"
                     value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value;
+                      probeReqRef.current += 1;
+                      modelsReqRef.current += 1;
+                      setProbing(false);
+                      setFetchingModels(false);
+                      if (apiKey && !sameApiOrigin(baseUrl, nextUrl)) {
+                        setApiKey('');
+                        setShowKey(false);
+                      }
+                      setBaseUrl(nextUrl);
+                      if (!sameApiOrigin(model.baseUrl, nextUrl)) {
+                        setClearKey(false);
+                      }
+                    }}
                     placeholder="https://api.deepseek.com"
                   />
                 </label>
@@ -596,6 +679,7 @@ export function SettingsModal() {
                   <Toggle
                     checked={settings.fallbackAllProjects}
                     onChange={(v) => void saveSettings({ fallbackAllProjects: v })}
+                    label="允许全量项目库兜底路由"
                   />
                 </div>
 
@@ -607,6 +691,7 @@ export function SettingsModal() {
                   <Toggle
                     checked={settings.autoMergeFollowups}
                     onChange={(v) => void saveSettings({ autoMergeFollowups: v })}
+                    label="自动归并同一会话的后续讨论"
                   />
                 </div>
 
@@ -618,6 +703,7 @@ export function SettingsModal() {
                   <Toggle
                     checked={settings.filterChitchat}
                     onChange={(v) => void saveSettings({ filterChitchat: v })}
+                    label="自动过滤寒暄与纯确认消息"
                   />
                 </div>
 
@@ -642,7 +728,11 @@ export function SettingsModal() {
                     <span style={{ fontWeight: 600 }}>开启诊断审计</span>
                     <InfoTip text="默认关闭。开启后会在本机记录规则拦截、AI 分诊与原版回复快照（自动保留近 30 天），并在界面中显示复盘导出按钮，便于排查漏触发与优化提示词。" />
                   </div>
-                  <Toggle checked={settings.auditEnabled} onChange={(v) => void saveSettings({ auditEnabled: v })} />
+                  <Toggle
+                    checked={settings.auditEnabled}
+                    onChange={(v) => void saveSettings({ auditEnabled: v })}
+                    label="开启诊断审计"
+                  />
                 </div>
 
                 {settings.auditEnabled && (
@@ -786,17 +876,29 @@ export function SettingsModal() {
                   <button
                     type="button"
                     className="btn primary"
-                    onClick={() =>
+                    disabled={savingSource}
+                    onClick={() => {
+                      const parsedPoll = parseIntegerInRange(pollSecs, 3, 120, '轮询间隔');
+                      if (parsedPoll === null) return;
+                      setSavingSource(true);
                       void saveSettings({
                         dingtalkDir: dingtalkDir.trim(),
                         uid: uid.trim(),
-                        pollIntervalSecs: Number(pollSecs) || 5,
-                      }).then((ok) => {
-                        if (ok) toast('已保存钉钉监听设置', 'success');
+                        pollIntervalSecs: parsedPoll,
                       })
-                    }
+                        .then((ok) => {
+                          if (ok) {
+                            const latest = useApp.getState().settings;
+                            setDingtalkDir(latest.dingtalkDir);
+                            setUid(latest.uid);
+                            setPollSecs(String(latest.pollIntervalSecs));
+                            toast('已保存钉钉监听设置', 'success');
+                          }
+                        })
+                        .finally(() => setSavingSource(false));
+                    }}
                   >
-                    保存监听设置
+                    {savingSource ? '保存中...' : '保存监听设置'}
                   </button>
                 </div>
               </section>
@@ -849,6 +951,7 @@ export function SettingsModal() {
                   <Toggle
                     checked={settings.minimizeToTray}
                     onChange={(v) => void saveSettings({ minimizeToTray: v })}
+                    label="关闭窗口时最小化到系统托盘"
                   />
                 </div>
 

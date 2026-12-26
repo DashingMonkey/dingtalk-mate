@@ -21,7 +21,7 @@ required-features = ["source-dingtalk"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
-aes = { version = "0.8", optional = true }
+aes = { version = "0.8", features = ["zeroize"], optional = true }
 md-5 = { version = "0.10", optional = true }
 sha1 = { version = "0.10", optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
@@ -34,6 +34,8 @@ aho-corasick = "1"
 ignore = "0.4"
 dirs = "7"
 thiserror = "2"
+url = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 aes-gcm = "0.10"
 zeroize = "1"

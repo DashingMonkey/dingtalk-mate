@@ -18,7 +18,7 @@ import type {
   TodoImageData,
 } from '../shared/api';
 import type { RpcMethod } from '../shared/methods';
-import { isLoopbackBaseUrl } from './lib';
+import { isLoopbackBaseUrl, sameApiOrigin } from './lib';
 
 const now = Date.now();
 
@@ -67,6 +67,7 @@ const state: Bootstrap = {
   bindings: [
     {
       id: 'bind_1',
+      source: 'dingtalk:main',
       kind: 'group',
       targetId: 'cid_impl_north',
       targetName: '华东实施交付支持群',
@@ -79,6 +80,7 @@ const state: Bootstrap = {
     },
     {
       id: 'bind_2',
+      source: 'dingtalk:main',
       kind: 'direct',
       targetId: '20002',
       targetName: '周明（数据开发）',
@@ -92,6 +94,7 @@ const state: Bootstrap = {
   ],
   conversations: [
     {
+      source: 'dingtalk:main',
       cid: 'cid_impl_north',
       type: 'group',
       title: '华东实施交付支持群',
@@ -100,6 +103,7 @@ const state: Bootstrap = {
       lastModify: now - 180_000,
     },
     {
+      source: 'dingtalk:main',
       cid: '10001:20002',
       type: 'single',
       title: '周明（数据开发）',
@@ -108,6 +112,7 @@ const state: Bootstrap = {
       lastModify: now - 900_000,
     },
     {
+      source: 'dingtalk:main',
       cid: 'cid_prod_pm',
       type: 'group',
       title: '订单产品需求评审群',
@@ -335,6 +340,8 @@ ORDER BY total_received DESC;`,
     },
   ],
   source: {
+    sourceId: 'dingtalk:main',
+    platform: 'dingtalk',
     configured: true,
     dir: '/Users/dev/Library/Application Support/DingTalk/123456_v3',
     version: 'v3',
@@ -351,6 +358,7 @@ ORDER BY total_received DESC;`,
     cursorMs: now - 180_000,
     fingerprint: 'demo-wal-ok',
   },
+  sources: [],
   model: {
     presetId: 'deepseek',
     baseUrl: 'https://api.deepseek.com',
@@ -415,7 +423,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
   const p = (params ?? {}) as Record<string, unknown>;
   switch (method) {
     case 'app.bootstrap':
-      return clone(state) as T;
+      return clone({ ...state, sources: [state.source] }) as T;
     case 'app.copy':
       if (typeof navigator !== 'undefined' && navigator.clipboard) {
         await navigator.clipboard.writeText(String(p.text ?? '')).catch(() => {});
@@ -464,12 +472,30 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     }
     case 'project.delete': {
       const id = String(p.id ?? '');
+      const deleted = state.projects.find((x) => x.id === id);
       state.projects = state.projects.filter((x) => x.id !== id);
       state.bindings = state.bindings.map((b) => ({
         ...b,
         projectIds: b.projectIds.filter((pid) => pid !== id),
         autoProjectIds: (b.autoProjectIds ?? []).filter((pid) => pid !== id),
       }));
+      // 对齐后端 H4：删除项目后撤销非终态任务对已删除目录的引用
+      state.todos = state.todos.map((t) => {
+        if (['done', 'voided', 'ignored'].includes(t.status)) return t;
+        const nextIds = t.projectIds.filter((pid) => pid !== id);
+        const pathRemoved = deleted && t.projectPath === deleted.path;
+        if (nextIds.length === t.projectIds.length && !pathRemoved) return t;
+        const nextPrimary = nextIds
+          .map((pid) => state.projects.find((proj) => proj.id === pid)?.path)
+          .find((path): path is string => Boolean(path));
+        return {
+          ...t,
+          projectIds: nextIds,
+          projectPath: nextPrimary ?? '',
+          status: nextIds.length === 0 && ['pending', 'detecting'].includes(t.status) ? 'stopped' : t.status,
+          updatedAt: Date.now(),
+        };
+      });
       return { ok: true } as T;
     }
     case 'binding.save': {
@@ -484,6 +510,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
             ...old,
             ...input,
             id: input.id,
+            source: input.source?.trim() || old.source || 'dingtalk:main',
             autoProjectIds,
             updatedAt: ts,
           };
@@ -492,6 +519,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       }
       const created: Binding = {
         id: `bind_${ts}`,
+        source: input.source?.trim() || 'dingtalk:main',
         kind: input.kind,
         targetId: input.targetId,
         targetName: input.targetName,
@@ -538,6 +566,8 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         '任务',
       );
       todo.status = 'voided';
+      todo.error = null;
+      todo.completedAt = null;
       todo.updatedAt = Date.now();
       return clone(todo) as T;
     }
@@ -589,6 +619,8 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         '任务',
       );
       todo.status = 'ignored';
+      todo.error = null;
+      todo.completedAt = null;
       todo.updatedAt = Date.now();
       return clone(todo) as T;
     }
@@ -616,6 +648,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       );
       const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
       todo.status = hasProject ? 'pending' : 'stopped';
+      if (todo.intent === 'chitchat') todo.intent = 'general';
       todo.error = null;
       todo.reportMd = null;
       todo.replyDraft = null;
@@ -716,20 +749,38 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     }
     case 'model.save': {
       const input = p as unknown as ModelSaveInput;
+      const sameOrigin = sameApiOrigin(state.model.baseUrl, input.baseUrl);
+      const hasKey = input.clearKey
+        ? false
+        : Boolean(input.apiKey?.trim())
+          ? true
+          : sameOrigin
+            ? state.model.hasKey
+            : false;
       const next: ModelInfo = {
         presetId: input.presetId,
         baseUrl: input.baseUrl,
         model: input.model,
         thinking: input.thinking,
         maxRounds: 24,
-        timeoutSecs: input.timeoutSecs,
-        hasKey: input.clearKey ? false : Boolean(input.apiKey) || state.model.hasKey,
+        timeoutSecs: Math.min(600, Math.max(15, Math.round(input.timeoutSecs || 120))),
+        hasKey,
         requiresKey: !isLoopbackBaseUrl(input.baseUrl),
       };
       state.model = next;
       return clone(next) as T;
     }
     case 'model.probe': {
+      const targetUrl = String(p.baseUrl ?? state.model.baseUrl);
+      const needsKey = !isLoopbackBaseUrl(targetUrl);
+      const ignoreStored = Boolean(p.ignoreStoredKey);
+      const sameOrigin = sameApiOrigin(state.model.baseUrl, targetUrl);
+      const effectiveKey =
+        Boolean(String(p.apiKey ?? '').trim()) || (!ignoreStored && sameOrigin && state.model.hasKey);
+      if (needsKey && !effectiveKey) {
+        const probe: ModelProbe = { ok: false, message: '请先填写 API Key', latencyMs: null };
+        return probe as T;
+      }
       const probe: ModelProbe = { ok: true, message: '连接正常（预览模式）', latencyMs: 142 };
       return probe as T;
     }
@@ -771,6 +822,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
           .map((pid) => state.projects.find((proj) => proj.id === pid)?.name)
           .filter((n): n is string => Boolean(n));
         return {
+          source: c.source || 'dingtalk:main',
           cid: c.cid,
           type: c.type,
           title: c.title,
@@ -790,17 +842,22 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         throw new Error('请先在设置的高级选项中开启「诊断审计」');
       }
       const input = p as unknown as AuditExportInput;
-      const selected = state.conversations.filter((c) => (input.cids ?? []).includes(c.cid));
+      const targetKeys =
+        input.targets && input.targets.length > 0 ? new Set(input.targets.map((t) => `${t.source}::${t.cid}`)) : null;
+      const selected = state.conversations.filter((c) =>
+        targetKeys ? targetKeys.has(`${c.source || 'dingtalk:main'}::${c.cid}`) : (input.cids ?? []).includes(c.cid),
+      );
       const md = `# DingTalkMate 聊天与 AI 审计复盘导出（浏览器预览）\n\n- 选中会话：${selected.length} 个\n- 脱敏：${input.redact ? '已开启' : '未开启'}\n- 精简复盘模式：${input.compact ? '已开启' : '未开启'}\n`;
       if (input.mode === 'copy') {
         void navigator.clipboard?.writeText(md).catch(() => {});
       }
+      const selectedCids = new Set(selected.map((c) => c.cid));
       const res: AuditExportResult = {
         markdown: md,
         suggestedFilename: `dingtalkmate-audit-${input.days || 30}d-preview.md`,
         conversationCount: selected.length,
         messageCount: selected.length * 10,
-        todoCount: state.todos.filter((t) => (input.cids ?? []).includes(t.cid)).length,
+        todoCount: state.todos.filter((t) => selectedCids.has(t.cid)).length,
         triageCount: selected.length * 2,
         detectionRunCount: selected.length,
         savedPath: input.mode === 'copy' ? null : 'preview.md',
@@ -832,6 +889,6 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       return res as T;
     }
     default:
-      return { ok: true } as T;
+      throw new Error(`未知的方法：${String(method)}`);
   }
 }

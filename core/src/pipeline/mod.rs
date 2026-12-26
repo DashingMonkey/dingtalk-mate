@@ -11,10 +11,11 @@ pub mod triage;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::{
-    chat::{ChatMessage, MsgRef, SourceCaps, SourceSession, cursor_meta_key},
+    chat::{ChatMessage, MsgRef, SourceCaps, SourceSession, cursor_floor_meta_key, cursor_meta_key},
     clock::Clock,
     error::Result,
     inference::{HISTORY_WINDOW_MS, ReasoningEngine},
@@ -25,10 +26,14 @@ use crate::{
 
 /// 单次扫描拉取的消息上限（达到上限说明仍有积压，本轮不持久化指纹以便下轮继续补扫）。
 pub const MAX_MESSAGES_PER_SCAN: usize = 1000;
+/// 增量游标短回看重叠窗口（5 秒），捕获乱序延迟落库的消息（由持久化 `settled_messages` 与 `has_msg_ref` 去重）。
+const CURSOR_LOOKBACK_MS: i64 = 5_000;
+/// 游标相对本机挂钟允许的最大超前容差（60 秒），防止异常未来时间戳永久锁死采集。
+const MAX_FUTURE_CURSOR_SKEW_MS: i64 = 60_000;
 /// 静默升级近期任务高清图片缓存的回溯窗口（7 天）、独立节流间隔（60 秒）、
 /// 指纹未变时的低频兜底重试间隔（5 分钟）与单次检查消息上限。
 const IMAGE_UPGRADE_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-const IMAGE_UPGRADE_MIN_INTERVAL_MS: i64 = 60 * 1000;
+pub(crate) const IMAGE_UPGRADE_MIN_INTERVAL_MS: i64 = 60 * 1000;
 const IMAGE_UPGRADE_FALLBACK_INTERVAL_MS: i64 = 5 * 60 * 1000;
 const MAX_IMAGE_UPGRADE_REFS: usize = 200;
 
@@ -47,12 +52,15 @@ pub fn human_takeover_reason(platform_label: &str) -> String {
 }
 
 /// 已处理消息的轻量内存去重环形缓存（按 `MsgRef` 跨数据源隔离），
-/// 同时记录各数据源最近一次静默图片升级扫描的时间与图片缓存指纹，避免高频轮询重复扫描历史分表。
+/// 同时记录各数据源最近一次静默图片升级扫描的时间与图片缓存指纹、以及已检查过前文回补的任务 ID，
+/// 避免高频轮询重复扫描历史分表。
 #[derive(Default)]
 pub struct SettledCache {
     keys: HashSet<MsgRef>,
     order: VecDeque<MsgRef>,
-    image_refresh_state: HashMap<String, (i64, Option<String>)>,
+    backfill_checked: HashSet<String>,
+    backfill_order: VecDeque<String>,
+    image_refresh_state: HashMap<String, (i64, Option<String>, bool)>,
 }
 
 impl SettledCache {
@@ -74,6 +82,28 @@ impl SettledCache {
         }
     }
 
+    pub fn is_backfill_checked(&self, task_id: &str) -> bool {
+        self.backfill_checked.contains(task_id)
+    }
+
+    pub fn mark_backfill_checked(&mut self, task_id: String) {
+        if !self.backfill_checked.insert(task_id.clone()) {
+            return;
+        }
+        self.backfill_order.push_back(task_id);
+        while self.backfill_order.len() > Self::MAX_ENTRIES {
+            if let Some(oldest) = self.backfill_order.pop_front() {
+                self.backfill_checked.remove(&oldest);
+            }
+        }
+    }
+
+    pub(crate) fn has_pending_unready_images(&self, source_id: &str) -> bool {
+        self.image_refresh_state
+            .get(source_id)
+            .is_some_and(|(_, _, had_unready)| *had_unready)
+    }
+
     pub(crate) fn should_run_image_refresh(
         &self,
         source_id: &str,
@@ -84,7 +114,7 @@ impl SettledCache {
         if force {
             return true;
         }
-        let Some((last_ms, last_fp)) = self.image_refresh_state.get(source_id) else {
+        let Some((last_ms, last_fp, _had_unready)) = self.image_refresh_state.get(source_id) else {
             return true;
         };
         if let (Some(cur), Some(prev)) = (cache_fp, last_fp.as_deref()) {
@@ -103,9 +133,10 @@ impl SettledCache {
         source_id: &str,
         now_ms: i64,
         cache_fp: Option<String>,
+        had_unready: bool,
     ) {
         self.image_refresh_state
-            .insert(source_id.to_string(), (now_ms, cache_fp));
+            .insert(source_id.to_string(), (now_ms, cache_fp, had_unready));
     }
 }
 
@@ -140,6 +171,7 @@ pub struct PipelineCtx<'a> {
     pub self_names: &'a [String],
     pub allowed_image_roots: &'a [PathBuf],
     pub force: bool,
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// 单次数据源轮询管线的汇总结果。
@@ -148,6 +180,11 @@ pub struct SourcePollOutcome {
     pub new_count: usize,
     pub has_deferred: bool,
     pub truncated_batch: bool,
+    pub has_unready_images: bool,
+}
+
+pub(super) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 /// 执行单个数据源的一次完整摄取与分诊轮询（所有逻辑均平台无关）。
@@ -159,28 +196,62 @@ pub fn run_source_poll<H: PipelineHost>(
 
     // 1) 撤回消息联动（仅当数据源支持撤回查询时执行）
     new_count += recall::handle_recalled_todos(host, ctx)?;
+    if is_cancelled(ctx.cancel) {
+        return Ok(SourcePollOutcome {
+            new_count,
+            has_deferred: true,
+            truncated_batch: false,
+            has_unready_images: false,
+        });
+    }
 
-    // 2) 计算本轮扫描起始游标（首次启动或停机较久最多回补最近 1 小时）
+    // 2) 计算本轮扫描起始游标（首次启动或停机较久最多回补最近 1 小时；夹取超前时钟防止游标锁死）
     let cursor_key = cursor_meta_key(ctx.source_id);
-    let min_cursor = ctx.clock.now_ms().saturating_sub(HISTORY_WINDOW_MS);
-    let cursor_opt = host.with_store(|store| {
-        Ok(store
+    let floor_key = cursor_floor_meta_key(ctx.source_id);
+    let now_ms = ctx.clock.now_ms();
+    let min_cursor = now_ms.saturating_sub(HISTORY_WINDOW_MS);
+    let max_allowed_cursor = now_ms.saturating_add(MAX_FUTURE_CURSOR_SKEW_MS);
+    let (cursor_opt, cursor_floor) = host.with_store(|store| {
+        let cur = store
             .get_meta(&cursor_key)?
-            .and_then(|s| s.parse::<i64>().ok()))
+            .and_then(|s| s.parse::<i64>().ok());
+        let floor = store
+            .get_meta(&floor_key)?
+            .and_then(|s| s.parse::<i64>().ok());
+        Ok((cur, floor))
     })?;
     let start_cursor = match cursor_opt {
-        Some(cursor) if cursor >= min_cursor => cursor,
+        Some(cursor) if cursor >= min_cursor && cursor <= max_allowed_cursor => cursor,
+        Some(cursor) if cursor > max_allowed_cursor => {
+            host.with_store(|store| store.set_meta(&cursor_key, &now_ms.to_string()))?;
+            now_ms
+        }
         _ => {
             host.with_store(|store| store.set_meta(&cursor_key, &min_cursor.to_string()))?;
             min_cursor
         }
     };
 
-    let (projects, bindings) =
-        host.with_store(|store| Ok((store.list_projects()?, store.list_bindings()?)))?;
-
-    // 3) 拉取增量消息并按 (conv_id, sender_id) + merge_bucket 合批
-    let messages = ctx.session.fetch_since(start_cursor, MAX_MESSAGES_PER_SCAN)?;
+    // 3) 带短回看重叠窗口拉取增量消息（捕获乱序延迟落库的消息），由持久化去重表避免重复处理；
+    //    若回看区间本身已满 1000 条旧消息则跳过回看避免饿死新消息。
+    let lookback_start = if cursor_opt.is_some() {
+        start_cursor
+            .saturating_sub(CURSOR_LOOKBACK_MS)
+            .max(min_cursor)
+    } else {
+        start_cursor
+    };
+    let fetch_cursor = match cursor_floor {
+        Some(floor) => lookback_start.max(floor),
+        None => lookback_start,
+    };
+    let mut messages = ctx.session.fetch_since(fetch_cursor, MAX_MESSAGES_PER_SCAN)?;
+    if fetch_cursor < start_cursor
+        && messages.len() >= MAX_MESSAGES_PER_SCAN
+        && messages.last().map(|m| m.created_at).unwrap_or(0) <= start_cursor
+    {
+        messages = ctx.session.fetch_since(start_cursor, MAX_MESSAGES_PER_SCAN)?;
+    }
     let truncated_batch = messages.len() >= MAX_MESSAGES_PER_SCAN;
 
     let coalesced = coalesce::build_poll_events(host, &messages, start_cursor)?;
@@ -188,11 +259,15 @@ pub fn run_source_poll<H: PipelineHost>(
     let mut max_settled_ms = coalesced.max_settled_ms;
 
     // 3.5) 静默检查近期任务的本地高清缓存（如模糊预览图已下载清晰图），仅刷新路径不触发 AI 重跑
-    new_count += refresh_recent_task_images(host, ctx)?;
+    let (img_upgraded, has_unready_images) = refresh_recent_task_images(host, ctx)?;
+    new_count += img_upgraded;
 
-    // 4) 在互斥锁外读取会话前文并回补旧任务的「我主动发起」前序消息
+    // 4) 在互斥锁外读取会话前文并回补旧任务的「我主动发起」前序消息，完成后标记已检查避免每轮重扫
     if ctx.caps.history_query {
         for (task_id, msg_idx) in coalesced.backfill_candidates {
+            if is_cancelled(ctx.cancel) {
+                break;
+            }
             let message = &messages[msg_idx];
             let prior = ctx
                 .session
@@ -206,28 +281,96 @@ pub fn run_source_poll<H: PipelineHost>(
                 )
                 .unwrap_or_default();
             let preceding = preceding_for_store(ingest::preceding_self_messages(&prior, message));
-            if !preceding.is_empty() {
-                let added =
-                    host.with_store(|store| store.backfill_preceding_messages(&task_id, &preceding))?;
-                new_count += added;
-            }
+            let added = host.with_store_and_settled(|store, settled| {
+                let inserted = if preceding.is_empty() {
+                    0
+                } else {
+                    store.backfill_preceding_messages(&task_id, &preceding)?
+                };
+                settled.mark_backfill_checked(task_id.clone());
+                Ok(inserted)
+            })?;
+            new_count += added;
         }
     }
 
-    // 5) 逐事件执行人工接管 / 轻裁判 / 快速通道 / AI 分诊
+    // 5) 逐事件执行人工接管 / 轻裁判 / 快速通道 / AI 分诊：
+    //    - 维护 deferred_convs，保证同一会话内若前序批次处于静默期延迟，后续 Mine/Batch 一并延后，严守因果序；
+    //    - 计算剩余事件最小时间戳 suffix_min_ts，无延迟前缀按安全水位增量推进游标。
+    let events = coalesced.events;
+    let n_events = events.len();
+    let mut suffix_min_ts = vec![i64::MAX; n_events + 1];
+    for i in (0..n_events).rev() {
+        let ev_first = match &events[i] {
+            coalesce::PollEvent::Mine(m) => m.created_at,
+            coalesce::PollEvent::Batch(b) => b.first_time,
+        };
+        suffix_min_ts[i] = ev_first.min(suffix_min_ts[i + 1]);
+    }
+
     let mut earliest_deferred_ms: Option<i64> = None;
-    for event in coalesced.events {
+    let mut deferred_convs: HashSet<String> = HashSet::new();
+    for (idx, event) in events.into_iter().enumerate() {
+        if is_cancelled(ctx.cancel) {
+            let rem_min = suffix_min_ts[idx];
+            if rem_min < i64::MAX {
+                earliest_deferred_ms = Some(match earliest_deferred_ms {
+                    Some(prev) => prev.min(rem_min),
+                    None => rem_min,
+                });
+            }
+            break;
+        }
         match event {
             coalesce::PollEvent::Mine(message) => {
+                if deferred_convs.contains(message.conv_id()) {
+                    earliest_deferred_ms = Some(match earliest_deferred_ms {
+                        Some(prev) => prev.min(message.created_at),
+                        None => message.created_at,
+                    });
+                    continue;
+                }
+                let cid = message.conv_id().to_string();
                 let created_at = message.created_at;
-                new_count += mine::handle_mine_event(host, ctx, message)?;
-                max_settled_ms = max_settled_ms.max(created_at);
+                match mine::handle_mine_event(host, ctx, message)? {
+                    mine::MineEventOutcome::Deferred {
+                        created_at: def_time,
+                    } => {
+                        deferred_convs.insert(cid);
+                        earliest_deferred_ms = Some(match earliest_deferred_ms {
+                            Some(prev) => prev.min(def_time),
+                            None => def_time,
+                        });
+                    }
+                    mine::MineEventOutcome::Settled { changed } => {
+                        new_count += changed;
+                        max_settled_ms = max_settled_ms.max(created_at);
+                        if earliest_deferred_ms.is_none() {
+                            let safe_prefix = created_at.min(suffix_min_ts[idx + 1]);
+                            advance_cursor_if_needed(
+                                host,
+                                ctx,
+                                &cursor_key,
+                                start_cursor,
+                                safe_prefix,
+                            )?;
+                        }
+                    }
+                }
             }
             coalesce::PollEvent::Batch(batch) => {
-                let outcome =
-                    triage::handle_batch_event(host, ctx, &projects, &bindings, batch)?;
+                if deferred_convs.contains(&batch.cid) {
+                    earliest_deferred_ms = Some(match earliest_deferred_ms {
+                        Some(prev) => prev.min(batch.first_time),
+                        None => batch.first_time,
+                    });
+                    continue;
+                }
+                let cid = batch.cid.clone();
+                let outcome = triage::handle_batch_event(host, ctx, batch)?;
                 match outcome {
                     triage::BatchEventOutcome::Deferred { first_time } => {
+                        deferred_convs.insert(cid);
                         earliest_deferred_ms = Some(match earliest_deferred_ms {
                             Some(prev) => prev.min(first_time),
                             None => first_time,
@@ -238,67 +381,104 @@ pub fn run_source_poll<H: PipelineHost>(
                             new_count += 1;
                         }
                         max_settled_ms = max_settled_ms.max(last_time);
+                        if earliest_deferred_ms.is_none() {
+                            let safe_prefix = last_time.min(suffix_min_ts[idx + 1]);
+                            advance_cursor_if_needed(
+                                host,
+                                ctx,
+                                &cursor_key,
+                                start_cursor,
+                                safe_prefix,
+                            )?;
+                        }
                     }
                 }
             }
         }
     }
 
-    // 6) 推进本数据源游标（存在静默期延迟批次时只推进到最早延迟批次起点）
+    // 6) 推进本数据源游标（存在静默期延迟批次时只推进到最早延迟批次起点；始终夹取在挂钟合理范围内，并破除同毫秒满载活锁）
     let has_deferred = earliest_deferred_ms.is_some();
-    host.with_store(|store| {
-        let current_cursor = store
-            .get_meta(&cursor_key)?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(start_cursor);
-        let target_cursor = match earliest_deferred_ms {
-            Some(deferred_ms) => deferred_ms,
-            None => max_settled_ms,
-        };
-        if target_cursor > current_cursor {
-            store.set_meta(&cursor_key, &target_cursor.to_string())?;
-        }
-        Ok(())
-    })?;
+    let mut target_cursor = match earliest_deferred_ms {
+        Some(deferred_ms) => deferred_ms,
+        None => max_settled_ms,
+    };
+    if truncated_batch
+        && earliest_deferred_ms.is_none()
+        && target_cursor <= start_cursor
+        && messages.last().map(|m| m.created_at).unwrap_or(0) <= start_cursor
+    {
+        target_cursor = start_cursor.saturating_add(1);
+    }
+    advance_cursor_if_needed(host, ctx, &cursor_key, start_cursor, target_cursor)?;
 
     Ok(SourcePollOutcome {
         new_count,
         has_deferred,
         truncated_batch,
+        has_unready_images,
+    })
+}
+
+fn advance_cursor_if_needed<H: PipelineHost>(
+    host: &H,
+    ctx: &PipelineCtx<'_>,
+    cursor_key: &str,
+    start_cursor: i64,
+    target_cursor: i64,
+) -> Result<()> {
+    if target_cursor == i64::MAX {
+        return Ok(());
+    }
+    let clamped_target = target_cursor.min(
+        ctx.clock
+            .now_ms()
+            .saturating_add(MAX_FUTURE_CURSOR_SKEW_MS),
+    );
+    host.with_store(|store| {
+        let current_cursor = store
+            .get_meta(cursor_key)?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(start_cursor);
+        if clamped_target > current_cursor {
+            store.set_meta(cursor_key, &clamped_target.to_string())?;
+        }
+        Ok(())
     })
 }
 
 /// 静默检查近期任务的消息是否已有更高清（或延迟落盘）的本地图片缓存；
 /// 具备缓存指纹跳过 + 独立节流，且所有磁盘 `fs::metadata` 预检均在锁外完成；
 /// 仅静默更新展示路径，不将任务改回 `pending`，确保不会产生额外 AI Token 消耗。
+/// 返回 `(升级条目数, 是否仍有未落盘/0 字节图片待重试)`。
 fn refresh_recent_task_images<H: PipelineHost>(
     host: &H,
     ctx: &PipelineCtx<'_>,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     if !ctx.caps.images {
-        return Ok(0);
+        return Ok((0, false));
     }
     let now_ms = ctx.clock.now_ms();
     let cache_fp = ctx.session.image_cache_fingerprint();
     let since_ms = now_ms.saturating_sub(IMAGE_UPGRADE_WINDOW_MS);
 
-    let candidates = host.with_store_and_settled(|store, settled| {
+    let (candidates, pending_unready) = host.with_store_and_settled(|store, settled| {
         if !settled.should_run_image_refresh(ctx.source_id, now_ms, cache_fp.as_deref(), ctx.force)
         {
-            return Ok(None);
+            return Ok((None, settled.has_pending_unready_images(ctx.source_id)));
         }
         let list =
             store.list_recent_image_candidates(ctx.source_id, since_ms, MAX_IMAGE_UPGRADE_REFS)?;
         if list.is_empty() {
-            settled.record_image_refresh(ctx.source_id, now_ms, cache_fp.clone());
+            settled.record_image_refresh(ctx.source_id, now_ms, cache_fp.clone(), false);
         }
-        Ok(Some(list))
+        Ok((Some(list), false))
     })?;
     let Some(candidates) = candidates else {
-        return Ok(0);
+        return Ok((0, pending_unready));
     };
     if candidates.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
 
     let query_candidates: Vec<(MsgRef, Vec<String>)> = candidates
@@ -310,10 +490,10 @@ fn refresh_recent_task_images<H: PipelineHost>(
     if latest_batch.images.is_empty() {
         let fp_to_record = if has_unready { None } else { cache_fp };
         host.with_store_and_settled(|_, settled| {
-            settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record);
+            settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record, has_unready);
             Ok(())
         })?;
-        return Ok(0);
+        return Ok((0, has_unready));
     }
 
     let mut updates: Vec<(MsgRef, Vec<String>)> = Vec::new();
@@ -337,10 +517,10 @@ fn refresh_recent_task_images<H: PipelineHost>(
     if updates.is_empty() {
         let fp_to_record = if has_unready { None } else { cache_fp };
         host.with_store_and_settled(|_, settled| {
-            settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record);
+            settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record, has_unready);
             Ok(())
         })?;
-        return Ok(0);
+        return Ok((0, has_unready));
     }
 
     // 在互斥锁外批量统计所有新旧图片路径（含父表路径）的文件字节数
@@ -365,15 +545,18 @@ fn refresh_recent_task_images<H: PipelineHost>(
 
     // 若存在缓存表有记录但磁盘尚未落盘/0 字节的候选，不固化 cache_fp，确保后续在 60s 节流后自动重试
     let fp_to_record = if has_unready { None } else { cache_fp };
-    host.with_store_and_settled(|store, settled| {
+    let changed = host.with_store_and_settled(|store, settled| {
         let changed = if updates.is_empty() {
             0
         } else {
-            store.sync_message_images_batch(&updates, &sizes, false)?
+            store
+                .sync_message_images_batch(&updates, &sizes, false)?
+                .changed
         };
-        settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record);
+        settled.record_image_refresh(ctx.source_id, now_ms, fp_to_record, has_unready);
         Ok(changed)
-    })
+    })?;
+    Ok((changed, has_unready))
 }
 
 /// 把「我主动发起」的上下文消息转换为待写入时间线的结构。
@@ -522,7 +705,7 @@ mod tests {
 
         // 首次必须放行
         assert!(cache.should_run_image_refresh(sid, t0, Some("fp1"), false));
-        cache.record_image_refresh(sid, t0, Some("fp1".into()));
+        cache.record_image_refresh(sid, t0, Some("fp1".into()), false);
 
         // 指纹未变且未到 5 分钟兜底：跳过
         assert!(!cache.should_run_image_refresh(sid, t0 + 30_000, Some("fp1"), false));
@@ -540,7 +723,8 @@ mod tests {
         ));
 
         // 存在 DB 已入库但文件未落盘时，不固化 cache_fp（记为 None），60s 后即使指纹不变也能重试
-        cache.record_image_refresh(sid, t0 + 10_000, None);
+        cache.record_image_refresh(sid, t0 + 10_000, None, true);
+        assert!(cache.has_pending_unready_images(sid));
         assert!(!cache.should_run_image_refresh(sid, t0 + 40_000, Some("fp2"), false));
         assert!(cache.should_run_image_refresh(
             sid,

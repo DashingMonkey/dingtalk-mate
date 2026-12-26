@@ -33,8 +33,15 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn canonicalize_roots(allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    allowed_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .collect()
+}
+
 /// 安全读取本地图片并编码为 `data:<mime>;base64,...`（供前端时间线展示）。
-/// 强制执行 Fail-Closed 目录白名单、单图体积上限与文件头魔数嗅探。
+/// 强制执行 Fail-Closed 目录白名单（自动规范化根目录）、单图体积上限与文件头魔数嗅探。
 pub(crate) fn read_local_image_data_url(
     path: &str,
     allowed_roots: &[PathBuf],
@@ -43,21 +50,22 @@ pub(crate) fn read_local_image_data_url(
     if trimmed.is_empty() {
         return Err("图片路径为空");
     }
-    if allowed_roots.is_empty() {
+    let canon_roots = canonicalize_roots(allowed_roots);
+    if canon_roots.is_empty() {
         return Err("未解析到允许读取图片的本地目录");
     }
     let canon = fs::canonicalize(trimmed).map_err(|_| "本地图片缓存已失效或不存在")?;
-    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+    if !canon_roots.iter().any(|r| canon.starts_with(r)) {
         return Err("图片路径超出允许的数据源目录边界");
     }
-    let meta = fs::metadata(&canon).map_err(|_| "无法读取图片文件元信息")?;
+    let file = fs::File::open(&canon).map_err(|_| "无法打开本地图片文件")?;
+    let meta = file.metadata().map_err(|_| "无法读取图片文件元信息")?;
     if !meta.is_file() || meta.len() == 0 {
         return Err("图片文件无效或为空");
     }
     if meta.len() > MAX_IMAGE_FILE_BYTES {
         return Err("图片超过 8 MB 预览限制");
     }
-    let file = fs::File::open(&canon).map_err(|_| "无法打开本地图片文件")?;
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_IMAGE_FILE_BYTES) as usize);
     file.take(MAX_IMAGE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -73,11 +81,20 @@ pub(crate) fn read_local_image_data_url(
     Ok((format!("data:{mime};base64,{encoded}"), mime, bytes.len() as u64))
 }
 
-/// 读取本地图片并编码为 OpenAI 兼容的 `image_url` data URL（base64），
-/// 若提供了 `allowed_roots` 则强制做 Fail-Closed 目录白名单二次校验，并用 `.take(MAX+1)` 防止读取期间文件膨胀。
+/// 跨轮次共享的多模态图片预算（用于初始提问 + 多轮 steer 追问共用 6 张 / 16 MiB 上限）。
+#[derive(Default)]
+pub(crate) struct ImageBudget {
+    pub images_added: usize,
+    pub used_bytes: u64,
+    pub seen: HashSet<String>,
+}
+
+/// 读取本地图片并编码为 OpenAI 兼容的 `image_url` data URL（base64）。
+/// 强制执行 Fail-Closed 目录白名单（`allowed_roots` 为空直接拒绝，并在校验前规范化各根目录），
+/// 打开句柄后通过 `file.metadata()` 避免二次路径探测 TOCTOU，并用 `.take(MAX+1)` 防止读取期间文件膨胀。
 pub(crate) fn image_content_part(
     path: &str,
-    allowed_roots: Option<&[PathBuf]>,
+    allowed_roots: &[PathBuf],
     used_bytes: &mut u64,
     seen: &mut HashSet<String>,
 ) -> Option<Value> {
@@ -85,24 +102,26 @@ pub(crate) fn image_content_part(
     if trimmed.is_empty() {
         return None;
     }
+    let canon_roots = canonicalize_roots(allowed_roots);
+    if canon_roots.is_empty() {
+        return None;
+    }
     let canon = fs::canonicalize(trimmed).ok()?;
-    if let Some(roots) = allowed_roots {
-        if roots.is_empty() || !roots.iter().any(|r| canon.starts_with(r)) {
-            return None;
-        }
+    if !canon_roots.iter().any(|r| canon.starts_with(r)) {
+        return None;
     }
     let canon_key = canon.to_string_lossy().to_string();
     if !seen.insert(canon_key) {
         return None;
     }
-    let meta = fs::metadata(&canon).ok()?;
+    let file = fs::File::open(&canon).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
         return None;
     }
     if used_bytes.saturating_add(meta.len()) > MAX_IMAGE_TOTAL_BYTES {
         return None;
     }
-    let file = fs::File::open(&canon).ok()?;
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_IMAGE_FILE_BYTES) as usize);
     file.take(MAX_IMAGE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -122,32 +141,36 @@ pub(crate) fn image_content_part(
     }))
 }
 
-/// 构造兼容 OpenAI Chat Completions 的 user content：
+/// 构造兼容 OpenAI Chat Completions 的 user content（共享整次推理的图片数量与字节预算）：
 /// 无图片时保持纯字符串（兼容全部厂商），有图片时使用 text + image_url 分片。
-pub(crate) fn build_multimodal_content(
+pub(crate) fn build_multimodal_content_with_budget(
     text: String,
     labeled_images: &[(String, String)],
-    allowed_roots: Option<&[PathBuf]>,
+    allowed_roots: &[PathBuf],
+    budget: &mut ImageBudget,
 ) -> Value {
-    let mut used_bytes = 0u64;
-    let mut seen = HashSet::new();
-    let mut images_added = 0usize;
+    let mut added_here = 0usize;
     let mut parts: Vec<Value> = vec![json!({ "type": "text", "text": text })];
     for (label, path) in labeled_images {
-        if images_added >= MAX_IMAGES_PER_REQUEST {
+        if budget.images_added >= MAX_IMAGES_PER_REQUEST {
             break;
         }
-        let Some(image_part) = image_content_part(path, allowed_roots, &mut used_bytes, &mut seen)
-        else {
+        let Some(image_part) = image_content_part(
+            path,
+            allowed_roots,
+            &mut budget.used_bytes,
+            &mut budget.seen,
+        ) else {
             continue;
         };
         if !label.trim().is_empty() {
             parts.push(json!({ "type": "text", "text": label }));
         }
         parts.push(image_part);
-        images_added += 1;
+        budget.images_added += 1;
+        added_here += 1;
     }
-    if images_added == 0 {
+    if added_here == 0 {
         match parts.into_iter().next() {
             Some(v) => Value::String(
                 v.get("text")
@@ -160,6 +183,16 @@ pub(crate) fn build_multimodal_content(
     } else {
         Value::Array(parts)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn build_multimodal_content(
+    text: String,
+    labeled_images: &[(String, String)],
+    allowed_roots: &[PathBuf],
+) -> Value {
+    let mut budget = ImageBudget::default();
+    build_multimodal_content_with_budget(text, labeled_images, allowed_roots, &mut budget)
 }
 
 pub(crate) fn content_with_image_parts(text: String, parts: &[Value]) -> Value {
@@ -354,7 +387,11 @@ mod tests {
             "【附图】张三 发送的图片：".to_string(),
             png.to_string_lossy().to_string(),
         )];
-        let content = build_multimodal_content("看看这个截图".into(), &entries, None);
+        let content = build_multimodal_content(
+            "看看这个截图".into(),
+            &entries,
+            &[dir.path().to_path_buf()],
+        );
         let Value::Array(parts) = content else {
             panic!("有图片时应输出 content 数组");
         };
@@ -378,7 +415,7 @@ mod tests {
                 "【附图】".into(),
                 "D:/not-exists/definitely-missing.png".into(),
             )],
-            None,
+            &[],
         );
         assert_eq!(content, Value::String("纯文本".into()));
     }
@@ -416,22 +453,21 @@ mod tests {
 
         let mut used = 0u64;
         let mut seen = HashSet::new();
-        assert!(
-            image_content_part(ok_img.to_str().unwrap(), Some(&[]), &mut used, &mut seen).is_none()
-        );
+        assert!(image_content_part(ok_img.to_str().unwrap(), &[], &mut used, &mut seen).is_none());
         assert!(
             image_content_part(
                 ext_img.to_str().unwrap(),
-                Some(std::slice::from_ref(&root)),
+                std::slice::from_ref(&root),
                 &mut used,
                 &mut seen
             )
             .is_none()
         );
+        // 传入未规范化的 allowed.path() 也应自动规范化并匹配成功
         assert!(
             image_content_part(
                 ok_img.to_str().unwrap(),
-                Some(std::slice::from_ref(&root)),
+                &[allowed.path().to_path_buf()],
                 &mut used,
                 &mut seen
             )

@@ -10,16 +10,36 @@ use crate::{
     model::{Project, Todo, ToolTraceEntry},
 };
 
+fn parse_fence_toggle(trimmed: &str) -> Option<&'static str> {
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        // 排除单行内联代码块（如 ```sql SELECT 1```），避免破坏跨行围栏状态
+        if !rest.contains("```") {
+            return Some("```");
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~~~") {
+        if !rest.contains("~~~") {
+            return Some("~~~");
+        }
+    }
+    None
+}
+
 fn extract_code_block(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(start) = trimmed.find("```") {
-        let rest = &trimmed[start + 3..];
-        let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
-        if let Some(end) = after_lang.find("```") {
-            let code = after_lang[..end].trim();
+    for fence in ["```", "~~~"] {
+        if let Some(start) = trimmed.find(fence) {
+            let rest = &trimmed[start + fence.len()..];
+            let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+            let body = if let Some(end) = after_lang.find(fence) {
+                &after_lang[..end]
+            } else {
+                // 兼容被长度截断的未闭合围栏代码块
+                after_lang
+            };
+            let code = body.trim();
             if !code.is_empty() {
                 return Some(code.to_string());
             }
@@ -72,14 +92,7 @@ pub fn parse_output_for_intent(
 
     for line in raw.lines() {
         let trimmed = line.trim();
-        let fence_marker = if trimmed.starts_with("```") {
-            Some("```")
-        } else if trimmed.starts_with("~~~") {
-            Some("~~~")
-        } else {
-            None
-        };
-        if let Some(marker) = fence_marker {
+        if let Some(marker) = parse_fence_toggle(trimmed) {
             if let Some(open) = in_fence {
                 if open == marker {
                     in_fence = None;
@@ -101,6 +114,9 @@ pub fn parse_output_for_intent(
             {
                 section = "report";
                 continue;
+            } else if section != "report" {
+                // 在 SQL/建议回复 之后出现其他二级标题（如 ## 风险提示/## 补充说明）时归回报告正文，防止污染 SQL 或回复草稿
+                section = "report";
             }
         }
         match section {
@@ -136,14 +152,38 @@ pub fn parse_output_for_intent(
 }
 
 pub(crate) fn has_reply_section_heading(raw: &str) -> bool {
-    raw.lines().any(|line| {
+    let mut in_fence: Option<&str> = None;
+    let mut in_reply = false;
+    let mut has_reply_body = false;
+    for line in raw.lines() {
         let trimmed = line.trim();
-        if !trimmed.starts_with("## ") {
-            return false;
+        if let Some(marker) = parse_fence_toggle(trimmed) {
+            if let Some(open) = in_fence {
+                if open == marker {
+                    in_fence = None;
+                }
+            } else {
+                in_fence = Some(marker);
+            }
+            if in_reply {
+                has_reply_body = true;
+            }
+            continue;
         }
-        let heading = trimmed.trim_start_matches('#').trim();
-        heading.contains("建议回复") || heading.contains("回复草稿")
-    })
+        if in_fence.is_none() && trimmed.starts_with("## ") {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if heading.contains("建议回复") || heading.contains("回复草稿") {
+                in_reply = true;
+            } else if in_reply {
+                break;
+            }
+            continue;
+        }
+        if in_reply && !trimmed.is_empty() {
+            has_reply_body = true;
+        }
+    }
+    in_reply && has_reply_body
 }
 
 fn intent_instructions(intent: &str) -> &'static str {
@@ -196,7 +236,7 @@ pub fn build_system_prompt_for_platform(
         format!("\n\n【本会话专属说明（请优先遵守）】\n{custom}")
     };
     let proj_desc = if projects.is_empty() {
-        format!("- 默认项目：{}", todo.project_path)
+        "- （无已授权本地项目目录）".to_string()
     } else {
         projects
             .iter()
@@ -314,11 +354,14 @@ pub fn build_user_prompt(todo: &Todo) -> String {
     )
 }
 
+const PINNED_STEER_SECTION_HEADER: &str = "【较早轮次收到的追问/路由通知（已保留）】";
+
 fn value_context_cost(value: &Value) -> usize {
     match value {
         Value::String(s) => {
             if s.starts_with("data:image/") {
-                2_000
+                // 按图片 base64 体积折算更高上下文开销，避免多张大图突破 HTTP 413 却迟迟不触发压缩
+                2_000usize.saturating_add((s.len() / 256).min(14_000))
             } else {
                 s.chars().count()
             }
@@ -334,28 +377,38 @@ fn message_context_cost(message: &Value) -> usize {
 }
 
 pub(crate) fn is_context_notice(message: &Value) -> bool {
-    message.get("role").and_then(|v| v.as_str()) == Some("user")
-        && message
-            .get("content")
+    if message.get("role").and_then(|v| v.as_str()) != Some("user") {
+        return false;
+    }
+    match message.get("content") {
+        Some(Value::String(s)) => s.starts_with("【上下文压缩】"),
+        Some(Value::Array(parts)) => parts
+            .first()
+            .and_then(|p| p.get("text"))
             .and_then(|v| v.as_str())
             .map(|s| s.starts_with("【上下文压缩】"))
-            .unwrap_or(false)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn text_contains_pinned_marker(s: &str) -> bool {
+    s.contains("【分析期间收到对方最新追问")
+        || s.contains("【路由升级通知】")
+        || s.contains(PINNED_STEER_SECTION_HEADER)
 }
 
 fn is_pinned_steer_or_routing(message: &Value) -> bool {
     if message.get("role").and_then(|v| v.as_str()) != Some("user") {
         return false;
     }
-    let matches_marker = |s: &str| {
-        s.starts_with("【分析期间收到对方最新追问") || s.starts_with("【路由升级通知】")
-    };
     match message.get("content") {
-        Some(Value::String(s)) => matches_marker(s),
+        Some(Value::String(s)) => text_contains_pinned_marker(s),
         Some(Value::Array(parts)) => parts.iter().any(|p| {
             p.get("type").and_then(|v| v.as_str()) == Some("text")
                 && p.get("text")
                     .and_then(|v| v.as_str())
-                    .map(matches_marker)
+                    .map(text_contains_pinned_marker)
                     .unwrap_or(false)
         }),
         _ => false,
@@ -365,23 +418,68 @@ fn is_pinned_steer_or_routing(message: &Value) -> bool {
 fn extract_user_message_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| {
-                if p.get("type").and_then(|v| v.as_str()) == Some("text") {
-                    p.get("text").and_then(|v| v.as_str())
-                } else {
-                    None
+        Some(Value::Array(parts)) => {
+            let mut texts: Vec<String> = Vec::new();
+            let mut image_count = 0usize;
+            for p in parts {
+                match p.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {
+                        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                            texts.push(t.to_string());
+                        }
+                    }
+                    Some("image_url") => image_count += 1,
+                    _ => {}
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+            }
+            if image_count > 0 {
+                texts.push(format!(
+                    "（注：该条追问附带的 {image_count} 张截图/图片在上下文压缩时已省略）"
+                ));
+            }
+            texts.join("\n")
+        }
         _ => String::new(),
     }
 }
 
+/// 从即将被替换掉的旧 `【上下文压缩】` 通知中结转已保留的追问/路由通知以及后续合并进来的追问，
+/// 彻底防止第 2 次及以上上下文压缩把早期关键追问永久删光。
+fn extract_carried_steers_from_notice(message: &Value, out: &mut Vec<String>) {
+    let raw = extract_user_message_text(message);
+    let mut push_unique = |snippet: &str| {
+        let trimmed = snippet.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(truncate_chars(trimmed, 800));
+        }
+    };
+    if let Some((_, after_header)) = raw.split_once(PINNED_STEER_SECTION_HEADER) {
+        for part in after_header.split("\n---\n") {
+            let cleaned = part
+                .split("\n\n【收尾提醒】")
+                .next()
+                .unwrap_or(part)
+                .trim();
+            if !cleaned.is_empty() {
+                push_unique(cleaned);
+            }
+        }
+        return;
+    }
+    // 若该上下文通知不含旧保留区，但通过 push_user_message 合并进了新追问/路由通知，也一并结转
+    for block in raw.split("\n\n") {
+        let trimmed = block.trim();
+        if trimmed.starts_with("【分析期间收到对方最新追问")
+            || trimmed.starts_with("【路由升级通知】")
+        {
+            push_unique(trimmed);
+        }
+    }
+}
+
 pub(crate) fn push_user_message(messages: &mut Vec<Value>, msg: Value) {
-    if messages.len() > 2
+    // 包含 messages.len() == 2 的第 0 轮场景，避免出现 [system, user, user] 触发严格 Chat API 400
+    if messages.len() >= 2
         && messages
             .last()
             .and_then(|m| m.get("role"))
@@ -429,18 +527,38 @@ pub(crate) fn prune_context(messages: &mut Vec<Value>, budget: usize) -> bool {
     let target_budget = (budget * 55 / 100).max(1);
     let system = messages[0].clone();
     let initial_user = messages[1].clone();
-    let rest: Vec<Value> = messages
-        .drain(2..)
-        .filter(|m| {
-            !is_context_notice(m)
-                && !(m.get("role").and_then(|v| v.as_str()) == Some("assistant")
-                    && m.get("content").and_then(|v| v.as_str())
-                        == Some("已收到问题，正在结合代码库检索分析。")
-                    && m.get("tool_calls").is_none())
-        })
-        .collect();
+    let mut carried_steers: Vec<String> = Vec::new();
+    let mut rest: Vec<Value> = Vec::new();
+    for m in messages.drain(2..) {
+        if is_context_notice(&m) {
+            extract_carried_steers_from_notice(&m, &mut carried_steers);
+            continue;
+        }
+        if m.get("role").and_then(|v| v.as_str()) == Some("assistant")
+            && m.get("content").and_then(|v| v.as_str())
+                == Some("已收到问题，正在结合代码库检索分析。")
+            && m.get("tool_calls").is_none()
+        {
+            continue;
+        }
+        rest.push(m);
+    }
     if rest.is_empty() {
         *messages = vec![system, initial_user];
+        if !carried_steers.is_empty() {
+            let notice = format!(
+                "【上下文压缩】为控制上下文长度，已批量省略较早的工具调用与结果，仅保留最近记录；请基于已有线索继续检索或收敛输出最终结论。\n\n{PINNED_STEER_SECTION_HEADER}\n{}",
+                carried_steers.join("\n---\n")
+            );
+            messages.push(json!({
+                "role": "assistant",
+                "content": "已收到问题，正在结合代码库检索分析。"
+            }));
+            messages.push(json!({
+                "role": "user",
+                "content": notice
+            }));
+        }
         return false;
     }
 
@@ -467,28 +585,36 @@ pub(crate) fn prune_context(messages: &mut Vec<Value>, budget: usize) -> bool {
         keep_count += 1;
     }
     let dropped_count = total_groups.saturating_sub(keep_count);
-    let mut dropped_steers: Vec<String> = Vec::new();
+    let mut dropped_steers = carried_steers;
     for group in groups.iter().take(dropped_count) {
         for m in group {
             if is_pinned_steer_or_routing(m) {
                 let txt = extract_user_message_text(m);
                 let trimmed = txt.trim();
                 if !trimmed.is_empty() {
-                    dropped_steers.push(truncate_chars(trimmed, 600));
+                    let item = truncate_chars(trimmed, 800);
+                    if !dropped_steers.iter().any(|existing| existing == &item) {
+                        dropped_steers.push(item);
+                    }
                 }
             }
         }
+    }
+    // 限制历史结转追问总条数，优先保留最新的 8 条
+    if dropped_steers.len() > 8 {
+        let skip = dropped_steers.len() - 8;
+        dropped_steers.drain(0..skip);
     }
 
     let mut rebuilt = Vec::with_capacity(keep_count * 2 + 4);
     rebuilt.push(system);
     rebuilt.push(initial_user);
-    if dropped_count > 0 {
+    if dropped_count > 0 || !dropped_steers.is_empty() {
         let mut notice = String::from(
             "【上下文压缩】为控制上下文长度，已批量省略较早的工具调用与结果，仅保留最近记录；请基于已有线索继续检索或收敛输出最终结论。",
         );
         if !dropped_steers.is_empty() {
-            notice.push_str("\n\n【较早轮次收到的追问/路由通知（已保留）】\n");
+            notice.push_str(&format!("\n\n{PINNED_STEER_SECTION_HEADER}\n"));
             notice.push_str(&dropped_steers.join("\n---\n"));
         }
         rebuilt.push(json!({
@@ -669,7 +795,7 @@ mod tests {
                     content: "关键追问：仅在生产环境 2.4 分支复现".into(),
                     images: vec![],
                 }],
-                None,
+                &[],
             ),
             json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c2" }] }),
             json!({ "role": "tool", "tool_call_id": "c2", "content": "y".repeat(400) }),
@@ -743,5 +869,58 @@ mod tests {
         assert!(last_text.contains("最新追问 B"));
         let full_dump = serde_json::to_string(&messages).unwrap();
         assert!(full_dump.contains("早期补充线索 A"));
+    }
+
+    #[test]
+    fn second_compaction_preserves_pinned_steers_and_round0_push_merges() {
+        // M4.3: 第 0 轮（messages.len() == 2）收到追问时应合并到首条 user 消息，不产生连续两条 user
+        let mut round0 = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "首条提问" }),
+        ];
+        push_user_message(
+            &mut round0,
+            json!({ "role": "user", "content": "第0轮追问补充" }),
+        );
+        assert_eq!(round0.len(), 2, "第 0 轮追问必须与首条 user 合并，避免连续 user 触发 400");
+        assert!(round0[1]["content"].as_str().unwrap().contains("第0轮追问补充"));
+
+        // H21: 第 2 次上下文压缩必须完整结转第 1 次压缩保留下来的追问（含多模态图片占位提示）
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "初始提问" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c1" }] }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "A".repeat(400) }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "【分析期间收到对方最新追问/补充】关键线索一：报错带截图" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                ]
+            }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c2" }] }),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": "B".repeat(400) }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c3" }] }),
+            json!({ "role": "tool", "tool_call_id": "c3", "content": "C".repeat(400) }),
+        ];
+        assert!(prune_context(&mut msgs, 900));
+        let dump1 = serde_json::to_string(&msgs).unwrap();
+        assert!(dump1.contains("关键线索一：报错带截图"));
+        assert!(
+            dump1.contains("附带的 1 张截图/图片"),
+            "多模态追问被压缩时应留下附图占位提示：{dump1}"
+        );
+
+        // 继续追加多轮工具调用并触发第 2 次压缩
+        for i in 4..8 {
+            msgs.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": format!("c{i}") }] }));
+            msgs.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "D".repeat(400) }));
+        }
+        assert!(prune_context(&mut msgs, 900));
+        let dump2 = serde_json::to_string(&msgs).unwrap();
+        assert!(
+            dump2.contains("关键线索一：报错带截图"),
+            "H21：第 2 次上下文压缩绝不能把第 1 次结转的固定追问丢弃：{dump2}"
+        );
     }
 }

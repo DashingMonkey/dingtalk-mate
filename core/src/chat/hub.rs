@@ -15,6 +15,11 @@ pub fn cursor_meta_key(source_id: &str) -> String {
     format!("cursor_ms:{source_id}")
 }
 
+/// 手动重置游标时记录的下界（防止 5s 回看重叠窗口捞回显式重置之前的旧消息）。
+pub fn cursor_floor_meta_key(source_id: &str) -> String {
+    format!("cursor_floor_ms:{source_id}")
+}
+
 pub fn fingerprint_meta_key(source_id: &str) -> String {
     format!("source_fingerprint:{source_id}")
 }

@@ -268,10 +268,16 @@ export function ScrollArea({
     if (!viewport) return;
 
     if (!enableY && !enableX && !topShadow) {
+      if (rafRef.current !== 0) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+      }
       if (scrollTimerRef.current !== 0) {
         window.clearTimeout(scrollTimerRef.current);
         scrollTimerRef.current = 0;
       }
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
       if (rootRef.current) {
         delete rootRef.current.dataset.scrolling;
       }
@@ -291,12 +297,11 @@ export function ScrollArea({
       if (!resizeObserver) return;
       const nextChildren = new Set<Element>();
       const childrenList = viewport.children;
-      // 仅对直接子元素数量可控的容器订阅子元素尺寸变化，避免数千行扁平树列表产生过多 RO 目标；
-      // 大列表增删行由下方 MutationObserver 捕获。
-      if (childrenList.length <= MAX_OBSERVED_DIRECT_CHILDREN) {
-        for (let i = 0; i < childrenList.length; i++) {
-          nextChildren.add(childrenList[i]);
-        }
+      // 最多订阅前 MAX_OBSERVED_DIRECT_CHILDREN 个直接子元素（超出时保留前 64 个而非完全放弃），
+      // 并配合下方 MutationObserver 与图片 load 捕获事件覆盖大列表尺寸变化。
+      const limit = Math.min(childrenList.length, MAX_OBSERVED_DIRECT_CHILDREN);
+      for (let i = 0; i < limit; i++) {
+        nextChildren.add(childrenList[i]);
       }
       for (const prev of observedChildren) {
         if (!nextChildren.has(prev)) {
@@ -316,6 +321,9 @@ export function ScrollArea({
       resizeObserver.observe(viewport);
       syncObservedChildren();
     }
+
+    const onMediaLoad = () => scheduleSync();
+    viewport.addEventListener('load', onMediaLoad, true);
 
     const mutationObserver =
       typeof MutationObserver === 'function'
@@ -341,6 +349,7 @@ export function ScrollArea({
     syncNow();
 
     return () => {
+      viewport.removeEventListener('load', onMediaLoad, true);
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
       if (rafRef.current !== 0) {
@@ -357,7 +366,7 @@ export function ScrollArea({
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
     };
-  }, [enableX, enableY, scheduleSync, syncNow, topShadow]);
+  }, [enableX, enableY, scheduleSync, syncNow, topShadow, viewportAs]);
 
   const handleViewportScroll = useCallback(
     (event: ReactUIEvent<HTMLElement>) => {

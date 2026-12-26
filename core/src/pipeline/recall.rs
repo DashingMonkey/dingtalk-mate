@@ -16,10 +16,8 @@ pub fn handle_recalled_todos<H: PipelineHost>(
 
     let active_targets: Vec<(String, Vec<MsgRef>)> = host.with_store(|store| {
         Ok(store
-            .list_unfinished_todos_for_source(ctx.source_id)
-            .unwrap_or_default()
+            .list_active_todos_for_source(ctx.source_id)?
             .into_iter()
-            .filter(|t| matches!(t.status.as_str(), "pending" | "detecting"))
             .map(|t| {
                 let mut incoming: Vec<MsgRef> = t
                     .messages

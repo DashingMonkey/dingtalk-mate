@@ -157,7 +157,11 @@ static UID_PATTERNS: LazyLock<Vec<(Regex, i64)>> = LazyLock::new(|| {
 
 fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
     let mut f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
     if len > max_bytes {
         f.seek(SeekFrom::Start(len - max_bytes)).ok()?;
     }

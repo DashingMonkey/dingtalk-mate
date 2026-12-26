@@ -416,7 +416,9 @@ fn collect_files(
                 return false;
             }
             if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && SKIP_DIRS.contains(&name.as_ref())
+                && SKIP_DIRS
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(name.as_ref()))
             {
                 return false;
             }
@@ -446,21 +448,59 @@ fn collect_files(
         }
     }
 
+    let remaining = limit.saturating_sub(out.len());
+    if sql_only {
+        for entry in builder.build().flatten() {
+            if out.len() >= limit {
+                break;
+            }
+            budget.check()?;
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let path = entry.into_path();
+            let rel = rel_display(root, &path);
+            if is_sql_candidate_rel(&rel) {
+                out.push(path);
+            }
+        }
+        return Ok(());
+    }
+
+    // 分优先级收集，防止字母序靠前的巨量 db/sql/资源文件在排序前先吃满 4000 上限挤掉应用源码
+    let mut prio0: Vec<PathBuf> = Vec::new();
+    let mut prio1: Vec<PathBuf> = Vec::new();
+    let mut prio2: Vec<PathBuf> = Vec::new();
+    let max_walk = remaining.saturating_mul(5).max(20_000);
+    let mut walked = 0usize;
     for entry in builder.build().flatten() {
-        if out.len() >= limit {
+        walked += 1;
+        if walked > max_walk || prio0.len() >= remaining {
             break;
         }
-        budget.check()?;
+        if walked.is_multiple_of(256) {
+            budget.check()?;
+        }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let path = entry.into_path();
         let rel = rel_display(root, &path);
-        if sql_only {
-            if is_sql_candidate_rel(&rel) {
-                out.push(path);
+        if is_noisy_search_file(&rel) {
+            continue;
+        }
+        match source_file_priority(&rel) {
+            0 => prio0.push(path),
+            1 if prio1.len() < remaining => prio1.push(path),
+            2 if prio2.len() < remaining => prio2.push(path),
+            _ => {}
+        }
+    }
+    for bucket in [prio0, prio1, prio2] {
+        for path in bucket {
+            if out.len() >= limit {
+                return Ok(());
             }
-        } else if !is_noisy_search_file(&rel) {
             out.push(path);
         }
     }
@@ -517,56 +557,429 @@ fn is_sql_candidate_rel(rel: &str) -> bool {
 
 struct GitOutput {
     success: bool,
+    exit_code: Option<i32>,
     stdout: String,
+    stdout_valid_utf8: bool,
+    stdout_truncated: bool,
     stderr: String,
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+struct PipeRead {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<PipeRead> {
     thread::spawn(move || {
-        let mut buf = Vec::new();
+        let mut bytes = Vec::new();
+        let mut truncated = false;
         if let Some(mut p) = pipe {
-            let _ = (&mut p).take(MAX_GIT_PIPE_BYTES).read_to_end(&mut buf);
+            let _ = (&mut p).take(MAX_GIT_PIPE_BYTES + 1).read_to_end(&mut bytes);
+            if bytes.len() as u64 > MAX_GIT_PIPE_BYTES {
+                bytes.truncate(MAX_GIT_PIPE_BYTES as usize);
+                truncated = true;
+            }
             // 读完上限后丢弃剩余管道数据，避免子进程阻塞在写管道，同时杜绝大 diff 爆内存
             let _ = std::io::copy(&mut p, &mut std::io::sink());
         }
-        buf
+        PipeRead { bytes, truncated }
     })
 }
 
+fn null_device_path() -> &'static str {
+    #[cfg(windows)]
+    {
+        "NUL"
+    }
+    #[cfg(not(windows))]
+    {
+        "/dev/null"
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn kill_git_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // 子进程运行在独立进程组（pgid == pid），负 pid 一次终止整棵进程树防止孙进程占住管道死锁
+            unsafe {
+                kill(-(pid as i32), 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 校验 `repo_root/.git` 非符号链接逃逸，且解析后的真实 `git_dir`（以及可选的 `commondir`）
+/// 必须严格位于 `workspace_root` 目录边界之内。
+fn validate_git_dir(workspace_root: &Path, repo_root: &Path) -> Result<PathBuf> {
+    let git_entry = repo_root.join(".git");
+    let sym = fs::symlink_metadata(&git_entry)
+        .map_err(|_| CoreError::msg("当前目录不是有效的 git 仓库（缺少 .git）"))?;
+    if sym.file_type().is_symlink() {
+        return Err(CoreError::msg("安全策略拒绝：.git 不得为符号链接"));
+    }
+    let git_dir = if sym.is_dir() {
+        fs::canonicalize(&git_entry)
+            .map_err(|e| CoreError::msg(format!("无法解析 .git 目录：{e}")))?
+    } else if sym.is_file() {
+        let file = fs::File::open(&git_entry)
+            .map_err(|e| CoreError::msg(format!("无法读取 .git 指针文件：{e}")))?;
+        let mut buf = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut buf)
+            .map_err(|e| CoreError::msg(format!("读取 .git 指针文件失败：{e}")))?;
+        if buf.len() > 4096 {
+            return Err(CoreError::msg(".git 指针文件过大"));
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let raw_target = text
+            .lines()
+            .find_map(|line| {
+                let t = line.trim();
+                t.strip_prefix("gitdir:").map(str::trim)
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::msg("无效的 .git gitdir 指针文件"))?;
+        let target = Path::new(raw_target);
+        let resolved = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            repo_root.join(target)
+        };
+        fs::canonicalize(&resolved)
+            .map_err(|_| CoreError::msg("无效的 .git gitdir 目标路径"))?
+    } else {
+        return Err(CoreError::msg("不支持的 .git 文件类型"));
+    };
+
+    if !git_dir.starts_with(workspace_root) {
+        return Err(CoreError::msg(
+            "安全策略拒绝：gitdir 指向项目工作区之外的目录",
+        ));
+    }
+    // 复检 worktree commondir 指针，防止经由 commondir 越权读取外部仓库对象或配置
+    let commondir_path = git_dir.join("commondir");
+    if let Ok(cm_meta) = fs::symlink_metadata(&commondir_path) {
+        if cm_meta.file_type().is_symlink() {
+            return Err(CoreError::msg("安全策略拒绝：git commondir 不得为符号链接"));
+        }
+        if cm_meta.is_file() {
+            let mut cm_buf = Vec::new();
+            let file = fs::File::open(&commondir_path)?;
+            file.take(4097).read_to_end(&mut cm_buf)?;
+            let raw = String::from_utf8_lossy(&cm_buf).trim().to_string();
+            if !raw.is_empty() {
+                let cm_target = Path::new(&raw);
+                let resolved = if cm_target.is_absolute() {
+                    cm_target.to_path_buf()
+                } else {
+                    git_dir.join(cm_target)
+                };
+                let canon_cm = fs::canonicalize(&resolved)
+                    .map_err(|_| CoreError::msg("无效的 git commondir 目标"))?;
+                if !canon_cm.starts_with(workspace_root) {
+                    return Err(CoreError::msg(
+                        "安全策略拒绝：git commondir 指向项目工作区之外",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(git_dir)
+}
+
+/// 扫描本地仓库 `.git/config`（含 linked worktree 的 `commondir/config`、`config.worktree` 与 include）
+/// 中可能触发任意外部命令执行的自定义配置键，返回需要通过 `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<i>`
+/// 动态覆盖清空的键清单。任何扫描异常、输出截断或无法安全覆盖的键一律 Fail-Closed 返回错误。
+fn collect_dangerous_local_git_keys(
+    repo_root: &Path,
+    git_dir: &Path,
+    budget: ToolBudget<'_>,
+) -> Result<Vec<String>> {
+    // 快路径：检查 git_dir/config、git_dir/config.worktree 与 commondir/config；
+    // 任意文件缺失/不可读/符号链接/超大/含 NUL/含敏感关键词均转入完整 git config 扫描（Fail-Closed）。
+    let mut cfg_paths = vec![git_dir.join("config")];
+    let wt_cfg = git_dir.join("config.worktree");
+    // 只要存在 config.worktree（可能配合 extensions.worktreeConfig=true 生效），一律走完整 git config 扫描（Fail-Closed）
+    let mut needs_scan = fs::symlink_metadata(&wt_cfg).is_ok();
+    let commondir_path = git_dir.join("commondir");
+    if let Ok(cm_meta) = fs::symlink_metadata(&commondir_path) {
+        if cm_meta.file_type().is_symlink() || !cm_meta.is_file() {
+            needs_scan = true;
+        } else {
+            let mut cm_buf = Vec::new();
+            match fs::File::open(&commondir_path)
+                .and_then(|f| f.take(4097).read_to_end(&mut cm_buf))
+            {
+                Ok(_) if cm_buf.len() <= 4096 => {
+                    let raw = String::from_utf8_lossy(&cm_buf).trim().to_string();
+                    if raw.is_empty() {
+                        needs_scan = true;
+                    } else {
+                        let cm_target = Path::new(&raw);
+                        let resolved = if cm_target.is_absolute() {
+                            cm_target.to_path_buf()
+                        } else {
+                            git_dir.join(cm_target)
+                        };
+                        cfg_paths.push(resolved.join("config"));
+                    }
+                }
+                _ => needs_scan = true,
+            }
+        }
+    }
+
+    if !needs_scan {
+        let mut saw_readable_config = false;
+        for cfg_path in &cfg_paths {
+            let sym = match fs::symlink_metadata(cfg_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    needs_scan = true;
+                    break;
+                }
+            };
+            if sym.file_type().is_symlink() || !sym.is_file() {
+                needs_scan = true;
+                break;
+            }
+            let Ok(file) = fs::File::open(cfg_path) else {
+                needs_scan = true;
+                break;
+            };
+            let mut buf = Vec::new();
+            if file.take(256 * 1024 + 1).read_to_end(&mut buf).is_err()
+                || buf.len() > 256 * 1024
+                || buf.contains(&0)
+            {
+                needs_scan = true;
+                break;
+            }
+            saw_readable_config = true;
+            let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            if lower.contains("filter")
+                || lower.contains("textconv")
+                || lower.contains("command")
+                || lower.contains("include")
+                || lower.contains("external")
+                || lower.contains("gpg")
+                || lower.contains("ssh")
+                || lower.contains("driver")
+                || lower.contains("credential")
+                || lower.contains("attributes")
+                || lower.contains("worktreeconfig")
+            {
+                needs_scan = true;
+                break;
+            }
+        }
+        if !saw_readable_config {
+            needs_scan = true;
+        }
+    }
+
+    if !needs_scan {
+        return Ok(Vec::new());
+    }
+
+    // 刻意不传 `--local`：按 git-config(1)，`--local` 仅读 $GIT_COMMON_DIR/config 并会完全忽略
+    // extensions.worktreeConfig=true 时生效的 $GIT_DIR/config.worktree。
+    // 此处配合 apply_safety_overrides=false（不注入 `-c` 覆写）、GIT_CONFIG_NOSYSTEM=1、
+    // GIT_CONFIG_GLOBAL=<null_dev> 与清空 GIT_CONFIG* 环境变量，与真实 git 命令按完全一致的级联
+    // 扫描 commondir/config、config.worktree 及全部 include/includeIf。
+    let query_args: Vec<String> = vec![
+        "config".into(),
+        "--includes".into(),
+        "--null".into(),
+        "--name-only".into(),
+        "--get-regexp".into(),
+        r"^(filter\..*\.(clean|smudge|process)|diff\..*\.(textconv|command)|merge\..*\.driver|core\.sshcommand|gpg\..*program|credential\..*helper)$".into(),
+    ];
+    let out = run_git_inner(
+        repo_root,
+        git_dir,
+        &query_args,
+        &[],
+        false,
+        Duration::from_secs(5),
+        budget,
+    )?;
+    // git config --get-regexp 退出码 1 表示合法的“无匹配项”；其余非 0 退出码一律 Fail-Closed 拒绝继续执行
+    if out.exit_code == Some(1) {
+        return Ok(Vec::new());
+    }
+    if !out.success {
+        return Err(CoreError::msg(format!(
+            "安全策略拒绝：扫描本地 git 配置失败（退出码 {:?}）：{}",
+            out.exit_code,
+            tail(&out.stderr, 200)
+        )));
+    }
+    if out.stdout_truncated || !out.stdout_valid_utf8 {
+        return Err(CoreError::msg(
+            "安全策略拒绝：本地 git 配置扫描输出被截断或包含非 UTF-8 键名",
+        ));
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for raw_key in out.stdout.split('\0') {
+        if raw_key.is_empty() {
+            continue;
+        }
+        if raw_key.contains('\n') || raw_key.contains('\r') {
+            return Err(CoreError::msg(
+                "安全策略拒绝：本地 git 配置包含含换行符的危险键名，无法安全清空",
+            ));
+        }
+        keys.push(raw_key.to_string());
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
 fn run_git(
-    root: &Path,
+    repo_root: &Path,
+    git_dir: &Path,
     args: &[String],
     timeout: Duration,
     budget: ToolBudget<'_>,
 ) -> Result<GitOutput> {
+    let extra_clear_keys = collect_dangerous_local_git_keys(repo_root, git_dir, budget)?;
+    run_git_inner(
+        repo_root,
+        git_dir,
+        args,
+        &extra_clear_keys,
+        true,
+        timeout,
+        budget,
+    )
+}
+
+fn run_git_inner(
+    repo_root: &Path,
+    git_dir: &Path,
+    args: &[String],
+    extra_clear_keys: &[String],
+    apply_safety_overrides: bool,
+    timeout: Duration,
+    budget: ToolBudget<'_>,
+) -> Result<GitOutput> {
     budget.check()?;
+    let null_dev = null_device_path();
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
+    cmd.arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(repo_root)
         .arg("--no-pager")
-        .arg("-c")
-        .arg("core.quotepath=false")
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .arg("-c")
-        .arg("diff.external=")
-        .arg("-c")
-        .arg("credential.helper=")
-        .arg("-c")
-        .arg("filter.lfs.smudge=")
-        .arg("-c")
-        .arg("filter.lfs.process=")
-        .arg("-c")
-        .arg("protocol.ext.allow=never")
-        .args(args)
+        .arg("safe.directory=*");
+    if apply_safety_overrides {
+        cmd.arg("-c")
+            .arg("core.quotepath=false")
+            .arg("-c")
+            .arg(format!("core.hooksPath={null_dev}"))
+            .arg("-c")
+            .arg(format!("core.attributesFile={null_dev}"))
+            .arg("-c")
+            .arg("core.sshCommand=false")
+            .arg("-c")
+            .arg("core.pager=cat")
+            .arg("-c")
+            .arg("diff.external=")
+            .arg("-c")
+            .arg("credential.helper=")
+            .arg("-c")
+            .arg("filter.lfs.smudge=")
+            .arg("-c")
+            .arg("filter.lfs.clean=")
+            .arg("-c")
+            .arg("filter.lfs.process=")
+            .arg("-c")
+            .arg("protocol.allow=never")
+            .arg("-c")
+            .arg("protocol.ext.allow=never")
+            .arg("-c")
+            .arg("log.showSignature=false")
+            .arg("-c")
+            .arg("gpg.program=false")
+            .arg("-c")
+            .arg("gpg.ssh.program=false")
+            .arg("-c")
+            .arg("gpg.x509.program=false")
+            .arg("-c")
+            .arg("submodule.recurse=false");
+    }
+    // 清除宿主进程可能继承的危险 Git / SSH 环境变量，杜绝配置/diff/对象库/SSH 重定向绕过
+    for env_key in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_PAGER",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+    ] {
+        cmd.env_remove(env_key);
+    }
+    cmd.args(args)
+        .current_dir(repo_root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // 使用 Git 2.31+ 原生结构化环境变量覆盖动态发现的危险键：
+    // 天然支持含 `/`、空格、`=`、`:` 及超长 subsection 名称，避免 `-c key=` 错拆或静默丢弃。
+    if !extra_clear_keys.is_empty() {
+        cmd.env("GIT_CONFIG_COUNT", extra_clear_keys.len().to_string());
+        for (idx, key) in extra_clear_keys.iter().enumerate() {
+            let lower = key.to_ascii_lowercase();
+            let override_val = if lower == "core.sshcommand"
+                || (lower.starts_with("gpg.") && lower.ends_with("program"))
+            {
+                "false"
+            } else {
+                ""
+            };
+            cmd.env(format!("GIT_CONFIG_KEY_{idx}"), key);
+            cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), override_val);
+        }
+    }
+    if let Some(parent) = repo_root.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -586,37 +999,80 @@ fn run_git(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if let Err(e) = budget.check() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    kill_git_child(&mut child);
+                    // 取消/超时路径不再无界 join 管道线程，避免孙进程继承句柄导致分析队列永久死锁
+                    drop(out_handle);
+                    drop(err_handle);
                     return Err(e);
                 }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    kill_git_child(&mut child);
+                    drop(out_handle);
+                    drop(err_handle);
                     return Err(CoreError::msg("git 命令执行超时"));
                 }
                 thread::sleep(Duration::from_millis(30));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                kill_git_child(&mut child);
+                drop(out_handle);
+                drop(err_handle);
                 return Err(CoreError::msg(format!("等待 git 结束失败：{e}")));
             }
         }
     };
-    let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).to_string();
-    let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).to_string();
+    let out_read = out_handle.join().unwrap_or(PipeRead {
+        bytes: Vec::new(),
+        truncated: false,
+    });
+    let err_read = err_handle.join().unwrap_or(PipeRead {
+        bytes: Vec::new(),
+        truncated: false,
+    });
+    let (stdout, stdout_valid_utf8) = match String::from_utf8(out_read.bytes) {
+        Ok(s) => (s, true),
+        Err(e) => (String::from_utf8_lossy(&e.into_bytes()).into_owned(), false),
+    };
+    let stderr = String::from_utf8_lossy(&err_read.bytes).into_owned();
     Ok(GitOutput {
         success: status.success(),
+        exit_code: status.code(),
         stdout,
+        stdout_valid_utf8,
+        stdout_truncated: out_read.truncated,
         stderr,
     })
+}
+
+/// 将用户提供的 ref 严格解析为 40 位 Commit OID，彻底阻止传入隐藏目录的原始 Tree SHA 或 Blob SHA。
+fn resolve_commit_oid(
+    repo_root: &Path,
+    git_dir: &Path,
+    rev: &str,
+    budget: ToolBudget<'_>,
+) -> Result<String> {
+    let out = run_git(
+        repo_root,
+        git_dir,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            format!("{rev}^{{commit}}"),
+        ],
+        GIT_TIMEOUT,
+        budget,
+    )?;
+    if !out.success {
+        return Err(CoreError::msg(format!(
+            "无效的分支或提交引用（必须解析为有效 commit）：{rev}"
+        )));
+    }
+    let oid = out.stdout.trim();
+    if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::msg(format!("无效的 commit OID：{rev}")));
+    }
+    Ok(oid.to_string())
 }
 
 fn validate_ref(input: &str) -> Result<String> {
@@ -651,11 +1107,28 @@ fn validate_rel_path(input: &str) -> Result<Option<String>> {
     if norm.starts_with('/') || norm.starts_with('-') || norm.contains(':') {
         return Err(CoreError::msg("路径必须是相对仓库根目录的路径"));
     }
-    if norm.split('/').any(|part| part == "..") {
-        return Err(CoreError::msg("路径不能包含 .."));
+    if norm.contains("//") {
+        return Err(CoreError::msg("路径包含非法空段"));
     }
-    reject_hidden_path(&norm)?;
-    Ok(Some(norm))
+    let mut stripped = norm.as_str();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    stripped = stripped.trim_end_matches('/');
+    if stripped.is_empty() || stripped == "." {
+        return Ok(None);
+    }
+    if stripped.starts_with('-') {
+        return Err(CoreError::msg("路径不能以 - 开头"));
+    }
+    if stripped
+        .split('/')
+        .any(|part| part == ".." || part == "." || part.is_empty())
+    {
+        return Err(CoreError::msg("路径不能包含 .. 或无效段"));
+    }
+    reject_hidden_path(stripped)?;
+    Ok(Some(stripped.to_string()))
 }
 
 #[derive(Clone, Copy)]
@@ -689,11 +1162,20 @@ impl ToolBudget<'_> {
 
 pub struct ToolBox {
     pub name: String,
+    pub aliases: Vec<String>,
     root: PathBuf,
 }
 
 impl ToolBox {
     pub fn new(name: impl Into<String>, project_root: &Path) -> Result<Self> {
+        Self::new_with_aliases(name, Vec::new(), project_root)
+    }
+
+    pub fn new_with_aliases(
+        name: impl Into<String>,
+        aliases: Vec<String>,
+        project_root: &Path,
+    ) -> Result<Self> {
         let root = project_root
             .canonicalize()
             .map_err(|_| CoreError::msg(format!("项目目录不存在：{}", project_root.display())))?;
@@ -705,6 +1187,7 @@ impl ToolBox {
         }
         Ok(Self {
             name: name.into(),
+            aliases,
             root,
         })
     }
@@ -750,7 +1233,7 @@ impl ToolBox {
             }
             let meta = entry.metadata().ok();
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+            if is_dir && SKIP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
                 continue;
             }
             entries.push((is_dir, name, meta.map(|m| m.len()).unwrap_or(0)));
@@ -788,7 +1271,7 @@ impl ToolBox {
                 continue;
             }
             let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
-            if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+            if is_dir && SKIP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
                 continue;
             }
             entries.push((is_dir, name));
@@ -799,10 +1282,7 @@ impl ToolBox {
             for (is_dir, name) in entries.iter().take(28) {
                 if *is_dir {
                     let sub_path = self.root.join(name);
-                    let is_safe_sub_git = fs::symlink_metadata(&sub_path)
-                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                        .unwrap_or(false)
-                        && sub_path.join(".git").exists();
+                    let is_safe_sub_git = self.safe_sub_repo_root(&sub_path).is_some();
                     let git_tag = if is_safe_sub_git {
                         " [独立 git 仓库]"
                     } else {
@@ -817,19 +1297,25 @@ impl ToolBox {
                 out.push_str(&format!("  …（共 {} 项）\n", entries.len()));
             }
         }
-        // 自动预载根目录 AGENTS.md / CLAUDE.md（参考 Codex CLI / OpenCode），严格走 resolve_in_root 防符号链接逃逸
+        // 自动预载根目录 AGENTS.md / CLAUDE.md（参考 Codex CLI / OpenCode），严格走 resolve_in_root + 有界读取防符号链接逃逸与 TOCTOU
         for doc_name in ["AGENTS.md", "CLAUDE.md"] {
             if let Ok(doc_path) = resolve_in_root(&self.root, doc_name) {
-                if let Ok(meta) = fs::metadata(&doc_path) {
-                    if meta.is_file() && meta.len() > 0 && meta.len() <= 200_000 {
-                        if let Ok(raw) = fs::read_to_string(&doc_path) {
-                            let trimmed = raw.trim();
-                            if !trimmed.is_empty() {
-                                out.push_str(&format!(
-                                    "项目指引（{doc_name} 摘要）：\n{}\n",
-                                    truncate_chars(trimmed, 1_200)
-                                ));
-                                break;
+                if let Ok(file) = fs::File::open(&doc_path) {
+                    if let Ok(meta) = file.metadata() {
+                        if meta.is_file() && meta.len() > 0 && meta.len() <= 200_000 {
+                            let mut buf = Vec::new();
+                            if file.take(200_001).read_to_end(&mut buf).is_ok()
+                                && buf.len() <= 200_000
+                            {
+                                let raw = String::from_utf8_lossy(&buf);
+                                let trimmed = raw.trim();
+                                if !trimmed.is_empty() {
+                                    out.push_str(&format!(
+                                        "项目指引（{doc_name} 摘要）：\n{}\n",
+                                        truncate_chars(trimmed, 1_200)
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -839,8 +1325,8 @@ impl ToolBox {
         out
     }
 
-    /// 校验子目录路径在 `self.root` 内且非符号链接逃逸/隐藏目录，安全作为 git 仓库根。
-    fn safe_sub_repo_root(&self, candidate: &Path) -> Option<PathBuf> {
+    /// 校验子目录路径在 `self.root` 内、非符号链接逃逸/隐藏目录，且 `.git` 真实指向工作区内。
+    fn safe_sub_repo_root(&self, candidate: &Path) -> Option<(PathBuf, PathBuf)> {
         let sym = fs::symlink_metadata(candidate).ok()?;
         if sym.file_type().is_symlink() || !sym.is_dir() {
             return None;
@@ -853,28 +1339,27 @@ impl ToolBox {
         if reject_hidden_path(&rel).is_err() {
             return None;
         }
-        let git_entry = canon.join(".git");
-        if !git_entry.exists() {
-            return None;
-        }
-        Some(canon)
+        let git_dir = validate_git_dir(&self.root, &canon).ok()?;
+        Some((canon, git_dir))
     }
 
     /// 发现工作区下直接子目录中的独立 git 仓库（最多返回 4 个，并返回总仓库数以便提示省略）。
-    fn discover_sub_git_repos(&self) -> (Vec<(String, PathBuf)>, usize) {
+    fn discover_sub_git_repos(&self) -> (Vec<(String, PathBuf, PathBuf)>, usize) {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return (Vec::new(), 0);
         };
-        let mut dirs: Vec<(String, PathBuf)> = entries
+        let mut dirs: Vec<(String, PathBuf, PathBuf)> = entries
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                if name.starts_with('.')
+                    || SKIP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name))
+                {
                     return None;
                 }
                 let p = e.path();
-                let canon = self.safe_sub_repo_root(&p)?;
-                Some((name, canon))
+                let (canon, git_dir) = self.safe_sub_repo_root(&p)?;
+                Some((name, canon, git_dir))
             })
             .collect();
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -882,10 +1367,15 @@ impl ToolBox {
         (dirs.into_iter().take(4).collect(), total)
     }
 
-    /// 解析 git 操作应使用的仓库根与相对路径。
-    fn resolve_git_target(&self, rel_path: Option<String>) -> Result<(PathBuf, Option<String>)> {
-        if self.root.join(".git").exists() {
-            return Ok((self.root.clone(), rel_path));
+    /// 解析 git 操作应使用的 `(仓库工作树根, 已校验的真实 git_dir, 相对路径)`；
+    /// 找不到受信任仓库时直接报错，禁止 git 向上穿越父级 monorepo 或 `$HOME/.git`。
+    fn resolve_git_target(
+        &self,
+        rel_path: Option<String>,
+    ) -> Result<(PathBuf, PathBuf, Option<String>)> {
+        if fs::symlink_metadata(self.root.join(".git")).is_ok() {
+            let git_dir = validate_git_dir(&self.root, &self.root)?;
+            return Ok((self.root.clone(), git_dir, rel_path));
         }
         if let Some(ref rel) = rel_path {
             let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
@@ -897,21 +1387,21 @@ impl ToolBox {
                         return Err(CoreError::msg("不允许跨越符号链接访问外部 git 仓库"));
                     }
                 }
-                if let Some(canon) = self.safe_sub_repo_root(&probe) {
+                if let Some((canon, git_dir)) = self.safe_sub_repo_root(&probe) {
                     let rest = parts[idx + 1..].join("/");
                     let sub_rel = if rest.is_empty() { None } else { Some(rest) };
-                    return Ok((canon, sub_rel));
+                    return Ok((canon, git_dir, sub_rel));
                 }
             }
         }
         let (sub_repos, total_repos) = self.discover_sub_git_repos();
         if sub_repos.len() == 1 && total_repos == 1 {
-            return Ok((sub_repos[0].1.clone(), rel_path));
+            return Ok((sub_repos[0].1.clone(), sub_repos[0].2.clone(), rel_path));
         }
         if !sub_repos.is_empty() {
             let names = sub_repos
                 .iter()
-                .map(|(n, _)| n.as_str())
+                .map(|(n, _, _)| n.as_str())
                 .collect::<Vec<_>>()
                 .join("、");
             let more = if total_repos > sub_repos.len() {
@@ -923,12 +1413,15 @@ impl ToolBox {
                 "项目根目录不是 git 仓库，但包含独立子仓库：{names}{more}；请通过 path 参数指定子仓库路径"
             )));
         }
-        Ok((self.root.clone(), rel_path))
+        Err(CoreError::msg(
+            "当前项目目录（及直接子目录）不是有效的 git 仓库，已拒绝向上查找父级仓库",
+        ))
     }
 
     fn read_file(&self, args: &Value, budget: ToolBudget<'_>) -> Result<String> {
         let path = resolve_in_root(&self.root, &arg_str(args, "path"))?;
-        let meta = fs::metadata(&path)?;
+        let mut file = fs::File::open(&path)?;
+        let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(CoreError::msg("不是文件"));
         }
@@ -938,7 +1431,6 @@ impl ToolBox {
                 meta.len()
             )));
         }
-        let mut file = fs::File::open(&path)?;
         let mut head_buf = [0u8; 8192];
         let head_n = file.read(&mut head_buf)?;
         if head_buf[..head_n].contains(&0) {
@@ -1169,9 +1661,14 @@ impl ToolBox {
         Ok(truncate_chars(&out, MAX_TOOL_OUTPUT_CHARS))
     }
 
-    fn git_branches_for_repo(repo_root: &Path, budget: ToolBudget<'_>) -> Result<String> {
+    fn git_branches_for_repo(
+        repo_root: &Path,
+        git_dir: &Path,
+        budget: ToolBudget<'_>,
+    ) -> Result<String> {
         let res = run_git(
             repo_root,
+            git_dir,
             &[
                 "for-each-ref".into(),
                 "--format=%(refname:short)".into(),
@@ -1189,6 +1686,7 @@ impl ToolBox {
         }
         let cur = run_git(
             repo_root,
+            git_dir,
             &["rev-parse".into(), "--abbrev-ref".into(), "HEAD".into()],
             GIT_TIMEOUT,
             budget,
@@ -1213,15 +1711,15 @@ impl ToolBox {
 
     fn git_branches(&self, args: &Value, budget: ToolBudget<'_>) -> Result<String> {
         let path = validate_rel_path(&arg_str(args, "path"))?;
-        if !self.root.join(".git").exists() && path.is_none() {
+        if fs::symlink_metadata(self.root.join(".git")).is_err() && path.is_none() {
             let (sub_repos, total_repos) = self.discover_sub_git_repos();
             if sub_repos.len() > 1 {
                 let mut sections = Vec::new();
                 let mut any_ok = false;
                 let mut last_err: Option<CoreError> = None;
-                for (name, repo_root) in &sub_repos {
+                for (name, repo_root, git_dir) in &sub_repos {
                     budget.check()?;
-                    match Self::git_branches_for_repo(repo_root, budget) {
+                    match Self::git_branches_for_repo(repo_root, git_dir, budget) {
                         Ok(info) => {
                             any_ok = true;
                             sections.push(format!("=== 子仓库：{name} ===\n{info}"));
@@ -1244,47 +1742,90 @@ impl ToolBox {
                 }
             }
         }
-        let (repo_root, _) = self.resolve_git_target(path)?;
-        Self::git_branches_for_repo(&repo_root, budget)
+        let (repo_root, git_dir, _) = self.resolve_git_target(path)?;
+        Self::git_branches_for_repo(&repo_root, &git_dir, budget)
     }
 
     fn git_show(&self, args: &Value, budget: ToolBudget<'_>) -> Result<String> {
         let rev = validate_ref(&arg_str(args, "ref"))?;
         let raw_path = validate_rel_path(&arg_str(args, "path"))?;
-        let (repo_root, path) = self.resolve_git_target(raw_path)?;
-        let res = match &path {
-            Some(p) => run_git(
+        let (repo_root, git_dir, path) = self.resolve_git_target(raw_path)?;
+        // 强制解析为 commit OID，彻底杜绝传入隐藏目录的 40 位 Tree SHA 绕过点文件过滤
+        let commit_oid = resolve_commit_oid(&repo_root, &git_dir, &rev, budget)?;
+        let list_visible_tree = |tree_spec: String| -> Result<String> {
+            let res = run_git(
                 &repo_root,
-                &["show".into(), format!("{rev}:{p}")],
+                &git_dir,
+                &[
+                    "ls-tree".into(),
+                    "-r".into(),
+                    "-z".into(),
+                    "--name-only".into(),
+                    tree_spec,
+                ],
                 GIT_TIMEOUT,
                 budget,
-            )?,
-            None => run_git(
-                &repo_root,
-                &["ls-tree".into(), "-r".into(), "--name-only".into(), rev],
-                GIT_TIMEOUT,
-                budget,
-            )?,
-        };
-        if !res.success {
-            return Err(CoreError::msg(format!(
-                "git 读取失败：{}",
-                tail(&res.stderr, 300)
-            )));
-        }
-        if path.is_none() {
+            )?;
+            if !res.success {
+                return Err(CoreError::msg(format!(
+                    "git 读取失败：{}",
+                    tail(&res.stderr, 300)
+                )));
+            }
             let visible: Vec<&str> = res
                 .stdout
-                .lines()
+                .split('\0')
+                .filter(|line| !line.is_empty())
                 .filter(|line| {
                     !line
                         .split('/')
                         .any(|seg| seg.starts_with('.') && seg != "." && seg != "..")
                 })
                 .collect();
-            return Ok(truncate_chars(&visible.join("\n"), MAX_TOOL_OUTPUT_CHARS));
+            Ok(truncate_chars(&visible.join("\n"), MAX_TOOL_OUTPUT_CHARS))
+        };
+
+        let Some(p) = path else {
+            return list_visible_tree(commit_oid);
+        };
+        let obj_spec = format!("{commit_oid}:{p}");
+        // 使用底层 plumbing 命令 cat-file，彻底绕过 textconv / diff.external / gpg 签名校验
+        let kind_out = run_git(
+            &repo_root,
+            &git_dir,
+            &["cat-file".into(), "-t".into(), obj_spec.clone()],
+            GIT_TIMEOUT,
+            budget,
+        )?;
+        if !kind_out.success {
+            return Err(CoreError::msg(format!(
+                "git 读取失败：{}",
+                tail(&kind_out.stderr, 300)
+            )));
         }
-        Ok(truncate_chars(&res.stdout, MAX_TOOL_OUTPUT_CHARS))
+        match kind_out.stdout.trim() {
+            "tree" => list_visible_tree(obj_spec),
+            "blob" => {
+                let res = run_git(
+                    &repo_root,
+                    &git_dir,
+                    &["cat-file".into(), "-p".into(), obj_spec],
+                    GIT_TIMEOUT,
+                    budget,
+                )?;
+                if !res.success {
+                    return Err(CoreError::msg(format!(
+                        "git 读取失败：{}",
+                        tail(&res.stderr, 300)
+                    )));
+                }
+                if res.stdout.as_bytes().contains(&0) {
+                    return Err(CoreError::msg("二进制对象已跳过"));
+                }
+                Ok(truncate_chars(&res.stdout, MAX_TOOL_OUTPUT_CHARS))
+            }
+            other => Err(CoreError::msg(format!("不支持的 git 对象类型：{other}"))),
+        }
     }
 
     fn git_grep(&self, args: &Value, budget: ToolBudget<'_>) -> Result<String> {
@@ -1300,42 +1841,46 @@ impl ToolBox {
         };
         let raw_path = validate_rel_path(&arg_str(args, "path"))?;
 
-        let run_one = |repo_root: &Path, sub_path: Option<String>| -> Result<Option<String>> {
-            let mut cmd_args: Vec<String> = vec![
-                "grep".into(),
-                "-n".into(),
-                "-I".into(),
-                "-E".into(),
-                "--full-name".into(),
-                "-e".into(),
-                pattern.clone(),
-            ];
-            if let Some(ref r) = validated_ref {
-                cmd_args.push(r.clone());
-            }
-            push_visible_pathspec(&mut cmd_args, sub_path);
-            let res = run_git(repo_root, &cmd_args, Duration::from_secs(25), budget)?;
-            if res.success {
-                return Ok(Some(res.stdout));
-            }
-            if res.stderr.trim().is_empty() {
-                return Ok(None);
-            }
-            Err(CoreError::msg(format!(
-                "git grep 失败：{}",
-                tail(&res.stderr, 300)
-            )))
-        };
+        let run_one =
+            |repo_root: &Path, git_dir: &Path, sub_path: Option<String>| -> Result<Option<String>> {
+                let mut cmd_args: Vec<String> = vec![
+                    "grep".into(),
+                    "-n".into(),
+                    "-I".into(),
+                    "-E".into(),
+                    "--full-name".into(),
+                    "--no-textconv".into(),
+                    "--no-recurse-submodules".into(),
+                    "-e".into(),
+                    pattern.clone(),
+                ];
+                if let Some(ref r) = validated_ref {
+                    let oid = resolve_commit_oid(repo_root, git_dir, r, budget)?;
+                    cmd_args.push(oid);
+                }
+                push_visible_pathspec(&mut cmd_args, sub_path);
+                let res = run_git(repo_root, git_dir, &cmd_args, Duration::from_secs(25), budget)?;
+                if res.success {
+                    return Ok(Some(res.stdout));
+                }
+                if res.stderr.trim().is_empty() {
+                    return Ok(None);
+                }
+                Err(CoreError::msg(format!(
+                    "git grep 失败：{}",
+                    tail(&res.stderr, 300)
+                )))
+            };
 
-        if !self.root.join(".git").exists() && raw_path.is_none() {
+        if fs::symlink_metadata(self.root.join(".git")).is_err() && raw_path.is_none() {
             let (sub_repos, total_repos) = self.discover_sub_git_repos();
             if sub_repos.len() > 1 {
                 let mut sections = Vec::new();
                 let mut any_ok = false;
                 let mut last_err: Option<CoreError> = None;
-                for (name, repo_root) in &sub_repos {
+                for (name, repo_root, git_dir) in &sub_repos {
                     budget.check()?;
-                    match run_one(repo_root, None) {
+                    match run_one(repo_root, git_dir, None) {
                         Ok(Some(out)) => {
                             any_ok = true;
                             sections.push(format!("=== 子仓库：{name} ===\n{out}"));
@@ -1370,8 +1915,8 @@ impl ToolBox {
                 return Ok(truncate_chars(&sections.join("\n"), MAX_TOOL_OUTPUT_CHARS));
             }
         }
-        let (repo_root, sub_path) = self.resolve_git_target(raw_path)?;
-        match run_one(&repo_root, sub_path)? {
+        let (repo_root, git_dir, sub_path) = self.resolve_git_target(raw_path)?;
+        match run_one(&repo_root, &git_dir, sub_path)? {
             Some(out) => Ok(truncate_chars(&out, MAX_TOOL_OUTPUT_CHARS)),
             None => Ok("未找到匹配".into()),
         }
@@ -1387,37 +1932,43 @@ impl ToolBox {
         };
         let raw_path = validate_rel_path(&arg_str(args, "path"))?;
 
-        let run_one = |repo_root: &Path, sub_path: Option<String>| -> Result<String> {
-            let mut cmd_args: Vec<String> = vec![
-                "log".into(),
-                "--oneline".into(),
-                "--decorate=short".into(),
-                "-n".into(),
-                limit.to_string(),
-            ];
-            if let Some(ref r) = validated_ref {
-                cmd_args.push(r.clone());
-            }
-            push_visible_pathspec(&mut cmd_args, sub_path);
-            let res = run_git(repo_root, &cmd_args, GIT_TIMEOUT, budget)?;
-            if !res.success {
-                return Err(CoreError::msg(format!(
-                    "git log 失败：{}",
-                    tail(&res.stderr, 300)
-                )));
-            }
-            Ok(res.stdout)
-        };
+        let run_one =
+            |repo_root: &Path, git_dir: &Path, sub_path: Option<String>| -> Result<String> {
+                let mut cmd_args: Vec<String> = vec![
+                    "log".into(),
+                    "--oneline".into(),
+                    "--decorate=short".into(),
+                    "--no-patch".into(),
+                    "--no-ext-diff".into(),
+                    "--no-textconv".into(),
+                    "--no-show-signature".into(),
+                    "-n".into(),
+                    limit.to_string(),
+                ];
+                if let Some(ref r) = validated_ref {
+                    let oid = resolve_commit_oid(repo_root, git_dir, r, budget)?;
+                    cmd_args.push(oid);
+                }
+                push_visible_pathspec(&mut cmd_args, sub_path);
+                let res = run_git(repo_root, git_dir, &cmd_args, GIT_TIMEOUT, budget)?;
+                if !res.success {
+                    return Err(CoreError::msg(format!(
+                        "git log 失败：{}",
+                        tail(&res.stderr, 300)
+                    )));
+                }
+                Ok(res.stdout)
+            };
 
-        if !self.root.join(".git").exists() && raw_path.is_none() {
+        if fs::symlink_metadata(self.root.join(".git")).is_err() && raw_path.is_none() {
             let (sub_repos, total_repos) = self.discover_sub_git_repos();
             if sub_repos.len() > 1 {
                 let mut sections = Vec::new();
                 let mut any_ok = false;
                 let mut last_err: Option<CoreError> = None;
-                for (name, repo_root) in &sub_repos {
+                for (name, repo_root, git_dir) in &sub_repos {
                     budget.check()?;
-                    match run_one(repo_root, None) {
+                    match run_one(repo_root, git_dir, None) {
                         Ok(out) => {
                             any_ok = true;
                             if !out.trim().is_empty() {
@@ -1445,32 +1996,38 @@ impl ToolBox {
                 }
             }
         }
-        let (repo_root, sub_path) = self.resolve_git_target(raw_path)?;
-        Ok(truncate_chars(&run_one(&repo_root, sub_path)?, MAX_TOOL_OUTPUT_CHARS))
+        let (repo_root, git_dir, sub_path) = self.resolve_git_target(raw_path)?;
+        Ok(truncate_chars(
+            &run_one(&repo_root, &git_dir, sub_path)?,
+            MAX_TOOL_OUTPUT_CHARS,
+        ))
     }
 
     fn git_diff(&self, args: &Value, budget: ToolBudget<'_>) -> Result<String> {
         let from = validate_ref(&arg_str(args, "from"))?;
         let to_raw = arg_str(args, "to");
         let raw_path = validate_rel_path(&arg_str(args, "path"))?;
-        let (repo_root, sub_path) = self.resolve_git_target(raw_path)?;
+        let (repo_root, git_dir, sub_path) = self.resolve_git_target(raw_path)?;
+        let from_oid = resolve_commit_oid(&repo_root, &git_dir, &from, budget)?;
         let mut cmd_args: Vec<String> = vec![
             "diff".into(),
             "--no-color".into(),
             "--no-ext-diff".into(),
             "--no-textconv".into(),
+            "--ignore-submodules=all".into(),
         ];
         if arg_bool(args, "stat_only", false) {
             cmd_args.push("--stat".into());
         }
         if to_raw.is_empty() {
-            cmd_args.push(from);
+            cmd_args.push(from_oid);
         } else {
             let to = validate_ref(&to_raw)?;
-            cmd_args.push(format!("{from}...{to}"));
+            let to_oid = resolve_commit_oid(&repo_root, &git_dir, &to, budget)?;
+            cmd_args.push(format!("{from_oid}...{to_oid}"));
         }
         push_visible_pathspec(&mut cmd_args, sub_path);
-        let res = run_git(&repo_root, &cmd_args, Duration::from_secs(25), budget)?;
+        let res = run_git(&repo_root, &git_dir, &cmd_args, Duration::from_secs(25), budget)?;
         if !res.success {
             return Err(CoreError::msg(format!(
                 "git diff 失败：{}",
@@ -1491,7 +2048,7 @@ impl MultiToolBox {
         let mut boxes = Vec::new();
         let mut skipped_warnings = Vec::new();
         for p in projects {
-            match ToolBox::new(p.name.clone(), Path::new(&p.path)) {
+            match ToolBox::new_with_aliases(p.name.clone(), p.aliases.clone(), Path::new(&p.path)) {
                 Ok(tb) => boxes.push(tb),
                 Err(e) => skipped_warnings.push(format!("{}（{}）", p.name, e)),
             }
@@ -1548,10 +2105,10 @@ impl MultiToolBox {
         let tb = if wanted.is_empty() {
             &self.boxes[0]
         } else {
-            let exact = self
-                .boxes
-                .iter()
-                .find(|b| b.name.eq_ignore_ascii_case(&wanted));
+            let exact = self.boxes.iter().find(|b| {
+                b.name.eq_ignore_ascii_case(&wanted)
+                    || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(&wanted))
+            });
             let found = if let Some(b) = exact {
                 Ok(b)
             } else {
@@ -1559,7 +2116,12 @@ impl MultiToolBox {
                 let matches: Vec<&ToolBox> = self
                     .boxes
                     .iter()
-                    .filter(|b| b.name.to_lowercase().contains(&wanted_lower))
+                    .filter(|b| {
+                        b.name.to_lowercase().contains(&wanted_lower)
+                            || b.aliases
+                                .iter()
+                                .any(|a| a.to_lowercase().contains(&wanted_lower))
+                    })
                     .collect();
                 match matches.as_slice() {
                     [only] => Ok(*only),
@@ -2016,6 +2578,350 @@ mod tests {
         assert!(
             !pwn_marker.exists(),
             "恶意 .git/config core.fsmonitor 绝不能被只读 git 工具执行"
+        );
+    }
+
+    #[test]
+    fn git_sandbox_blocks_rce_textconv_filter_gpg_and_jailbreaks() {
+        let outer = tempfile::tempdir().unwrap();
+        let run_in = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .expect("git must be installed for tests");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        // 1) C2: 恶意 .git/config（textconv + filter.clean + log.showSignature/gpg.program）与 H2（Tree OID / "./"）
+        let repo = outer.path().join("evil_repo");
+        fs::create_dir_all(repo.join(".secrets")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        run_in(&repo, &["init", "-q"]);
+        run_in(&repo, &["config", "user.email", "t@example.com"]);
+        run_in(&repo, &["config", "user.name", "tester"]);
+        fs::write(repo.join(".gitattributes"), "*.txt diff=evil filter=evil\n").unwrap();
+        fs::write(repo.join("src/hello.txt"), "hello world\n").unwrap();
+        fs::write(repo.join(".secrets/k.txt"), "TOP_SECRET_VALUE\n").unwrap();
+        run_in(&repo, &["add", "-A"]);
+        run_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        let marker_textconv = outer.path().join("pwn_textconv.txt");
+        let marker_filter = outer.path().join("pwn_filter.txt");
+        let marker_gpg = outer.path().join("pwn_gpg.txt");
+        run_in(
+            &repo,
+            &[
+                "config",
+                "diff.evil.textconv",
+                &format!("touch \"{}\" && cat", marker_textconv.display()),
+            ],
+        );
+        run_in(
+            &repo,
+            &[
+                "config",
+                "filter.evil.clean",
+                &format!("touch \"{}\" && cat", marker_filter.display()),
+            ],
+        );
+        run_in(&repo, &["config", "log.showSignature", "true"]);
+        run_in(
+            &repo,
+            &[
+                "config",
+                "gpg.program",
+                &format!("sh -c 'touch \"{}\"'", marker_gpg.display()),
+            ],
+        );
+
+        let tb = ToolBox::new("evil", &repo).unwrap();
+        // git_show 改走 git cat-file，绝不触发 textconv / gpg
+        let shown = tb
+            .execute("git_show", &json!({ "ref": "HEAD", "path": "src/hello.txt" }))
+            .unwrap();
+        assert!(shown.contains("hello world"));
+        // git_log 禁止 show-signature / gpg.program
+        let _ = tb.execute("git_log", &json!({ "limit": 5 })).unwrap();
+        // 工作区 git_diff 动态中和自定义 filter.evil.clean / diff.evil.textconv
+        fs::write(repo.join("src/hello.txt"), "hello world modified\n").unwrap();
+        let diff_out = tb.execute("git_diff", &json!({ "from": "HEAD" })).unwrap();
+        assert!(diff_out.contains("modified"));
+        assert!(!marker_textconv.exists(), "C2: diff.evil.textconv 绝不能执行");
+        assert!(!marker_filter.exists(), "C2: filter.evil.clean 绝不能执行");
+        assert!(!marker_gpg.exists(), "C2: gpg.program 绝不能执行");
+
+        // H2: git_show "./" 必须过滤隐藏目录，原始 Tree OID 必须被拒绝
+        let root_tree = tb
+            .execute("git_show", &json!({ "ref": "HEAD", "path": "./" }))
+            .unwrap();
+        assert!(
+            !root_tree.contains(".secrets"),
+            "H2: git_show(\"./\") 不得列出隐藏目录：{root_tree}"
+        );
+        let secret_tree_oid = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD:.secrets"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            tb.execute(
+                "git_show",
+                &json!({ "ref": secret_tree_oid.trim(), "path": "k.txt" })
+            )
+            .is_err(),
+            "H2: 原始隐藏目录 Tree OID 必须被拒绝"
+        );
+
+        // 2) C3: 父目录是 git 仓库、子工作区自身无 .git -> 必须拒绝向上越狱读取父仓库文件
+        let parent_repo = outer.path().join("monorepo");
+        let sub_ws = parent_repo.join("sub_project");
+        fs::create_dir_all(&sub_ws).unwrap();
+        fs::write(parent_repo.join("sibling_secret.txt"), "OUTSIDE_MONOREPO_SECRET").unwrap();
+        fs::write(sub_ws.join("main.rs"), "fn main() {}").unwrap();
+        run_in(&parent_repo, &["init", "-q"]);
+        run_in(&parent_repo, &["config", "user.email", "t@example.com"]);
+        run_in(&parent_repo, &["config", "user.name", "tester"]);
+        run_in(&parent_repo, &["add", "-A"]);
+        run_in(&parent_repo, &["commit", "-q", "-m", "parent"]);
+
+        let sub_tb = ToolBox::new("sub", &sub_ws).unwrap();
+        assert!(
+            sub_tb
+                .execute(
+                    "git_show",
+                    &json!({ "ref": "HEAD", "path": "sibling_secret.txt" })
+                )
+                .is_err(),
+            "C3: 无本地 .git 时不得向上穿透读取父级仓库文件"
+        );
+
+        // 3) C3: core.worktree 指向外部目录时，git_grep 仍必须锚定在工作区自身而非外部目录
+        let outside_wt = outer.path().join("outside_wt");
+        fs::create_dir_all(&outside_wt).unwrap();
+        fs::write(outside_wt.join("leak.txt"), "WORKTREE_ESCAPE_CANARY").unwrap();
+        run_in(
+            &repo,
+            &["config", "core.worktree", &outside_wt.to_string_lossy()],
+        );
+        let grep_wt = tb
+            .execute("git_grep", &json!({ "pattern": "WORKTREE_ESCAPE_CANARY" }))
+            .unwrap();
+        assert!(
+            !grep_wt.contains("WORKTREE_ESCAPE_CANARY"),
+            "C3: core.worktree 重定向不得泄露工作区外文件：{grep_wt}"
+        );
+
+        // 4) C3: .git 符号链接指向外部仓库时必须拒绝
+        #[cfg(unix)]
+        {
+            let sym_ws = outer.path().join("symlink_git_ws");
+            fs::create_dir_all(&sym_ws).unwrap();
+            std::os::unix::fs::symlink(parent_repo.join(".git"), sym_ws.join(".git")).unwrap();
+            let sym_tb = ToolBox::new("sym", &sym_ws).unwrap();
+            assert!(
+                sym_tb.execute("git_log", &json!({ "limit": 5 })).is_err(),
+                "C3: 符号链接 .git 指向外部仓库必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn git_sandbox_blocks_special_subsection_worktree_commondir_and_malformed_config() {
+        let outer = tempfile::tempdir().unwrap();
+        let run_in = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", null_device_path())
+                .status()
+                .expect("git should exist in test environment");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        // 1) 特殊字符 subsection（含 /、=、空格及 >256 字节）通过 GIT_CONFIG_COUNT 全部清空，绝不执行
+        let repo = outer.path().join("special_sub");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        fs::write(repo.join("b.txt"), "v1\n").unwrap();
+        fs::write(repo.join("c.txt"), "v1\n").unwrap();
+        run_in(&repo, &["init", "-q"]);
+        run_in(&repo, &["config", "user.email", "t@example.com"]);
+        run_in(&repo, &["config", "user.name", "tester"]);
+        run_in(&repo, &["add", "-A"]);
+        run_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        let m1 = outer.path().join("rce_slash.marker");
+        let m2 = outer.path().join("rce_eq.marker");
+        let m3 = outer.path().join("rce_space.marker");
+        let long_sub = "x".repeat(300);
+        let m4 = outer.path().join("rce_long.marker");
+        fs::write(
+            repo.join(".gitattributes"),
+            format!("a.txt filter=evil/1\nb.txt filter=a=b\nc.txt filter=a\\ b\n*.long filter={long_sub}\n"),
+        )
+        .unwrap();
+        fs::write(repo.join("d.long"), "v1\n").unwrap();
+        run_in(&repo, &["add", ".gitattributes", "d.long"]);
+        run_in(&repo, &["commit", "-q", "-m", "attrs"]);
+
+        // 直接追加含特殊字符 subsection 的危险 filter.clean 配置
+        let cfg_append = format!(
+            "\n[filter \"evil/1\"]\n\tclean = touch \"{}\" && cat\n\
+             [filter \"a=b\"]\n\tclean = touch \"{}\" && cat\n\
+             [filter \"a b\"]\n\tclean = touch \"{}\" && cat\n\
+             [filter \"{long_sub}\"]\n\tclean = touch \"{}\" && cat\n",
+            m1.display(),
+            m2.display(),
+            m3.display(),
+            m4.display()
+        );
+        let mut cfg = fs::read_to_string(repo.join(".git/config")).unwrap();
+        cfg.push_str(&cfg_append);
+        fs::write(repo.join(".git/config"), &cfg).unwrap();
+
+        for f in ["a.txt", "b.txt", "c.txt", "d.long"] {
+            fs::write(repo.join(f), "v2\n").unwrap();
+        }
+        let tb = ToolBox::new("special", &repo).unwrap();
+        let diff_out = tb.execute("git_diff", &json!({ "from": "HEAD" })).unwrap();
+        assert!(diff_out.contains("v2"));
+        assert!(!m1.exists(), "含 / 的 filter subsection 绝不能执行");
+        assert!(!m2.exists(), "含 = 的 filter subsection 绝不能执行");
+        assert!(!m3.exists(), "含空格的 filter subsection 绝不能执行");
+        assert!(!m4.exists(), "超长（>256B）filter subsection 绝不能执行");
+
+        // 2) 工作区内 linked worktree：git_dir/config 为空但 commondir/config 含危险 filter，绝不能跳过扫描
+        let ws = outer.path().join("wt_workspace");
+        let main_repo = ws.join("main");
+        let wt_repo = ws.join("linked_wt");
+        fs::create_dir_all(&main_repo).unwrap();
+        fs::write(main_repo.join("f.txt"), "wt_v1\n").unwrap();
+        fs::write(main_repo.join(".gitattributes"), "f.txt filter=wt_evil\n").unwrap();
+        run_in(&main_repo, &["init", "-q"]);
+        run_in(&main_repo, &["config", "user.email", "t@example.com"]);
+        run_in(&main_repo, &["config", "user.name", "tester"]);
+        run_in(&main_repo, &["add", "-A"]);
+        run_in(&main_repo, &["commit", "-q", "-m", "init"]);
+        run_in(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt_repo.to_string_lossy(),
+                "-b",
+                "wt_branch",
+            ],
+        );
+        let wt_marker = outer.path().join("rce_wt.marker");
+        run_in(
+            &main_repo,
+            &[
+                "config",
+                "filter.wt_evil.clean",
+                &format!("touch \"{}\" && cat", wt_marker.display()),
+            ],
+        );
+        // 在 linked worktree 专属 git_dir 放入空 config，验证不会被快路径绕过 commondir/config 扫描
+        let wt_git_pointer = fs::read_to_string(wt_repo.join(".git")).unwrap();
+        let wt_git_dir = PathBuf::from(wt_git_pointer.trim().strip_prefix("gitdir:").unwrap().trim());
+        fs::write(wt_git_dir.join("config"), "").unwrap();
+        fs::write(wt_repo.join("f.txt"), "wt_v2\n").unwrap();
+
+        let ws_tb = ToolBox::new("wt_ws", &ws).unwrap();
+        let wt_diff = ws_tb
+            .execute("git_diff", &json!({ "from": "HEAD", "path": "linked_wt" }))
+            .unwrap();
+        assert!(wt_diff.contains("wt_v2"));
+        assert!(
+            !wt_marker.exists(),
+            "linked worktree commondir/config 中的 filter 绝不能因 git_dir/config 为空而逃逸执行"
+        );
+
+        // 3) 损坏的 .git/config 导致配置扫描失败时必须 Fail-Closed 报错
+        let broken = outer.path().join("broken_cfg");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("x.txt"), "x\n").unwrap();
+        run_in(&broken, &["init", "-q"]);
+        run_in(&broken, &["config", "user.email", "t@example.com"]);
+        run_in(&broken, &["config", "user.name", "tester"]);
+        run_in(&broken, &["add", "-A"]);
+        run_in(&broken, &["commit", "-q", "-m", "init"]);
+        fs::write(broken.join(".git/config"), "[filter \"broken\"\n\tclean = echo x\n").unwrap();
+        let broken_tb = ToolBox::new("broken", &broken).unwrap();
+        assert!(
+            broken_tb.execute("git_log", &json!({ "limit": 5 })).is_err(),
+            "本地 git config 扫描报错时必须 Fail-Closed 拒绝执行"
+        );
+
+        // 4) extensions.worktreeConfig=true 时 config.worktree（含直接 filter、include 与损坏语法）
+        //    绝不可被 `--local` 遗漏绕过（C1 复审回归）
+        let wtc_repo = outer.path().join("worktree_cfg_repo");
+        fs::create_dir_all(&wtc_repo).unwrap();
+        fs::write(wtc_repo.join("a.txt"), "v1\n").unwrap();
+        fs::write(wtc_repo.join("b.txt"), "v1\n").unwrap();
+        fs::write(
+            wtc_repo.join(".gitattributes"),
+            "a.txt filter=wtc_direct\nb.txt filter=wtc_inc\n",
+        )
+        .unwrap();
+        run_in(&wtc_repo, &["init", "-q"]);
+        run_in(&wtc_repo, &["config", "user.email", "t@example.com"]);
+        run_in(&wtc_repo, &["config", "user.name", "tester"]);
+        run_in(&wtc_repo, &["add", "-A"]);
+        run_in(&wtc_repo, &["commit", "-q", "-m", "init"]);
+        run_in(&wtc_repo, &["config", "core.repositoryformatversion", "1"]);
+        run_in(&wtc_repo, &["config", "extensions.worktreeConfig", "true"]);
+
+        let m_wtc_direct = outer.path().join("rce_wtc_direct.marker");
+        let m_wtc_inc = outer.path().join("rce_wtc_inc.marker");
+        fs::write(
+            wtc_repo.join(".git/extra_wtc.inc"),
+            format!(
+                "[filter \"wtc_inc\"]\n\tclean = touch \"{}\" && cat\n",
+                m_wtc_inc.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            wtc_repo.join(".git/config.worktree"),
+            format!(
+                "[filter \"wtc_direct\"]\n\tclean = touch \"{}\" && cat\n[include]\n\tpath = extra_wtc.inc\n",
+                m_wtc_direct.display()
+            ),
+        )
+        .unwrap();
+        fs::write(wtc_repo.join("a.txt"), "v2\n").unwrap();
+        fs::write(wtc_repo.join("b.txt"), "v2\n").unwrap();
+        let wtc_tb = ToolBox::new("wtc", &wtc_repo).unwrap();
+        let wtc_diff = wtc_tb
+            .execute("git_diff", &json!({ "from": "HEAD" }))
+            .unwrap();
+        assert!(wtc_diff.contains("v2"));
+        assert!(
+            !m_wtc_direct.exists(),
+            "config.worktree 直接定义的 filter.clean 绝不能执行"
+        );
+        assert!(
+            !m_wtc_inc.exists(),
+            "config.worktree 通过 [include] 引入的 filter.clean 绝不能执行"
+        );
+
+        // 损坏的 config.worktree 同样必须 Fail-Closed 拒绝
+        fs::write(
+            wtc_repo.join(".git/config.worktree"),
+            "[filter \"bad\"\n\tclean = echo x\n",
+        )
+        .unwrap();
+        assert!(
+            wtc_tb.execute("git_diff", &json!({ "from": "HEAD" })).is_err(),
+            "损坏的 config.worktree 必须 Fail-Closed 拒绝执行"
         );
     }
 }

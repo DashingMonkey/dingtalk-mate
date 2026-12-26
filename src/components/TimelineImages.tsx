@@ -60,6 +60,17 @@ function setCachedImage(todoId: string, path: string, data: TodoImageData) {
   }
 }
 
+export function evictTodoImages(todoIds: string[]) {
+  if (todoIds.length === 0) return;
+  const prefixes = todoIds.map((id) => `${id}::`);
+  for (const [key, data] of imageCache.entries()) {
+    if (prefixes.some((p) => key.startsWith(p))) {
+      imageCacheBytes = Math.max(0, imageCacheBytes - entryApproxBytes(data));
+      imageCache.delete(key);
+    }
+  }
+}
+
 export function loadTodoImage(todoId: string, path: string): Promise<TodoImageData> {
   const cached = getCachedImage(todoId, path);
   if (cached) return Promise.resolve(cached);
@@ -244,6 +255,8 @@ export function ImageLightbox({
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const prevIndexRef = useRef<number | null>(null);
+  const prevTodoIdRef = useRef<string>(todoId);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -282,28 +295,58 @@ export function ImageLightbox({
     });
   }, []);
 
+  // 打开灯箱时将焦点移入弹窗并关闭时还原，防止退格/删除等快捷键穿透到后台任务列表
   useEffect(() => {
     if (!activePath) return;
-    resetView();
-    setNaturalSize(null);
+    const prevFocus = document.activeElement as HTMLElement | null;
+    backdropRef.current?.focus({ preventScroll: true });
+    return () => {
+      dragRef.current = null;
+      setDragging(false);
+      prevFocus?.focus?.({ preventScroll: true });
+    };
+  }, [Boolean(activePath)]);
+
+  useEffect(() => {
+    // 切换图片或关闭时始终清理拖拽态，避免 Esc / 方向键打断拖拽导致 dragging 卡死
+    dragRef.current = null;
+    setDragging(false);
+
+    if (!activePath || index === null) {
+      prevIndexRef.current = null;
+      return;
+    }
+
+    const isSameSlotUpgrade = prevIndexRef.current === index && prevTodoIdRef.current === todoId;
+    prevIndexRef.current = index;
+    prevTodoIdRef.current = todoId;
+
+    if (!isSameSlotUpgrade) {
+      resetView();
+      setNaturalSize(null);
+    }
+
     const cached = getCachedImage(todoId, activePath);
     if (cached) {
       setState({ status: 'ready', data: cached });
     } else {
       let cancelled = false;
-      setState({ status: 'loading' });
+      // 同一张图从缩略图静默升级为高清图时保留当前画面与缩放，加载完成后无缝替换，不闪回 loading
+      if (!isSameSlotUpgrade) {
+        setState({ status: 'loading' });
+      }
       loadTodoImage(todoId, activePath)
         .then((data) => {
           if (!cancelled) setState({ status: 'ready', data });
         })
         .catch((err) => {
-          if (!cancelled) setState({ status: 'error', error: String(err) });
+          if (!cancelled && !isSameSlotUpgrade) setState({ status: 'error', error: String(err) });
         });
       return () => {
         cancelled = true;
       };
     }
-  }, [todoId, activePath, retryTick, resetView]);
+  }, [todoId, activePath, index, retryTick, resetView]);
 
   useEffect(() => {
     const el = backdropRef.current;
@@ -333,6 +376,35 @@ export function ImageLightbox({
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const container = backdropRef.current;
+        if (container) {
+          const focusables = Array.from(
+            container.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex]:not([tabindex="-1"])'),
+          );
+          if (focusables.length > 0) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const cur = document.activeElement as HTMLElement | null;
+            if (e.shiftKey && (cur === first || cur === container)) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && cur === last) {
+              e.preventDefault();
+              first.focus();
+            }
+          } else {
+            e.preventDefault();
+          }
+        }
+        return;
+      }
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        // 拦截退格/删除键，防止大图预览期间误触发后台任务列表的批量永久删除
+        e.preventDefault();
+        e.stopPropagation();
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -374,6 +446,7 @@ export function ImageLightbox({
       role="dialog"
       aria-modal="true"
       aria-label="图片大图预览"
+      tabIndex={-1}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

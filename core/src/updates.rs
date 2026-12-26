@@ -58,6 +58,16 @@ struct ParsedSemver<'a> {
     prerelease: Option<&'a str>,
 }
 
+fn parse_semver_numeric(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
 fn parse_semver(raw: &str) -> Option<ParsedSemver<'_>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -66,17 +76,32 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver<'_>> {
     let without_build = trimmed.split('+').next().unwrap_or(trimmed);
     let (core_str, prerelease) = match without_build.split_once('-') {
         Some((core, pre)) => {
-            if pre.is_empty() || pre.split('.').any(str::is_empty) {
+            if pre.is_empty() {
                 return None;
+            }
+            for seg in pre.split('.') {
+                if seg.is_empty()
+                    || !seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+                if seg.len() > 1
+                    && seg.starts_with('0')
+                    && seg.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
             }
             (core, Some(pre))
         }
         None => (without_build, None),
     };
     let mut parts = core_str.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let major = parse_semver_numeric(parts.next()?)?;
+    let minor = parse_semver_numeric(parts.next()?)?;
+    let patch = parse_semver_numeric(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -161,6 +186,20 @@ fn pick_github_asset<'a>(
         let mut score = 0;
         let arm = name.contains("arm64") || name.contains("aarch64");
         let x64 = name.contains("x64") || name.contains("x86_64") || name.contains("amd64");
+        // 明确排除 32 位 x86 安装包，防止 `setup-x86.exe` 得分高于无架构后缀的 64 位绿色版
+        let is_x86_32 = !x64
+            && (name.contains("i386")
+                || name.contains("i686")
+                || name.contains("ia32")
+                || name.contains("-x86.")
+                || name.contains("_x86.")
+                || name.contains("-x86-")
+                || name.contains("_x86_")
+                || name.contains("x86-setup")
+                || name.contains("x86_setup"));
+        if is_x86_32 {
+            return None;
+        }
         if arm || x64 {
             if (arch == "arm64" && arm) || (arch == "x64" && x64) {
                 score += 2;
@@ -342,34 +381,118 @@ fn check_updates_with_policy(
     }))
 }
 
-fn is_trusted_download_host(feed: &Url, download: &Url) -> bool {
-    let (Some(fh), Some(dh)) = (feed.host_str(), download.host_str()) else {
-        return false;
-    };
-    let fh = fh.to_ascii_lowercase();
-    let dh = dh.to_ascii_lowercase();
-    if fh == dh {
-        return true;
+fn extract_github_owner_repo(feed: &Url) -> Option<(String, String)> {
+    let host = feed.host_str()?.to_ascii_lowercase();
+    let segs: Vec<&str> = feed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+    if host == "api.github.com" {
+        if segs.len() >= 3 && segs[0].eq_ignore_ascii_case("repos") {
+            return Some((segs[1].to_ascii_lowercase(), segs[2].to_ascii_lowercase()));
+        }
+    } else if host == "github.com" && segs.len() >= 2 {
+        return Some((segs[0].to_ascii_lowercase(), segs[1].to_ascii_lowercase()));
     }
-    if fh == "api.github.com" || fh == "github.com" {
-        return dh == "github.com"
-            || dh == "objects.githubusercontent.com"
-            || dh == "release-assets.githubusercontent.com"
-            || dh.ends_with(".githubusercontent.com");
+    None
+}
+
+fn is_shared_hosting_suffix(host: &str) -> bool {
+    const SHARED_SUFFIXES: &[&str] = &[
+        "github.io",
+        "githubusercontent.com",
+        "gitlab.io",
+        "vercel.app",
+        "netlify.app",
+        "pages.dev",
+        "workers.dev",
+        "r2.dev",
+        "fly.dev",
+        "onrender.com",
+        "amazonaws.com",
+        "cloudfront.net",
+        "azurewebsites.net",
+        "windows.net",
+        "googleapis.com",
+        "appspot.com",
+        "firebaseapp.com",
+        "web.app",
+        "herokuapp.com",
+        "aliyuncs.com",
+        "myqcloud.com",
+        "huaweicloud.com",
+    ];
+    SHARED_SUFFIXES
+        .iter()
+        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+fn registrable_domain(host: &str) -> Option<String> {
+    let trimmed = host.trim_end_matches('.');
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return None;
     }
-    // 自定义发布源：允许相同注册域（如 updates.example.com -> downloads.example.com）
-    let registrable = |h: &str| -> Option<String> {
-        let parts: Vec<&str> = h.split('.').collect();
-        if parts.len() < 2 {
+    const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.hk", "com.tw", "com.sg", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
+        "co.kr", "com.br", "com.mx", "co.in", "co.nz", "co.za",
+    ];
+    let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+        if parts.len() < 3 {
             return None;
         }
-        Some(format!(
-            "{}.{}",
-            parts[parts.len() - 2],
-            parts[parts.len() - 1]
-        ))
+        return Some(format!("{}.{last_two}", parts[parts.len() - 3]));
+    }
+    Some(last_two)
+}
+
+fn is_trusted_download_host(feed: &Url, download: &Url) -> bool {
+    let (Some(feed_host), Some(dl_host)) = (feed.host(), download.host()) else {
+        return false;
     };
-    registrable(&fh).is_some() && registrable(&fh) == registrable(&dh)
+    let (Some(fh_raw), Some(dh_raw)) = (feed.host_str(), download.host_str()) else {
+        return false;
+    };
+    let fh = fh_raw.trim_end_matches('.').to_ascii_lowercase();
+    let dh = dh_raw.trim_end_matches('.').to_ascii_lowercase();
+
+    // GitHub 发布源：严格校验 `https://github.com/{owner}/{repo}/releases/download/`，移除通配 `*.githubusercontent.com`
+    if fh == "api.github.com" || fh == "github.com" {
+        if dh != "github.com" || download.port_or_known_default() != Some(443) {
+            return false;
+        }
+        let Some((owner, repo)) = extract_github_owner_repo(feed) else {
+            return false;
+        };
+        let expected_prefix = format!("/{owner}/{repo}/releases/download/");
+        return download
+            .path()
+            .to_ascii_lowercase()
+            .starts_with(&expected_prefix);
+    }
+
+    // IP 地址不允许做点分后缀匹配（防 192.0.2.10 与 198.51.2.10 碰撞），必须精确同主机且同端口
+    if !matches!(feed_host, url::Host::Domain(_)) || !matches!(dl_host, url::Host::Domain(_)) {
+        return fh == dh && feed.port_or_known_default() == download.port_or_known_default();
+    }
+
+    if fh == dh {
+        return feed.port_or_known_default() == download.port_or_known_default();
+    }
+
+    // 多租户公共托管后缀（github.io / vercel.app / s3 等）必须严格同主机名
+    if is_shared_hosting_suffix(&fh) || is_shared_hosting_suffix(&dh) {
+        return false;
+    }
+
+    if feed.port_or_known_default() != download.port_or_known_default() {
+        return false;
+    }
+
+    // 自定义发布源：允许同一独立注册域（含多段公共后缀识别，防 .co.uk/.com.cn 碰撞）
+    registrable_domain(&fh).is_some() && registrable_domain(&fh) == registrable_domain(&dh)
 }
 
 #[cfg(test)]
@@ -662,5 +785,20 @@ mod tests {
             let res = check_updates_with_policy(Some(&url), "0.3.0", "win32", "x64", true).unwrap();
             assert_eq!(res, json!({ "state": "current" }));
         }
+    }
+
+    #[test]
+    fn trusted_download_host_blocks_trailing_dot_shared_hosting_bypass() {
+        let feed_a = Url::parse("https://a.github.io./feed.json").unwrap();
+        let dl_b = Url::parse("https://b.github.io./DingTalkMate.dmg").unwrap();
+        let dl_a = Url::parse("https://a.github.io./DingTalkMate.dmg").unwrap();
+        assert!(
+            !is_trusted_download_host(&feed_a, &dl_b),
+            "带尾点的共享托管子域绝不可跨租户放行"
+        );
+        assert!(
+            is_trusted_download_host(&feed_a, &dl_a),
+            "同主机带尾点应正常放行"
+        );
     }
 }

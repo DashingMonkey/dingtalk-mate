@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -11,10 +12,10 @@ use serde_json::{Value, json};
 use crate::{
     inference::{
         DEFAULT_PLATFORM_LABEL, HistoryMessage, MAX_TRIAGE_RETRIES, RecentChatLine,
-        STAGE1_MAX_TOKENS, TriageDecision, TriageOutcome,
+        STAGE1_MAX_TOKENS, TriageDecision, TriageOutcome, extract_json_object,
         media::{
             MAX_IMAGES_PER_REQUEST, content_with_image_parts, format_time, image_content_part,
-            summarize_line, truncate_chars,
+            is_cancelled, summarize_line, truncate_chars,
         },
         provider::{ChatRequest, LlmProvider, OpenAiCompatProvider},
     },
@@ -76,8 +77,8 @@ pub struct TriageContext<'a> {
     pub now_ms: i64,
     pub history: &'a [HistoryMessage],
     pub images: &'a [String],
-    /// 允许读取多模态图片的根目录白名单（Some 时强制 Fail-Closed 二次校验）
-    pub allowed_image_roots: Option<&'a [PathBuf]>,
+    /// 允许读取多模态图片的根目录白名单（强制 Fail-Closed：空切片拒绝读取任何本地图片）
+    pub allowed_image_roots: &'a [PathBuf],
     pub bound_projects: &'a [Project],
     pub all_projects: &'a [Project],
     pub unfinished_todos: &'a [Todo],
@@ -87,6 +88,7 @@ pub struct TriageContext<'a> {
     pub fallback_all: bool,
     pub auto_merge: bool,
     pub filter_chitchat: bool,
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// Stage 1：轻量路由、意图识别、未完成任务归并及终态/发起方过滤判定（默认使用 OpenAI 兼容 HTTP Provider）。
@@ -147,6 +149,29 @@ pub fn triage_message_with_provider(
             duration_ms: started.elapsed().as_millis() as i64,
             usage: None,
         };
+    }
+
+    let cancelled_outcome = |usage: Option<TokenUsage>| TriageOutcome {
+        decision: TriageDecision {
+            action: "skip".into(),
+            target_task_id: None,
+            intent: "general".into(),
+            title: String::new(),
+            project_ids: vec![],
+            need_fallback: false,
+            context_summary: String::new(),
+            routing_mode: "unassigned".into(),
+            routing_reason: "分诊请求已取消".into(),
+        },
+        stage: "cancelled".into(),
+        matched_rule: "ai_triage_cancelled".into(),
+        raw_response: String::new(),
+        duration_ms: started.elapsed().as_millis() as i64,
+        usage,
+    };
+
+    if is_cancelled(ctx.cancel) {
+        return cancelled_outcome(None);
     }
 
     let heuristic =
@@ -328,6 +353,7 @@ pub fn triage_message_with_provider(
         ""
     };
 
+    let bounded_content = truncate_chars(trimmed, 4_000);
     let build_prompts =
         |scope: &str, projects: &[Project], fallback_pass: bool| -> (String, String) {
             let project_rule = match scope {
@@ -383,7 +409,7 @@ pub fn triage_message_with_provider(
             let user = format!(
                 "会话类型：{conv_type}\n会话名称：{conv_title}\n发送人：{sender_name}{outbound_section}\n\n\
                  【本会话最近 1 小时聊天记录（仅作上下文参考，不要为其中已有任务的旧消息重复建任务；只判断下面的当前消息）】\n{history_fmt}\n\n\
-                 【当前消息】\n\"\"\"\n{trimmed}\n\"\"\"\n\n\
+                 【当前消息】\n\"\"\"\n{bounded_content}\n\"\"\"\n\n\
                  {project_section}\n\n\
                  【当前未完成任务列表（同会话，最多 5 条）】\n{tasks_fmt}{closed_fmt}{recent_chat_fmt}",
                 conv_type = ctx.conv_type,
@@ -410,11 +436,19 @@ pub fn triage_message_with_provider(
         parts
     };
 
+    enum AskErr {
+        Cancelled,
+        Failed(String),
+    }
+
     let mut triage_usage: Option<TokenUsage> = None;
     let mut ask = |scope: &str,
                    projects: &[Project],
                    fallback_pass: bool|
-     -> std::result::Result<(TriageDecision, String), String> {
+     -> std::result::Result<(TriageDecision, String), AskErr> {
+        if is_cancelled(ctx.cancel) {
+            return Err(AskErr::Cancelled);
+        }
         let (sys, mut user) = build_prompts(scope, projects, fallback_pass);
         if !triage_image_parts.is_empty() {
             user.push_str(&format!(
@@ -436,9 +470,13 @@ pub fn triage_message_with_provider(
             max_retries: MAX_TRIAGE_RETRIES,
             max_tokens: STAGE1_MAX_TOKENS,
         };
-        let reply = provider
-            .chat(&req, None)
-            .map_err(|e| format!("分诊请求失败：{e}"))?;
+        let reply = provider.chat(&req, ctx.cancel).map_err(|e| {
+            if e.is_cancelled() || is_cancelled(ctx.cancel) {
+                AskErr::Cancelled
+            } else {
+                AskErr::Failed(format!("分诊请求失败：{e}"))
+            }
+        })?;
         triage_usage = TokenUsage::merge(triage_usage.take(), reply.usage);
         let raw = reply
             .message
@@ -446,10 +484,36 @@ pub fn triage_message_with_provider(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        match parse_triage_json(&raw) {
-            Some(decision) => Ok((decision, raw)),
-            None => Err(format!("分诊响应不是有效 JSON：{}", truncate_chars(&raw, 600))),
+        let Some(mut decision) = parse_triage_json(&raw) else {
+            return Err(AskErr::Failed(format!(
+                "分诊响应不是有效 JSON：{}",
+                truncate_chars(&raw, 600)
+            )));
+        };
+        if !matches!(
+            decision.action.as_str(),
+            "create" | "append" | "append_silent" | "stop_resolved" | "ignore" | "ignore_closed"
+        ) {
+            // 未知/非法 action 不得退回启发式新建 pending 任务，直接收敛为 skip 交由落库层跳过
+            let bad = decision.action.clone();
+            decision.action = "skip".into();
+            decision.need_fallback = false;
+            decision.routing_reason = format!("分诊返回了未知 action（{bad}），已安全跳过");
         }
+        if !matches!(
+            decision.intent.as_str(),
+            "bug" | "field" | "feasibility" | "sql" | "general" | "chitchat"
+        ) {
+            decision.intent = if matches!(decision.action.as_str(), "ignore" | "ignore_closed") {
+                "chitchat".into()
+            } else {
+                "general".into()
+            };
+        }
+        // 严格将返回的项目引用收敛并归一化为当前轮次授权项目集合内的真实 Project.id
+        // （既防止 Pass 1 bound 作用域越权返回全量项目，又保留 LLM 输出项目名/别名时的合法解析）
+        decision.project_ids = crate::pipeline::resolve_project_refs(&decision.project_ids, projects);
+        Ok((decision, raw))
     };
 
     let bound_first =
@@ -457,11 +521,14 @@ pub fn triage_message_with_provider(
     if bound_first {
         let (mut first, first_raw) = match ask("bound", ctx.bound_projects, false) {
             Ok(v) => v,
-            Err(err) => return heuristic(false, "ai_triage_failed_pass1", err, triage_usage),
+            Err(AskErr::Cancelled) => return cancelled_outcome(triage_usage),
+            Err(AskErr::Failed(err)) => {
+                return heuristic(false, "ai_triage_failed_pass1", err, triage_usage);
+            }
         };
         if matches!(
             first.action.as_str(),
-            "ignore" | "ignore_closed" | "append_silent" | "stop_resolved"
+            "ignore" | "ignore_closed" | "append_silent" | "stop_resolved" | "skip"
         ) || !first.need_fallback
         {
             first.need_fallback = false;
@@ -476,7 +543,8 @@ pub fn triage_message_with_provider(
         }
         let (mut second, second_raw) = match ask("all", ctx.all_projects, true) {
             Ok(v) => v,
-            Err(err) => {
+            Err(AskErr::Cancelled) => return cancelled_outcome(triage_usage),
+            Err(AskErr::Failed(err)) => {
                 return heuristic(
                     false,
                     "ai_triage_failed_pass2",
@@ -488,7 +556,7 @@ pub fn triage_message_with_provider(
         second.need_fallback = false;
         if !matches!(
             second.action.as_str(),
-            "ignore" | "ignore_closed" | "append_silent" | "stop_resolved"
+            "ignore" | "ignore_closed" | "append_silent" | "stop_resolved" | "skip"
         ) && second.project_ids.is_empty()
         {
             second.routing_mode = "unassigned".into();
@@ -519,12 +587,13 @@ pub fn triage_message_with_provider(
     };
     let (mut decision, raw) = match ask(scope, projects, false) {
         Ok(v) => v,
-        Err(err) => return heuristic(false, "ai_triage_failed", err, triage_usage),
+        Err(AskErr::Cancelled) => return cancelled_outcome(triage_usage),
+        Err(AskErr::Failed(err)) => return heuristic(false, "ai_triage_failed", err, triage_usage),
     };
     decision.need_fallback = false;
     if !matches!(
         decision.action.as_str(),
-        "ignore" | "ignore_closed" | "append_silent" | "stop_resolved"
+        "ignore" | "ignore_closed" | "append_silent" | "stop_resolved" | "skip"
     ) && decision.project_ids.is_empty()
     {
         decision.routing_mode = "unassigned".into();
@@ -540,13 +609,7 @@ pub fn triage_message_with_provider(
 }
 
 pub(crate) fn parse_triage_json(raw: &str) -> Option<TriageDecision> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    serde_json::from_str::<TriageDecision>(&trimmed[start..=end]).ok()
+    extract_json_object::<TriageDecision>(raw)
 }
 
 pub fn is_obvious_chitchat(text: &str) -> bool {
@@ -809,7 +872,7 @@ mod tests {
             now_ms: 0,
             history: &[],
             images: &[],
-            allowed_image_roots: None,
+            allowed_image_roots: &[],
             bound_projects: &[],
             all_projects: &projects,
             unfinished_todos: &[],
@@ -819,6 +882,7 @@ mod tests {
             fallback_all: true,
             auto_merge: false,
             filter_chitchat: true,
+            cancel: None,
         };
         let decision = heuristic_triage(&ctx);
         assert_eq!(decision.action, "create");
@@ -891,7 +955,7 @@ mod tests {
             now_ms: 1000,
             history: &[],
             images: &[],
-            allowed_image_roots: None,
+            allowed_image_roots: &[],
             bound_projects: &projects,
             all_projects: &projects,
             unfinished_todos: &[],
@@ -901,6 +965,7 @@ mod tests {
             fallback_all: false,
             auto_merge: true,
             filter_chitchat: true,
+            cancel: None,
         };
         let outcome = triage_message_with_provider(&provider, &ModelSettings::default(), "", &ctx);
         assert_eq!(outcome.stage, "ai_triage");

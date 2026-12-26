@@ -46,6 +46,80 @@ pub(crate) const STAGE1_MAX_TOKENS: u32 = 1024;
 pub(crate) const SUPERVISOR_MAX_TOKENS: u32 = 256;
 pub(crate) const STAGE2_MAX_TOKENS: u32 = 8192;
 
+/// 从可能包含前后推理文字或 Markdown 代码围栏的模型输出中精确提取并反序列化 JSON 对象，
+/// 使用字符串字面量感知的括号平衡扫描，避免被推理文本中的孤立 `{`/`}` 破坏。
+pub(crate) fn extract_json_object<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<T>(trimmed) {
+        return Some(parsed);
+    }
+    // 尝试提取 Markdown 围栏中的 JSON 块
+    let mut cursor = trimmed;
+    while let Some(pos) = cursor.find("```") {
+        let rest = &cursor[pos + 3..];
+        let body = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+        if let Some(end) = body.find("```") {
+            let candidate = body[..end].trim();
+            if let Ok(parsed) = serde_json::from_str::<T>(candidate) {
+                return Some(parsed);
+            }
+            cursor = &body[end + 3..];
+        } else {
+            break;
+        }
+    }
+    // 逐个扫描字符串感知的平衡 `{ ... }` 对象（优先尝试靠后的完整对象，适配推理前缀含花括号的场景）
+    let mut slices: Vec<&str> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                slices.push(&trimmed[start..=j]);
+                                i = j;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    for slice in slices.into_iter().rev() {
+        if let Ok(parsed) = serde_json::from_str::<T>(slice) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
 /// 传给分诊的会话历史消息（仅作上下文参考，不直接为旧消息重复建任务）。
 #[derive(Debug, Clone)]
 pub struct HistoryMessage {

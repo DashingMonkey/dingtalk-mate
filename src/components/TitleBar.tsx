@@ -30,10 +30,22 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const engineTitle = `${preset.name} · ${model.model || '未选择模型'}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;
 
   const handleClose = async () => {
-    if (settings.minimizeToTray) {
-      toast('窗口已隐藏到系统托盘，后台持续监听钉钉消息', 'info');
+    try {
+      await rpc('window.close');
+      if (settings.minimizeToTray) {
+        toast('窗口已隐藏到系统托盘，后台持续监听钉钉消息', 'info');
+      }
+    } catch (e) {
+      toast(`窗口操作失败：${String(e)}`, 'error');
     }
-    await rpc('window.close');
+  };
+
+  const handleMinimize = () => {
+    void rpc('window.minimize').catch((e) => toast(`最小化失败：${String(e)}`, 'error'));
+  };
+
+  const handleToggleMaximize = () => {
+    void rpc('window.toggleMaximize').catch((e) => toast(`窗口缩放失败：${String(e)}`, 'error'));
   };
 
   return (
@@ -54,7 +66,7 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
 
         <button
           type="button"
-          className={`live-pill ${source.ok ? 'ok' : 'warn'}`}
+          className={`live-pill ${source.paused ? 'warn' : source.ok ? 'ok' : 'warn'}`}
           onClick={() => openSettings('source')}
           title={source.paused ? source.pauseReason || '监听已暂停' : '查看钉钉本地 SQLite 只读监听状态'}
         >
@@ -106,14 +118,15 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
 
         {showWinControls && (
           <div className="win-controls">
-            <button type="button" className="win-btn" title="最小化" onClick={() => void rpc('window.minimize')}>
+            <button type="button" className="win-btn" title="最小化" aria-label="最小化窗口" onClick={handleMinimize}>
               <Minus size={14} />
             </button>
             <button
               type="button"
               className="win-btn"
               title={maximized ? '还原' : '最大化'}
-              onClick={() => void rpc('window.toggleMaximize')}
+              aria-label={maximized ? '还原窗口' : '最大化窗口'}
+              onClick={handleToggleMaximize}
             >
               {maximized ? <Copy size={12} /> : <Square size={12} />}
             </button>
@@ -121,6 +134,7 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
               type="button"
               className="win-btn close"
               title={settings.minimizeToTray ? '隐藏到系统托盘（后台继续运行）' : '退出程序'}
+              aria-label={settings.minimizeToTray ? '隐藏到系统托盘' : '关闭窗口'}
               onClick={() => void handleClose()}
             >
               <X size={14} />

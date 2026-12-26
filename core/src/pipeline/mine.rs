@@ -7,15 +7,21 @@ use crate::{
     ingest,
     model::Todo,
     pipeline::{
-        PipelineCtx, PipelineHost, TriageAuditParams, human_takeover_reason, record_triage_audit_at,
+        PipelineCtx, PipelineHost, TriageAuditParams, human_takeover_reason, is_cancelled,
+        record_triage_audit_at,
     },
 };
+
+pub enum MineEventOutcome {
+    Settled { changed: usize },
+    Deferred { created_at: i64 },
+}
 
 pub fn handle_mine_event<H: PipelineHost>(
     host: &H,
     ctx: &PipelineCtx<'_>,
     message: ChatMessage,
-) -> Result<usize> {
+) -> Result<MineEventOutcome> {
     let conv_info = ctx.session.conversation(message.conv_id())?;
     let is_single = conv_info
         .as_ref()
@@ -24,7 +30,7 @@ pub fn handle_mine_event<H: PipelineHost>(
     let conv_type_str = conv_info
         .as_ref()
         .map(|c| c.kind.as_str())
-        .unwrap_or("single");
+        .unwrap_or("group");
     let conv_title_str = conv_info
         .as_ref()
         .map(|c| c.title.as_str())
@@ -60,7 +66,6 @@ pub fn handle_mine_event<H: PipelineHost>(
             };
 
             if let Some(active) = active_opt {
-                let pre_append_active = active.clone();
                 let last_msg_time = active
                     .messages
                     .last()
@@ -78,7 +83,33 @@ pub fn handle_mine_event<H: PipelineHost>(
                 // 仅把任务创建之后的本人消息追加到时间线；更早的消息由新建任务时按发起前文统一补齐
                 if message.created_at >= active.msg_time && group_attach_ok {
                     let reply_body = message.effective_reply_body();
-                    if let Ok(updated) = store.append_task_message_with_images(
+                    // 人工接管刹车（单聊默认启用；群聊需明确引用或 @原发起人，防止大群误刹车）：
+                    // 1) 0ms 规则：pending/detecting + 零歧义确定性短答/已修复；或 15 分钟内我方实时乒乓 >= 2 条；
+                    // 2) 独立轻量 AI 裁判：pending/detecting 期间我方发出实质回复时，判断是否已一次性完整答复。
+                    let takeover_eligible =
+                        is_single || is_explicit_quote || mentions_task_sender;
+                    let is_active_detect =
+                        matches!(active.status.as_str(), "pending" | "detecting");
+                    let instant_answer = ingest::is_human_instant_direct_answer(reply_body);
+                    let live_takeover = ingest::would_be_live_human_takeover(
+                        &active,
+                        reply_body,
+                        message.created_at,
+                    );
+                    let needs_supervisor = takeover_eligible
+                        && is_active_detect
+                        && !instant_answer
+                        && !live_takeover
+                        && ingest::needs_mine_supervisor_check(reply_body);
+
+                    if needs_supervisor {
+                        // 延后落库与结算直至轻量裁判完成：若停机取消打断裁判，返回 Deferred，
+                        // 下次启动会重新拉取并完成裁判，避免漏刹车或写入虚假 fallback 审计。
+                        supervisor_target = Some(active);
+                        return Ok(());
+                    }
+
+                    let updated = store.append_task_message_with_images(
                         &active.id,
                         &message.msg_ref,
                         &message.sender_id,
@@ -90,33 +121,16 @@ pub fn handle_mine_event<H: PipelineHost>(
                         true,
                         false,
                         &message.images,
-                    ) {
-                        // 人工接管刹车（单聊默认启用；群聊需明确引用或 @原发起人，防止大群误刹车）：
-                        // 1) 0ms 规则：pending + 零歧义确定性短答/已修复；或 15 分钟内我方实时乒乓 >= 2 条；
-                        // 2) 独立轻量 AI 裁判：pending/detecting 期间我方发出实质回复时，判断是否已一次性完整答复。
-                        let takeover_eligible =
-                            is_single || is_explicit_quote || mentions_task_sender;
-                        if takeover_eligible
-                            && matches!(updated.status.as_str(), "pending" | "detecting")
+                    )?;
+                    if takeover_eligible
+                        && matches!(updated.status.as_str(), "pending" | "detecting")
+                        && (instant_answer || live_takeover)
+                    {
+                        if store
+                            .stop_todo_if_active(&updated.id, Some(&takeover_reason))
+                            .unwrap_or(false)
                         {
-                            let live_takeover =
-                                ingest::is_live_human_takeover(&updated, message.created_at);
-                            let instant_answer = updated.status == "pending"
-                                && ingest::is_human_instant_direct_answer(reply_body);
-                            if instant_answer || live_takeover {
-                                if store
-                                    .stop_todo_if_active(&updated.id, Some(&takeover_reason))
-                                    .unwrap_or(false)
-                                {
-                                    host.signal_cancel_with_reason(
-                                        &updated.id,
-                                        takeover_reason.clone(),
-                                    );
-                                }
-                            } else if ingest::needs_mine_supervisor_check(reply_body) {
-                                // 传入追加前的任务快照，避免新消息同时出现在历史对话流与“刚刚收到的新消息”中
-                                supervisor_target = Some(pre_append_active);
-                            }
+                            host.signal_cancel_with_reason(&updated.id, takeover_reason.clone());
                         }
                     }
                     changed += 1;
@@ -124,11 +138,17 @@ pub fn handle_mine_event<H: PipelineHost>(
             }
         }
         settled.mark(message.msg_ref.clone());
+        store.mark_settled_message(&message.msg_ref)?;
         Ok(())
     })?;
 
     // 在锁外执行独立轻量 AI 裁判（<1s，无工具，关 thinking），判断我方是否已直接完成答复
     if let Some(target_todo) = supervisor_target {
+        if is_cancelled(ctx.cancel) {
+            return Ok(MineEventOutcome::Deferred {
+                created_at: message.created_at,
+            });
+        }
         let reply_body = message.effective_reply_body();
         let sup_ctx = FollowupSupervisionContext {
             platform_label: ctx.platform_label,
@@ -139,71 +159,97 @@ pub fn handle_mine_event<H: PipelineHost>(
             new_sender_name: "我",
             new_text: reply_body,
             new_images: &message.images,
+            cancel: ctx.cancel,
         };
         let sup = ctx
             .engine
             .supervise(ctx.model_settings, ctx.api_key, &sup_ctx);
+        if is_cancelled(ctx.cancel) {
+            return Ok(MineEventOutcome::Deferred {
+                created_at: message.created_at,
+            });
+        }
         let sup_json = if ctx.settings.audit_enabled {
             serde_json::to_string(&sup.decision).unwrap_or_default()
         } else {
             String::new()
         };
         let now_audit = ctx.clock.now_ms();
-        host.with_store(|store| {
-            if let Some(ref usage) = sup.usage {
-                let _ = store.add_todo_usage(&target_todo.id, usage, &ctx.model_settings.model);
-            }
-            let mut outcome_label = "append_silent";
-            if sup.decision.action == "stop_resolved" {
-                let stop_reason = if sup.decision.reason.trim().is_empty() {
-                    takeover_reason.clone()
-                } else {
-                    format!("{}（{}）", takeover_reason, sup.decision.reason.trim())
-                };
-                if store
-                    .stop_todo_if_active(&target_todo.id, Some(&stop_reason))
-                    .unwrap_or(false)
-                {
-                    host.signal_cancel_with_reason(&target_todo.id, takeover_reason.clone());
-                    outcome_label = "stop_resolved";
-                    changed += 1;
+        host.with_store_and_settled(|store, settled| {
+            // 重新加锁后核查目标任务是否仍存在，避免裁判期间被删除导致 append 报错
+            if store.get_todo(&target_todo.id)?.is_some() {
+                store.append_task_message_with_images(
+                    &target_todo.id,
+                    &message.msg_ref,
+                    &message.sender_id,
+                    "我",
+                    true,
+                    &message.text,
+                    reply_body,
+                    message.created_at,
+                    true,
+                    false,
+                    &message.images,
+                )?;
+                changed += 1;
+                if let Some(ref usage) = sup.usage {
+                    let _ =
+                        store.add_todo_usage(&target_todo.id, usage, &ctx.model_settings.model);
                 }
+                let mut outcome_label = "append_silent";
+                if sup.decision.action == "stop_resolved" {
+                    let stop_reason = if sup.decision.reason.trim().is_empty() {
+                        takeover_reason.clone()
+                    } else {
+                        format!("{}（{}）", takeover_reason, sup.decision.reason.trim())
+                    };
+                    if store
+                        .stop_todo_if_active(&target_todo.id, Some(&stop_reason))
+                        .unwrap_or(false)
+                    {
+                        host.signal_cancel_with_reason(&target_todo.id, takeover_reason.clone());
+                        outcome_label = "stop_resolved";
+                        changed += 1;
+                    }
+                }
+                let mine_batch = ingest::MessageBatch::from_single(message.clone());
+                record_triage_audit_at(
+                    TriageAuditParams {
+                        store,
+                        audit_enabled: ctx.settings.audit_enabled,
+                        batch: &mine_batch,
+                        conv_type: conv_type_str,
+                        conv_title: conv_title_str,
+                        trigger: "mine",
+                        is_outbound_reply: false,
+                        stage: "ai_supervisor",
+                        outcome: outcome_label,
+                        matched_rule: if sup.fallback_used {
+                            "mine_supervisor_fallback"
+                        } else if outcome_label == "stop_resolved" {
+                            "mine_supervisor_stop"
+                        } else {
+                            "mine_supervisor_continue"
+                        },
+                        target_todo_id: Some(target_todo.id),
+                        model: if !sup.fallback_used || sup.usage.is_some() {
+                            ctx.model_settings.model.as_str()
+                        } else {
+                            ""
+                        },
+                        raw_response: &sup.raw_response,
+                        decision_json: &sup_json,
+                        duration_ms: sup.duration_ms,
+                        usage: sup.usage,
+                    },
+                    now_audit,
+                );
             }
-            let mine_batch = ingest::MessageBatch::from_single(message.clone());
-            record_triage_audit_at(
-                TriageAuditParams {
-                    store,
-                    audit_enabled: ctx.settings.audit_enabled,
-                    batch: &mine_batch,
-                    conv_type: conv_type_str,
-                    conv_title: conv_title_str,
-                    trigger: "mine",
-                    is_outbound_reply: false,
-                    stage: "ai_supervisor",
-                    outcome: outcome_label,
-                    matched_rule: if sup.fallback_used {
-                        "mine_supervisor_fallback"
-                    } else if outcome_label == "stop_resolved" {
-                        "mine_supervisor_stop"
-                    } else {
-                        "mine_supervisor_continue"
-                    },
-                    target_todo_id: Some(target_todo.id),
-                    model: if !sup.fallback_used || sup.usage.is_some() {
-                        ctx.model_settings.model.as_str()
-                    } else {
-                        ""
-                    },
-                    raw_response: &sup.raw_response,
-                    decision_json: &sup_json,
-                    duration_ms: sup.duration_ms,
-                    usage: sup.usage,
-                },
-                now_audit,
-            );
+            settled.mark(message.msg_ref.clone());
+            store.mark_settled_message(&message.msg_ref)?;
             Ok(())
         })?;
     }
 
-    Ok(changed)
+    Ok(MineEventOutcome::Settled { changed })
 }

@@ -27,14 +27,19 @@ export function BindingPromptModal() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        dismiss();
+        if (!saving) dismiss();
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [prompt, dismiss]);
+  }, [prompt, dismiss, saving]);
 
   if (!prompt) return null;
+
+  const tryDismiss = () => {
+    if (saving) return;
+    dismiss();
+  };
 
   const toggle = (pid: string) => {
     setSelected((prev) => (prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid]));
@@ -51,7 +56,7 @@ export function BindingPromptModal() {
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={dismiss}>
+    <div className="modal-backdrop" onMouseDown={tryDismiss}>
       <div
         className="modal binding-prompt-modal"
         role="dialog"
@@ -64,7 +69,7 @@ export function BindingPromptModal() {
             <Link2 size={16} style={{ color: 'var(--accent)' }} />
             是否把命中项目加入关联？
           </h3>
-          <button type="button" className="win-btn" onClick={dismiss}>
+          <button type="button" className="win-btn" aria-label="关闭弹窗" disabled={saving} onClick={tryDismiss}>
             <X size={15} />
           </button>
         </div>
@@ -94,7 +99,7 @@ export function BindingPromptModal() {
         </ScrollArea>
 
         <div className="modal-foot">
-          <button type="button" className="btn" disabled={saving} onClick={dismiss}>
+          <button type="button" className="btn" disabled={saving} onClick={tryDismiss}>
             取消
           </button>
           <button

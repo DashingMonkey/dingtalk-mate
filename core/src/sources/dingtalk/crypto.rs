@@ -25,8 +25,17 @@ const WAL_FRAME_HEADER_SIZE: usize = 24;
 const PBKDF2_ITERATIONS: u32 = 1000;
 const PBKDF2_KEY_LEN: usize = 32;
 const PBKDF2_SALT: &[u8] = b"666DingT"; // "666DingTalk888" 的前 8 字节
+const MAX_USER_CONFIG_BYTES: u64 = 1024 * 1024;
 
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// WAL 解密统计：`written_frames` 为写入明文 WAL 的总合法帧数，
+/// `committed_frames` 为最后一个提交帧（`db_size != 0`）的 1-based 帧号（与 SQLite `mxFrame` 一致）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalDecryptStats {
+    pub written_frames: usize,
+    pub committed_frames: usize,
+}
 
 /// 给路径追加后缀（用于 `dingtalk.db` → `dingtalk.db-wal`）。
 pub fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -43,11 +52,35 @@ pub fn is_v2(account_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 读取 `<账户目录>/user_config`（base64 JSON）里的 salt。
+/// 读取 `<账户目录>/user_config`（base64 JSON）里的 salt（限制最大 1 MiB）。
 pub fn load_salt(account_dir: &Path) -> Result<String> {
     let p = account_dir.join("user_config");
-    let raw = fs::read_to_string(&p)
+    let file = fs::File::open(&p)
         .map_err(|e| CoreError::msg(format!("读取 V3 user_config 失败（{}）：{e}", p.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| CoreError::msg(format!("读取 V3 user_config 元信息失败（{}）：{e}", p.display())))?;
+    if !meta.is_file() {
+        return Err(CoreError::msg(format!(
+            "V3 user_config 不是常规文件（{}）",
+            p.display()
+        )));
+    }
+    if meta.len() > MAX_USER_CONFIG_BYTES {
+        return Err(CoreError::msg(format!(
+            "V3 user_config 体积超限（{} 字节）",
+            meta.len()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_USER_CONFIG_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| CoreError::msg(format!("读取 V3 user_config 失败（{}）：{e}", p.display())))?;
+    if buf.len() as u64 > MAX_USER_CONFIG_BYTES {
+        return Err(CoreError::msg("V3 user_config 体积超过 1 MiB 上限"));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|e| CoreError::msg(format!("V3 user_config 编码无效：{e}")))?;
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(compact.as_bytes())
@@ -207,8 +240,9 @@ fn wal_checksum(data: &[u8], big_endian: bool, mut s0: u32, mut s1: u32) -> (u32
 }
 
 /// 解密 WAL 的每一帧并重算校验和链，输出 SQLite 可接受的明文 WAL。
-/// 返回实际写入的帧数；截断的帧（拷贝时正在写）会被忽略。
-pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
+/// 返回写入帧数与最后一次提交帧号；遇到 EOF / 截断帧 / `pgno == 0` / salt 或校验和不匹配即停止，
+/// 非 EOF 的真实 I/O 错误将向上传播。
+pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<WalDecryptStats> {
     let input = fs::File::open(src)?;
     let mut reader = BufReader::with_capacity(1 << 20, input);
     let mut header = [0u8; WAL_HEADER_SIZE];
@@ -252,19 +286,28 @@ pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
     let mut frame_header = [0u8; WAL_FRAME_HEADER_SIZE];
     let mut page = vec![0u8; page_size];
     let mut frames = 0usize;
+    let mut committed_frames = 0usize;
 
     loop {
-        if reader.read_exact(&mut frame_header).is_err() {
-            break; // EOF 或截断的帧头
+        match reader.read_exact(&mut frame_header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+        // SQLite 页号从 1 开始；pgno == 0 属于无效帧，必须停止回放
+        let pgno = u32::from_be_bytes(frame_header[0..4].try_into().unwrap());
+        if pgno == 0 {
+            break;
         }
         // SQLite WAL 规范：checkpoint 重启 WAL 但未截断文件时，尾部旧帧 salt 与 WAL 头不一致，
         // 遇到首帧不匹配即视为有效帧末尾，防止把过期页纳入校验和链回放。
         if &frame_header[8..16] != header_salt {
             break;
         }
-        if reader.read_exact(&mut page).is_err() {
-            // 拷贝时正在写入的不完整帧，忽略
-            break;
+        match reader.read_exact(&mut page) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
         }
         let stored_s0 = u32::from_be_bytes(frame_header[16..20].try_into().unwrap());
         let stored_s1 = u32::from_be_bytes(frame_header[20..24].try_into().unwrap());
@@ -308,30 +351,50 @@ pub fn decrypt_wal(src: &Path, dst: &Path, key: &[u8; 16]) -> Result<usize> {
         writer.write_all(&frame_header)?;
         writer.write_all(&page)?;
         frames += 1;
+        let db_size = u32::from_be_bytes(frame_header[4..8].try_into().unwrap());
+        if db_size != 0 {
+            committed_frames = frames;
+        }
     }
     writer.flush()?;
-    Ok(frames)
+    Ok(WalDecryptStats {
+        written_frames: frames,
+        committed_frames,
+    })
 }
 
-fn file_signature(path: &Path) -> String {
+fn file_signature(path: &Path, include_header_bytes: usize) -> String {
     match fs::metadata(path) {
         Ok(meta) => {
             let mtime = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
+            if include_header_bytes > 0 && meta.len() > 0 {
+                let mut buf = vec![0u8; include_header_bytes.min(meta.len() as usize)];
+                if let Ok(mut f) = fs::File::open(path) {
+                    if let Ok(n) = f.read(&mut buf) {
+                        buf.truncate(n);
+                        return format!("{}:{}:{}", meta.len(), mtime, hex::encode(&buf));
+                    }
+                }
+            }
             format!("{}:{}", meta.len(), mtime)
         }
         Err(_) => "0:0".into(),
     }
 }
 
-/// 钉钉源文件指纹：主库与 WAL 的大小、修改时间。
+/// 钉钉源文件指纹：主库与 WAL 的大小、纳秒级修改时间以及 WAL 32 字节头（盐值与校验和）。
 pub fn fingerprint_source(db_path: &Path) -> String {
     let wal = append_suffix(db_path, "-wal");
-    format!("{}|{}", file_signature(db_path), file_signature(&wal))
+    format!(
+        "{}|{}",
+        file_signature(db_path, 0),
+        file_signature(&wal, WAL_HEADER_SIZE)
+    )
 }
 
 #[cfg(test)]
@@ -437,8 +500,9 @@ mod tests {
         raw.extend_from_slice(&vec![0x22u8; page_size]);
 
         fs::write(&wal_src, &raw).unwrap();
-        let frames = decrypt_wal(&wal_src, &wal_out, &[0u8; 16]).unwrap();
-        assert_eq!(frames, 1, "遇到 salt 不匹配的残留旧帧应立刻停止");
+        let stats = decrypt_wal(&wal_src, &wal_out, &[0u8; 16]).unwrap();
+        assert_eq!(stats.written_frames, 1, "遇到 salt 不匹配的残留旧帧应立刻停止");
+        assert_eq!(stats.committed_frames, 0, "未提交帧不应计入 committed_frames");
         assert_eq!(
             fs::metadata(&wal_out).unwrap().len() as usize,
             WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + page_size
@@ -496,7 +560,50 @@ mod tests {
         raw.extend_from_slice(&vec![0x44u8; page_size]);
 
         fs::write(&bad_frame_src, &raw).unwrap();
-        let frames = decrypt_wal(&bad_frame_src, &bad_frame_out, &[0u8; 16]).unwrap();
-        assert_eq!(frames, 1, "半写/校验和损坏帧不得合入输出 WAL");
+        let stats = decrypt_wal(&bad_frame_src, &bad_frame_out, &[0u8; 16]).unwrap();
+        assert_eq!(stats.written_frames, 1, "半写/校验和损坏帧不得合入输出 WAL");
+    }
+
+    #[test]
+    fn decrypt_wal_stops_on_zero_pgno_and_tracks_committed_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_src = dir.path().join("wal-commit");
+        let wal_out = dir.path().join("wal-commit-out");
+        let page_size = 512usize;
+        let mut raw = Vec::new();
+        let mut header = [0u8; WAL_HEADER_SIZE];
+        header[..4].copy_from_slice(&0x377F_0682u32.to_be_bytes());
+        header[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+        header[16..24].copy_from_slice(&[5, 6, 7, 8, 9, 10, 11, 12]);
+        let (mut s0, mut s1) = wal_checksum(&header[..24], false, 0, 0);
+        header[24..28].copy_from_slice(&s0.to_be_bytes());
+        header[28..32].copy_from_slice(&s1.to_be_bytes());
+        raw.extend_from_slice(&header);
+
+        let mut push_frame = |pgno: u32, db_size: u32, fill: u8| {
+            let mut f = [0u8; WAL_FRAME_HEADER_SIZE];
+            f[0..4].copy_from_slice(&pgno.to_be_bytes());
+            f[4..8].copy_from_slice(&db_size.to_be_bytes());
+            f[8..16].copy_from_slice(&[5, 6, 7, 8, 9, 10, 11, 12]);
+            let page = vec![fill; page_size];
+            let (c0, c1) = wal_checksum(&f[..8], false, s0, s1);
+            let (c0, c1) = wal_checksum(&page, false, c0, c1);
+            s0 = c0;
+            s1 = c1;
+            f[16..20].copy_from_slice(&c0.to_be_bytes());
+            f[20..24].copy_from_slice(&c1.to_be_bytes());
+            raw.extend_from_slice(&f);
+            raw.extend_from_slice(&page);
+        };
+
+        // 第 1 帧提交（db_size=2），第 2 帧未提交（db_size=0），第 3 帧 pgno=0（非法停止）
+        push_frame(1, 2, 0x11);
+        push_frame(2, 0, 0x22);
+        push_frame(0, 3, 0x33);
+
+        fs::write(&wal_src, &raw).unwrap();
+        let stats = decrypt_wal(&wal_src, &wal_out, &[0u8; 16]).unwrap();
+        assert_eq!(stats.written_frames, 2);
+        assert_eq!(stats.committed_frames, 1);
     }
 }

@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Link2, Pencil, Plus, Search, Trash2, User, Users, X } from 'lucide-react';
 import { useApp } from '../state';
-import type { Binding, BindingKind } from '../../shared/api';
+import type { Binding, BindingKind, ConversationInfo } from '../../shared/api';
 import { InfoTip } from './InfoTip';
 import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
@@ -11,8 +11,17 @@ type KindFilter = 'all' | BindingKind;
 
 const MAX_VISIBLE_PROJECTS = 3;
 
+function convSource(c: ConversationInfo): string {
+  return c.source?.trim() || 'dingtalk:main';
+}
+
+function convOptionKey(c: ConversationInfo): string {
+  return `${convSource(c)}::${c.cid}`;
+}
+
 interface BindingForm {
   id: string | null;
+  source: string | null;
   kind: BindingKind;
   targetId: string;
   targetName: string;
@@ -23,6 +32,7 @@ interface BindingForm {
 
 const EMPTY_BINDING: BindingForm = {
   id: null,
+  source: null,
   kind: 'group',
   targetId: '',
   targetName: '',
@@ -50,18 +60,20 @@ export function BindingsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<BindingForm>(EMPTY_BINDING);
   const [saving, setSaving] = useState(false);
+  const [busyBindingIds, setBusyBindingIds] = useState<Set<string>>(() => new Set());
+  const modalSessionRef = useRef(0);
 
   useEffect(() => {
     if (!modalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        setModalOpen(false);
+        if (!saving) setModalOpen(false);
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [modalOpen]);
+  }, [modalOpen, saving]);
   // 「监听类型 / cid·uid」默认收起，只在找不到会话或需要手动指定时展开
   const [showManual, setShowManual] = useState(false);
   const [query, setQuery] = useState('');
@@ -105,14 +117,17 @@ export function BindingsPage() {
   }, [conversations]);
 
   const openNew = () => {
+    modalSessionRef.current += 1;
     setForm(EMPTY_BINDING);
     setShowManual(conversations.length === 0);
     setModalOpen(true);
   };
 
   const openEdit = (b: Binding) => {
+    modalSessionRef.current += 1;
     setForm({
       id: b.id,
+      source: b.source ?? null,
       kind: b.kind,
       targetId: b.targetId,
       targetName: b.targetName,
@@ -124,6 +139,11 @@ export function BindingsPage() {
     setModalOpen(true);
   };
 
+  const tryCloseModal = () => {
+    if (saving) return;
+    setModalOpen(false);
+  };
+
   const toggleProjectInForm = (pid: string) => {
     setForm((prev) => ({
       ...prev,
@@ -133,33 +153,46 @@ export function BindingsPage() {
     }));
   };
 
-  const removeAutoProject = async (b: Binding, pid: string) => {
-    const remaining = b.projectIds.filter((id) => id !== pid);
+  const removeAutoProject = async (bindingId: string, pid: string) => {
+    if (busyBindingIds.has(bindingId)) return;
+    const latest = useApp.getState().bindings.find((x) => x.id === bindingId);
+    if (!latest) return;
+    const remaining = latest.projectIds.filter((id) => id !== pid);
     if (remaining.length === 0) {
       toast('至少保留一个关联项目，如需清空请直接删除该关联规则', 'warning');
       return;
     }
+    setBusyBindingIds((prev) => new Set(prev).add(bindingId));
     try {
       await saveBinding({
-        id: b.id,
-        kind: b.kind,
-        targetId: b.targetId,
-        targetName: b.targetName,
+        id: latest.id,
+        source: latest.source ?? null,
+        kind: latest.kind,
+        targetId: latest.targetId,
+        targetName: latest.targetName,
         projectIds: remaining,
-        hint: b.hint,
-        enabled: b.enabled,
+        hint: latest.hint,
+        enabled: latest.enabled,
       });
     } catch (e) {
       toast(String(e), 'error');
+    } finally {
+      setBusyBindingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(bindingId);
+        return next;
+      });
     }
   };
 
-  const pickConversation = (cid: string) => {
-    const conv = conversations.find((c) => c.cid === cid);
+  const pickConversation = (optionKey: string) => {
+    const conv = conversations.find((c) => convOptionKey(c) === optionKey);
     if (!conv) return;
+    const src = convSource(conv);
     if (conv.type === 'single') {
       setForm((prev) => ({
         ...prev,
+        source: src,
         kind: 'direct',
         targetId: conv.otherUid || conv.cid,
         targetName: conv.title,
@@ -167,6 +200,7 @@ export function BindingsPage() {
     } else {
       setForm((prev) => ({
         ...prev,
+        source: src,
         kind: 'group',
         targetId: conv.cid,
         targetName: conv.title,
@@ -174,13 +208,20 @@ export function BindingsPage() {
     }
   };
 
-  // 把当前表单中的目标会话映射回「已发现会话」下拉选项（单聊表单存的是对方 uid，选项值是 cid）
-  const pickedConversationCid =
-    conversations.find(
-      (c) =>
-        c.type === (form.kind === 'group' ? 'group' : 'single') &&
-        (c.cid === form.targetId || (c.type === 'single' && c.otherUid === form.targetId)),
-    )?.cid ?? '';
+  // 把当前表单中的目标会话映射回「已发现会话」下拉选项（空 targetId / 空 otherUid 不参与匹配，并区分多源）
+  const trimmedTargetId = form.targetId.trim();
+  const pickedConversationKey = trimmedTargetId
+    ? (() => {
+        const matched = conversations.find(
+          (c) =>
+            (!form.source || convSource(c) === form.source) &&
+            c.type === (form.kind === 'group' ? 'group' : 'single') &&
+            (c.cid === trimmedTargetId ||
+              (c.type === 'single' && Boolean(c.otherUid.trim()) && c.otherUid === trimmedTargetId)),
+        );
+        return matched ? convOptionKey(matched) : '';
+      })()
+    : '';
 
   const handleSave = async () => {
     if (!form.targetId.trim() || !form.targetName.trim()) {
@@ -191,10 +232,12 @@ export function BindingsPage() {
       toast('请至少勾选一个关联项目', 'error');
       return;
     }
+    const session = modalSessionRef.current;
     setSaving(true);
     try {
       await saveBinding({
         id: form.id,
+        source: form.source,
         kind: form.kind,
         targetId: form.targetId.trim(),
         targetName: form.targetName.trim(),
@@ -202,7 +245,7 @@ export function BindingsPage() {
         hint: form.hint.trim(),
         enabled: form.enabled,
       });
-      setModalOpen(false);
+      if (session === modalSessionRef.current) setModalOpen(false);
     } catch (e) {
       toast(String(e), 'error');
     } finally {
@@ -250,7 +293,9 @@ export function BindingsPage() {
                     type="button"
                     className="proj-pill-remove"
                     title="移除该自动关联"
-                    onClick={() => void removeAutoProject(b, p.id)}
+                    aria-label={`移除自动关联项目 ${p.name}`}
+                    disabled={busyBindingIds.has(b.id)}
+                    onClick={() => void removeAutoProject(b.id, p.id)}
                   >
                     <X size={10} />
                   </button>
@@ -278,13 +323,20 @@ export function BindingsPage() {
 
         <div className="binding-actions">
           <div className="binding-row-btns">
-            <button type="button" className="win-btn" title="编辑关联" onClick={() => openEdit(b)}>
+            <button
+              type="button"
+              className="win-btn"
+              title="编辑关联"
+              aria-label={`编辑关联 ${b.targetName}`}
+              onClick={() => openEdit(b)}
+            >
               <Pencil size={13} />
             </button>
             <button
               type="button"
               className="win-btn close"
               title="删除关联"
+              aria-label={`删除关联 ${b.targetName}`}
               onClick={() => {
                 if (window.confirm(`确定要删除「${b.targetName}」的关联规则吗？`)) {
                   void deleteBinding(b.id);
@@ -389,7 +441,7 @@ export function BindingsPage() {
       </div>
 
       {modalOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
+        <div className="modal-backdrop" onMouseDown={tryCloseModal}>
           <div
             className="modal"
             role="dialog"
@@ -399,7 +451,13 @@ export function BindingsPage() {
           >
             <div className="modal-head">
               <h3>{form.id ? '编辑会话关联' : '新增会话关联'}</h3>
-              <button type="button" className="win-btn" onClick={() => setModalOpen(false)}>
+              <button
+                type="button"
+                className="win-btn"
+                aria-label="关闭关联弹窗"
+                disabled={saving}
+                onClick={tryCloseModal}
+              >
                 <X size={15} />
               </button>
             </div>
@@ -410,7 +468,7 @@ export function BindingsPage() {
                   <label className="field-label">选择会话</label>
                   <select
                     className="select"
-                    value={pickedConversationCid}
+                    value={pickedConversationKey}
                     onChange={(e) => {
                       if (e.target.value) pickConversation(e.target.value);
                     }}
@@ -418,20 +476,26 @@ export function BindingsPage() {
                     <option value="">选择会话...</option>
                     {groupConversations.length > 0 && (
                       <optgroup label="群聊">
-                        {groupConversations.map((c) => (
-                          <option key={c.cid} value={c.cid}>
-                            {c.title}
-                          </option>
-                        ))}
+                        {groupConversations.map((c) => {
+                          const key = convOptionKey(c);
+                          return (
+                            <option key={key} value={key}>
+                              {c.title}
+                            </option>
+                          );
+                        })}
                       </optgroup>
                     )}
                     {directConversations.length > 0 && (
                       <optgroup label="单聊">
-                        {directConversations.map((c) => (
-                          <option key={c.cid} value={c.cid}>
-                            {c.title}
-                          </option>
-                        ))}
+                        {directConversations.map((c) => {
+                          const key = convOptionKey(c);
+                          return (
+                            <option key={key} value={key}>
+                              {c.title}
+                            </option>
+                          );
+                        })}
                       </optgroup>
                     )}
                   </select>
@@ -462,7 +526,14 @@ export function BindingsPage() {
                       <select
                         className="select"
                         value={form.kind}
-                        onChange={(e) => setForm({ ...form, kind: e.target.value as BindingKind })}
+                        onChange={(e) => {
+                          const nextKind = e.target.value as BindingKind;
+                          setForm((prev) => ({
+                            ...prev,
+                            kind: nextKind,
+                            targetId: prev.kind === nextKind ? prev.targetId : '',
+                          }));
+                        }}
                       >
                         <option value="group">群聊（@我时触发）</option>
                         <option value="direct">单聊联系人（发消息即触发）</option>
@@ -528,7 +599,7 @@ export function BindingsPage() {
             </ScrollArea>
 
             <div className="modal-foot">
-              <button type="button" className="btn" onClick={() => setModalOpen(false)}>
+              <button type="button" className="btn" disabled={saving} onClick={tryCloseModal}>
                 取消
               </button>
               <button type="button" className="btn primary" disabled={saving} onClick={() => void handleSave()}>

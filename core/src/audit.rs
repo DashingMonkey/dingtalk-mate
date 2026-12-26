@@ -22,6 +22,11 @@ use crate::{
 
 const MAX_RAW_MESSAGE_CHARS: usize = 4000;
 const MAX_RAW_RESPONSE_CHARS: usize = 3000;
+const MAX_AUDIT_REPORT_CHARS: usize = 32_000;
+const MAX_AUDIT_SQL_CHARS: usize = 16_000;
+const MAX_AUDIT_DRAFT_CHARS: usize = 16_000;
+const MAX_MESSAGES_PER_CONV_AUDIT: usize = 5_000;
+const MAX_AUDIT_MARKDOWN_BYTES: usize = 16 * 1024 * 1024;
 
 /// 单个会话的完整导出输入数据。
 #[derive(Debug, Clone)]
@@ -118,10 +123,12 @@ impl Redactor {
         self.project_seq += 1;
         let path_alias = format!("<PROJECT_{}>", self.project_seq);
         let backslash = trimmed.replace('/', "\\");
+        let escaped_backslash = backslash.replace('\\', "\\\\");
         self.project_path_map
             .insert(trimmed.to_string(), path_alias.clone());
         self.project_path_map.insert(slash, path_alias.clone());
-        self.project_path_map.insert(backslash, path_alias);
+        self.project_path_map.insert(backslash, path_alias.clone());
+        self.project_path_map.insert(escaped_backslash, path_alias);
     }
 
     pub fn register_historical_project_name(&mut self, raw_name: &str) {
@@ -159,8 +166,10 @@ impl Redactor {
                     .insert(trimmed_path.to_string(), path_alias.clone());
                 let slash = trimmed_path.replace('\\', "/");
                 let backslash = trimmed_path.replace('/', "\\");
+                let escaped_backslash = backslash.replace('\\', "\\\\");
                 self.project_path_map.insert(slash, path_alias.clone());
-                self.project_path_map.insert(backslash, path_alias);
+                self.project_path_map.insert(backslash, path_alias.clone());
+                self.project_path_map.insert(escaped_backslash, path_alias);
             }
             let pname = p.name.trim();
             if self.redact_projects {
@@ -238,6 +247,10 @@ impl Redactor {
         }
         if !self.enabled {
             return name.to_string();
+        }
+        if self.self_name_set.contains(&name.to_ascii_lowercase()) {
+            self.person_map.insert(name.to_string(), "我".to_string());
+            return "我".to_string();
         }
         if let Some(existing) = self.person_map.get(name) {
             return existing.clone();
@@ -320,7 +333,8 @@ impl Redactor {
             dedup
                 .entry(key_lower)
                 .and_modify(|existing| {
-                    if k < existing.0 {
+                    // 本人名称（"我"）在大小写冲突时优先级最高，绝不被 "用户A" 覆盖
+                    if existing.1 != "我" && (v == "我" || k < existing.0) {
                         *existing = (k.clone(), v.clone());
                     }
                 })
@@ -390,6 +404,9 @@ impl Redactor {
         if !self.enabled {
             return name.to_string();
         }
+        if self.self_name_set.contains(&name.to_ascii_lowercase()) {
+            return "我".to_string();
+        }
         self.person_map
             .get(name)
             .cloned()
@@ -426,20 +443,57 @@ impl Redactor {
             .unwrap_or_else(|| self.text(name))
     }
 
+    fn is_redaction_placeholder(tag: &str) -> bool {
+        if matches!(
+            tag,
+            "<SECRET>"
+                | "<PRIVATE_KEY>"
+                | "<CONN_URL>"
+                | "<EMAIL>"
+                | "<PHONE>"
+                | "<ID_CARD>"
+                | "<HOME>"
+                | "<IP>"
+        ) {
+            return true;
+        }
+        if let Some(rest) = tag
+            .strip_prefix("<PROJECT_")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+        }
+        false
+    }
+
     fn apply_ac(input: &str, ac: &AhoCorasick, values: &[String], skip_placeholders: bool) -> String {
+        const MAX_PLACEHOLDER_LEN: usize = 24;
         let mut out = String::with_capacity(input.len());
         let mut last = 0usize;
         for m in ac.find_iter(input) {
             if skip_placeholders {
-                // 若命中位置落在 `<SECRET>` / `<PROJECT_1>` 等脱敏占位符内部，则跳过避免二次破坏
-                let before = &input[..m.start()];
-                let after = &input[m.end()..];
+                // 仅在有界 24 字节窗口内精确校验已知脱敏占位符（O(1)），
+                // 避免 `count < 10，张三 -> 完成` 等普通尖括号或箭头造成大段免脱敏与 O(N²) 退化。
+                let mut left_bound = m.start().saturating_sub(MAX_PLACEHOLDER_LEN);
+                while left_bound < m.start() && !input.is_char_boundary(left_bound) {
+                    left_bound += 1;
+                }
+                let mut right_bound = (m.end() + MAX_PLACEHOLDER_LEN).min(input.len());
+                while right_bound > m.end() && !input.is_char_boundary(right_bound) {
+                    right_bound -= 1;
+                }
+                let before = &input[left_bound..m.start()];
+                let after = &input[m.end()..right_bound];
                 let inside_placeholder = before
                     .rfind('<')
-                    .is_some_and(|lt| !before[lt..].contains('>'))
-                    && after
-                        .find('>')
-                        .is_some_and(|gt| !after[..gt].contains('<'));
+                    .filter(|&lt| !before[lt..].contains('>'))
+                    .and_then(|lt| {
+                        after
+                            .find('>')
+                            .filter(|&gt| !after[..gt].contains('<'))
+                            .map(|gt| &input[left_bound + lt..=m.end() + gt])
+                    })
+                    .is_some_and(Self::is_redaction_placeholder);
                 if inside_placeholder {
                     continue;
                 }
@@ -482,26 +536,40 @@ fn alpha_code(mut n: usize) -> String {
     chars.into_iter().collect()
 }
 
-fn scrub_secrets_and_pii(input: &str) -> String {
+pub(crate) fn scrub_secrets_and_pii(input: &str) -> String {
     static PEM_RE: OnceLock<Regex> = OnceLock::new();
+    static PEM_UNCLOSED_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static COOKIE_RE: OnceLock<Regex> = OnceLock::new();
+    static KV_QUOTED_SECRET_RE: OnceLock<Regex> = OnceLock::new();
     static KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
     static CONN_URL_RE: OnceLock<Regex> = OnceLock::new();
+    static JDBC_RE: OnceLock<Regex> = OnceLock::new();
     static HTTP_CRED_RE: OnceLock<Regex> = OnceLock::new();
     static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
     static PHONE_RE: OnceLock<Regex> = OnceLock::new();
     static ID_CARD_RE: OnceLock<Regex> = OnceLock::new();
+    static IPV4_RE: OnceLock<Regex> = OnceLock::new();
+    static IPV6_RE: OnceLock<Regex> = OnceLock::new();
     static HOME_RE: OnceLock<Regex> = OnceLock::new();
 
     let pem_re = PEM_RE.get_or_init(|| {
         Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap()
     });
+    // 兜底匹配被截断的未闭合 PEM 私钥块（含加密头 Proc-Type/DEK-Info 及截断行），避免日志全文泄露私钥
+    let pem_unclosed_re = PEM_UNCLOSED_RE.get_or_init(|| {
+        Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=_:.,\r\n\t -]{16,}")
+            .unwrap()
+    });
+    // 全部采用 ASCII 词边界 `(?-u:\b)`，确保紧邻中文汉字（如「密钥sk-...麻烦看下」）仍能命中脱敏
     let token_re = TOKEN_RE.get_or_init(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:",
+            r"(?i)(?-u:\b)(?:",
             r"sk-[a-z0-9_-]{12,}",
             r"|gh[pousr]_[a-z0-9]{20,}",
-            r"|AKIA[0-9A-Z]{16}",
+            r"|github_pat_[a-z0-9_]{20,}",
+            r"|AIza[0-9A-Za-z_-]{35}",
+            r"|A(?:KIA|SIA)[0-9A-Z]{16}",
             r"|LTAI[0-9A-Za-z]{12,}",
             r"|xox[baprs]-[a-z0-9-]{12,}",
             r"|Bearer\s+[A-Za-z0-9._+/=-]{16,}",
@@ -511,33 +579,83 @@ fn scrub_secrets_and_pii(input: &str) -> String {
         ))
         .unwrap()
     });
-    // 支持普通 KV 及 JSON/YAML/JS 引号键：`{"password": "xxx"}`、`'api_key': 'xxx'`、`x-api-key: xxx`
+    let cookie_re = COOKIE_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?-u:\b)((?:set-)?cookie)(\s*[:=]\s*)([^\r\n"'`]{6,})"#).unwrap()
+    });
+    // 带引号（含 JSON 转义引号 `\"password\":\"...\"` 与含空格口令）的 KV 凭据，支持前缀键如 DB_PASSWORD/dbPassword
+    let kv_quoted_re = KV_QUOTED_SECRET_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)(?-u:\b)([A-Za-z0-9_-]*(?:password|passwd|pwd|secret|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|private[-_]?key|secret[-_]?key|client[-_]?secret|app[-_]?secret|token))"#,
+            r#"((?:\\?["'])?\s*[:=]\s*(?:\\?["']))"#,
+            r#"([^\r\n"'`\\]{4,})"#,
+            r#"(\\?["'])"#
+        ))
+        .unwrap()
+    });
+    // 无引号的普通 KV 凭据（支持 `配置DB_PASSWORD=SuperSecret123`、`x-api-key: xxx` 等，停在空白/引号/中文字符前）
     let kv_re = KV_SECRET_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(password|passwd|pwd|secret|api[-_]?key|x-api-key|access[-_]?token|refresh[-_]?token|auth[-_]?token|app[-_]?secret|client[-_]?secret|private[-_]?key|secret[-_]?key|token)(["']?\s*[:=]\s*["']?)([^\s"',;}{]{6,})(["']?)"#).unwrap()
+        Regex::new(concat!(
+            r#"(?i)(?-u:\b)([A-Za-z0-9_-]*(?:password|passwd|pwd|secret|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|private[-_]?key|secret[-_]?key|client[-_]?secret|app[-_]?secret|token))"#,
+            r#"(\s*[:=]\s*)"#,
+            r#"([^\s"',;}{\\<>`\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]{6,})"#
+        ))
+        .unwrap()
     });
     let conn_re = CONN_URL_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:mysql|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver|jdbc:[a-z0-9:]+)://[^\s"'<>`]+"#).unwrap()
+        Regex::new(
+            r#"(?i)(?-u:\b)(?:mysql|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver|jdbc:[a-z0-9:]+)://[^\s"'<>`\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]+"#,
+        )
+        .unwrap()
+    });
+    let jdbc_re = JDBC_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?-u:\b)jdbc:[a-z0-9_]+:[^\s"'<>`\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]+"#,
+        )
+        .unwrap()
     });
     let http_cred_re = HTTP_CRED_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\bhttps?://[^/\s:@"'<>`]+:[^@\s"'<>`]+@[^\s"'<>`]+"#).unwrap()
+        Regex::new(
+            r#"(?i)(?-u:\b)https?://[^/\s:@"'<>`\u{3000}-\u{9fff}]+:[^@\s"'<>`\u{3000}-\u{9fff}]+@[^\s"'<>`\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]+"#,
+        )
+        .unwrap()
     });
-    let email_re = EMAIL_RE
-        .get_or_init(|| Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap());
+    let email_re = EMAIL_RE.get_or_init(|| {
+        Regex::new(r"(?-u:\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?-u:\b)").unwrap()
+    });
     let phone_re = PHONE_RE.get_or_init(|| {
-        Regex::new(r"(^|[^\d])(1[3-9]\d[-\s]?\d{4}[-\s]?\d{4})([^\d]|$)").unwrap()
+        Regex::new(r"(^|[^\d])((?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4})([^\d]|$)").unwrap()
     });
     let id_card_re = ID_CARD_RE.get_or_init(|| {
         Regex::new(r"(^|[^\d])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])([^\dA-Za-z]|$)").unwrap()
     });
+    let ipv4_re = IPV4_RE.get_or_init(|| {
+        Regex::new(r"(?-u:\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?-u:\b)").unwrap()
+    });
+    let ipv6_re = IPV6_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?-u:\b)(?:(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)(?-u:\b)").unwrap()
+    });
+    // 拆分 Unix 与 Windows 路径正则：
+    // - Unix `/Users/`、`/home/` 严格排除空白与 CJK 字符，避免中英混排句中吞噬中间正文；
+    // - Windows 盘符路径允许用户名中至多 2 处空格（如 `C:\Users\John Doe\`），同时排除 CJK 及非法文件名字符 `:<>|*?`。
     let home_re = HOME_RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:/Users/[^/\s"'`()\[\]{},;，。；：、）\]]+|/home/[^/\s"'`()\[\]{},;，。；：、）\]]+|[A-Z]:[/\\]Users[/\\][^/\\\s"'`()\[\]{},;，。；：、）\]]+)"#)
-            .unwrap()
+        Regex::new(concat!(
+            r#"(?i)(?:"#,
+            r#"(?:/Users/|/home/)[^/\\\s"'`()\[\]{},;:<>|*?，。；：、）\]\r\n\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]+(?:[/\\]+)?"#,
+            r#"|[A-Z]:[/\\]+Users[/\\]+[^/\\\s"'`()\[\]{},;:<>|*?，。；：、）\]\r\n\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]+(?: [^/\\\s"'`()\[\]{},;:<>|*?，。；：、）\]\r\n\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]+){0,2}[/\\]+"#,
+            r#"|[A-Z]:[/\\]+Users[/\\]+[^/\\\s"'`()\[\]{},;:<>|*?，。；：、）\]\r\n\u{3000}-\u{9fff}\u{ff00}-\u{ffef}]+"#,
+            r#")"#
+        ))
+        .unwrap()
     });
 
     let s = pem_re.replace_all(input, "<PRIVATE_KEY>");
+    let s = pem_unclosed_re.replace_all(&s, "<PRIVATE_KEY>");
     let s = token_re.replace_all(&s, "<SECRET>");
-    let s = kv_re.replace_all(&s, "$1$2<SECRET>$4");
+    let s = cookie_re.replace_all(&s, "$1$2<SECRET>");
+    let s = kv_quoted_re.replace_all(&s, "$1$2<SECRET>$4");
+    let s = kv_re.replace_all(&s, "$1$2<SECRET>");
     let s = conn_re.replace_all(&s, "<CONN_URL>");
+    let s = jdbc_re.replace_all(&s, "<CONN_URL>");
     let s = http_cred_re.replace_all(&s, "<CONN_URL>");
     let s = email_re.replace_all(&s, "<EMAIL>");
 
@@ -564,7 +682,20 @@ fn scrub_secrets_and_pii(input: &str) -> String {
             cleaned = next;
         }
     }
-    let s = home_re.replace_all(&cleaned, "<HOME>");
+    let s = ipv4_re.replace_all(&cleaned, "<IP>");
+    let s = ipv6_re.replace_all(&s, "<IP>");
+    let s = home_re.replace_all(&s, |caps: &regex::Captures<'_>| {
+        let m = caps.get(0).map(|x| x.as_str()).unwrap_or("");
+        if m.ends_with("\\\\") {
+            "<HOME>\\\\"
+        } else if m.ends_with('\\') {
+            "<HOME>\\"
+        } else if m.ends_with('/') {
+            "<HOME>/"
+        } else {
+            "<HOME>"
+        }
+    });
     s.into_owned()
 }
 
@@ -572,6 +703,14 @@ fn scrub_secrets_and_pii(input: &str) -> String {
 pub fn render_audit_markdown(
     bundles: &[AuditConversationBundle],
     opts: &RenderAuditOptions<'_>,
+) -> AuditExportResult {
+    render_audit_markdown_with_limit(bundles, opts, MAX_AUDIT_MARKDOWN_BYTES)
+}
+
+fn render_audit_markdown_with_limit(
+    bundles: &[AuditConversationBundle],
+    opts: &RenderAuditOptions<'_>,
+    max_bytes: usize,
 ) -> AuditExportResult {
     let mut redactor = Redactor::new(opts.redact, opts.redact_projects);
     redactor.register_projects(opts.all_projects);
@@ -591,12 +730,22 @@ pub fn render_audit_markdown(
             } else {
                 redactor.register_person(&m.sender_name);
             }
+            if let Some(q) = &m.quote {
+                if let Some(speaker) = q.sender_name.as_deref() {
+                    redactor.register_person(speaker);
+                }
+            }
         }
         for t in &b.todos {
             redactor.register_person(&t.sender_name);
             redactor.register_project_path_only(&t.project_path);
             if !t.conv_title.trim().is_empty() {
                 redactor.register_conversation_for_source(&t.source, &t.cid, &t.conv_type, &t.conv_title);
+            }
+            for step in &t.tool_trace {
+                if !step.project.trim().is_empty() {
+                    redactor.register_historical_project_name(&step.project);
+                }
             }
             for tm in &t.messages {
                 if tm.is_mine {
@@ -610,6 +759,11 @@ pub fn render_audit_markdown(
             for r in runs {
                 for pname in &r.project_names {
                     redactor.register_historical_project_name(pname);
+                }
+                for step in &r.tool_trace {
+                    if !step.project.trim().is_empty() {
+                        redactor.register_historical_project_name(&step.project);
+                    }
                 }
             }
         }
@@ -726,7 +880,7 @@ pub fn render_audit_markdown(
         md,
         "- 当前引擎配置：`{}` / `{}`（thinking: `{}`）| 全量项目兜底：{} | 自动归并：{} | 过滤寒暄：{} | 包含机器人：{} | 精简模式：{}",
         opts.model_settings.preset_id,
-        opts.model_settings.model,
+        single_line(&redactor.text(&opts.model_settings.model)),
         opts.model_settings.thinking,
         yn(opts.settings.fallback_all_projects),
         yn(opts.settings.auto_merge_followups),
@@ -836,9 +990,14 @@ pub fn render_audit_markdown(
         let _ = writeln!(md);
     }
 
-    // 逐会话输出交织时间线（精简模式下跳过既无任务也无分诊流水的纯聊天会话）
+    // 逐会话输出交织时间线（精简模式下跳过既无任务也无分诊流水的纯聊天会话；超 16 MiB 体积上限时在会话间及单会话/单任务内部均截断保护防 OOM）
     let mut skipped_idle_convs = 0usize;
+    let mut truncated_by_size = false;
     for (idx, b) in bundles.iter().enumerate() {
+        if md.len() >= max_bytes {
+            truncated_by_size = true;
+            break;
+        }
         if opts.compact && bundles.len() > 1 && b.todos.is_empty() && b.triage_logs.is_empty() {
             skipped_idle_convs += 1;
             continue;
@@ -898,6 +1057,18 @@ pub fn render_audit_markdown(
             &proj_name_by_id,
             opts.focus_todo_id,
             use_compact_timeline,
+            max_bytes,
+            &mut truncated_by_size,
+        );
+        if truncated_by_size {
+            break;
+        }
+    }
+    if truncated_by_size {
+        let _ = writeln!(
+            md,
+            "---\n\n> ⚠️ 导出内容达到单次体积上限（{} MiB），剩余内容已截断；建议缩短导出天数、启用精简模式或分批勾选会话导出。\n",
+            (max_bytes / (1024 * 1024)).max(1)
         );
     }
     if skipped_idle_convs > 0 {
@@ -944,9 +1115,18 @@ fn render_conversation_timeline(
     proj_name_by_id: &HashMap<&str, &str>,
     focus_todo_id: Option<&str>,
     compact: bool,
+    max_bytes: usize,
+    truncated_by_size: &mut bool,
 ) {
-    let msg_key_set: HashSet<String> = bundle
-        .messages
+    // 先截断超过单会话导出上限的早期消息，再基于可见消息构建 msg_key_set，
+    // 确保锚定在被省略早期消息上的分诊流水与历史任务自动落入 orphan 分区展示，不会静默丢失。
+    let dropped_conv_msgs = bundle.messages.len().saturating_sub(MAX_MESSAGES_PER_CONV_AUDIT);
+    let visible_messages = if dropped_conv_msgs > 0 {
+        &bundle.messages[dropped_conv_msgs..]
+    } else {
+        bundle.messages.as_slice()
+    };
+    let msg_key_set: HashSet<String> = visible_messages
         .iter()
         .map(|m| m.msg_ref.display_key())
         .collect();
@@ -1005,8 +1185,14 @@ fn render_conversation_timeline(
     }
 
     let mut items: Vec<(i64, u8, TimelineItem<'_>)> =
-        Vec::with_capacity(bundle.messages.len() + orphan_triages.len() + orphan_todos.len());
-    for m in &bundle.messages {
+        Vec::with_capacity(visible_messages.len() + orphan_triages.len() + orphan_todos.len());
+    if dropped_conv_msgs > 0 {
+        let _ = writeln!(
+            md,
+            "> ⚠️ 本会话原始消息超过单会话导出上限（{MAX_MESSAGES_PER_CONV_AUDIT} 条），已省略最早的 {dropped_conv_msgs} 条消息。\n"
+        );
+    }
+    for m in visible_messages {
         items.push((m.created_at, 0, TimelineItem::Message(m)));
     }
     for log in orphan_triages {
@@ -1057,6 +1243,10 @@ fn render_conversation_timeline(
     let mut skipped_msgs = 0usize;
 
     for (ts, _, item) in items {
+        if md.len() >= max_bytes {
+            *truncated_by_size = true;
+            break;
+        }
         if compact {
             if let TimelineItem::Message(m) = item {
                 let msg_key = m.msg_ref.display_key();
@@ -1146,6 +1336,10 @@ fn render_conversation_timeline(
 
                 if let Some(logs) = triages_by_anchor.get(&msg_key) {
                     for log in logs {
+                        if md.len() >= max_bytes {
+                            *truncated_by_size = true;
+                            break;
+                        }
                         render_triage_block(
                             md,
                             log,
@@ -1155,11 +1349,20 @@ fn render_conversation_timeline(
                             todo_tag_by_id,
                             proj_name_by_id,
                             &mut rendered_todos,
+                            max_bytes,
+                            truncated_by_size,
                         );
                     }
                 }
+                if *truncated_by_size {
+                    break;
+                }
                 if let Some(legacy_todos) = legacy_todos_by_anchor.get(&msg_key) {
                     for t in legacy_todos {
+                        if md.len() >= max_bytes {
+                            *truncated_by_size = true;
+                            break;
+                        }
                         if rendered_todos.insert(t.id.clone()) {
                             render_todo_block(
                                 md,
@@ -1168,6 +1371,8 @@ fn render_conversation_timeline(
                                 redactor,
                                 todo_tag_by_id,
                                 proj_name_by_id,
+                                max_bytes,
+                                truncated_by_size,
                             );
                         }
                     }
@@ -1178,7 +1383,7 @@ fn render_conversation_timeline(
                 let _ = writeln!(
                     md,
                     "- **{}** `{}` `[审计流水·无对应快照原文]`：{}",
-                    format_hms(log.first_msg_time),
+                    format_hms(ts),
                     who,
                     format_inline_or_multiline(&truncate_with_notice(
                         &redactor.text(&log.content),
@@ -1194,6 +1399,8 @@ fn render_conversation_timeline(
                     todo_tag_by_id,
                     proj_name_by_id,
                     &mut rendered_todos,
+                    max_bytes,
+                    truncated_by_size,
                 );
             }
             TimelineItem::OrphanTodo(t) => {
@@ -1216,9 +1423,14 @@ fn render_conversation_timeline(
                         redactor,
                         todo_tag_by_id,
                         proj_name_by_id,
+                        max_bytes,
+                        truncated_by_size,
                     );
                 }
             }
+        }
+        if *truncated_by_size {
+            break;
         }
     }
     if skipped_msgs > 0 {
@@ -1253,6 +1465,8 @@ fn render_triage_block(
     todo_tag_by_id: &HashMap<String, String>,
     proj_name_by_id: &HashMap<&str, &str>,
     rendered_todos: &mut HashSet<String>,
+    max_bytes: usize,
+    truncated_by_size: &mut bool,
 ) {
     let target_label = log
         .target_todo_id
@@ -1341,6 +1555,8 @@ fn render_triage_block(
                         redactor,
                         todo_tag_by_id,
                         proj_name_by_id,
+                        max_bytes,
+                        truncated_by_size,
                     );
                 }
             }
@@ -1348,6 +1564,7 @@ fn render_triage_block(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_todo_block(
     md: &mut String,
     todo: &Todo,
@@ -1355,6 +1572,8 @@ fn render_todo_block(
     redactor: &Redactor,
     todo_tag_by_id: &HashMap<String, String>,
     proj_name_by_id: &HashMap<&str, &str>,
+    max_bytes: usize,
+    truncated_by_size: &mut bool,
 ) {
     let tag = todo_tag_by_id
         .get(&todo.id)
@@ -1409,7 +1628,7 @@ fn render_todo_block(
     }
     if let Some(usage) = todo.usage.as_ref().filter(|u| u.is_positive()) {
         let model_suffix = if !todo.usage_model.trim().is_empty() {
-            format!("（模型 `{}`）", todo.usage_model.trim())
+            format!("（模型 `{}`）", single_line(&redactor.text(todo.usage_model.trim())))
         } else {
             String::new()
         };
@@ -1423,6 +1642,10 @@ fn render_todo_block(
 
     if let Some(runs) = runs.filter(|r| !r.is_empty()) {
         for run in runs {
+            if md.len() >= max_bytes {
+                *truncated_by_size = true;
+                return;
+            }
             let run_projs = if run.project_names.is_empty() {
                 "无".to_string()
             } else {
@@ -1451,7 +1674,7 @@ fn render_todo_block(
                 md,
                 "  > - **[AI 分析 #{}]** `{}`（thinking:`{}` · {:.1}s · {} 轮{} · 状态:`{}`{}{} · 挂载：{}）",
                 run.run_seq,
-                run.model,
+                single_line(&redactor.text(&run.model)),
                 run.thinking,
                 (run.duration_ms as f64) / 1000.0,
                 run.rounds,
@@ -1489,10 +1712,15 @@ fn render_todo_block(
             }
             if let Some(report) = run.report_md.as_deref().filter(|s| !s.trim().is_empty()) {
                 let _ = writeln!(md, "  >   - **AI 返回报告**：");
-                write_quoted_block(md, &redactor.text(report.trim()), "  >     ");
+                write_quoted_block(
+                    md,
+                    &truncate_with_notice(&redactor.text(report.trim()), MAX_AUDIT_REPORT_CHARS),
+                    "  >     ",
+                );
             }
             if let Some(sql) = run.sql_snippet.as_deref().filter(|s| !s.trim().is_empty()) {
-                let cleaned_sql = redactor.text(sql.trim());
+                let cleaned_sql =
+                    truncate_with_notice(&redactor.text(sql.trim()), MAX_AUDIT_SQL_CHARS);
                 let fence = markdown_fence_for(&cleaned_sql);
                 let _ = writeln!(md, "  >   - **AI 提取 SQL**：");
                 let _ = writeln!(md, "  >     {fence}sql");
@@ -1507,7 +1735,11 @@ fn render_todo_block(
                 .filter(|s| !s.trim().is_empty())
             {
                 let _ = writeln!(md, "  >   - **AI 自动生成的回复（原版）**：");
-                write_quoted_block(md, &redactor.text(ai_reply.trim()), "  >     ");
+                write_quoted_block(
+                    md,
+                    &truncate_with_notice(&redactor.text(ai_reply.trim()), MAX_AUDIT_DRAFT_CHARS),
+                    "  >     ",
+                );
             }
             if run.status != "ok" && !run.raw_output.trim().is_empty() {
                 let _ = writeln!(md, "  >   - **模型原始输出**：");
@@ -1529,7 +1761,11 @@ fn render_todo_block(
         if let Some(current_draft) = todo.reply_draft.as_deref().map(str::trim) {
             if !current_draft.is_empty() && current_draft != latest_ai_reply {
                 let _ = writeln!(md, "  > - **应用内人工修改后的草稿**：");
-                write_quoted_block(md, &redactor.text(current_draft), "  >   ");
+                write_quoted_block(
+                    md,
+                    &truncate_with_notice(&redactor.text(current_draft), MAX_AUDIT_DRAFT_CHARS),
+                    "  >   ",
+                );
             }
         }
     } else {
@@ -1566,10 +1802,15 @@ fn render_todo_block(
         }
         if let Some(report) = todo.report_md.as_deref().filter(|s| !s.trim().is_empty()) {
             let _ = writeln!(md, "  > - **AI 返回报告**：");
-            write_quoted_block(md, &redactor.text(report.trim()), "  >   ");
+            write_quoted_block(
+                md,
+                &truncate_with_notice(&redactor.text(report.trim()), MAX_AUDIT_REPORT_CHARS),
+                "  >   ",
+            );
         }
         if let Some(sql) = todo.sql_snippet.as_deref().filter(|s| !s.trim().is_empty()) {
-            let cleaned_sql = redactor.text(sql.trim());
+            let cleaned_sql =
+                truncate_with_notice(&redactor.text(sql.trim()), MAX_AUDIT_SQL_CHARS);
             let fence = markdown_fence_for(&cleaned_sql);
             let _ = writeln!(md, "  > - **AI 提取 SQL**：");
             let _ = writeln!(md, "  >   {fence}sql");
@@ -1580,7 +1821,11 @@ fn render_todo_block(
         }
         if let Some(draft) = todo.reply_draft.as_deref().filter(|s| !s.trim().is_empty()) {
             let _ = writeln!(md, "  > - **建议回复草稿（历史任务，可能含手工编辑）**：");
-            write_quoted_block(md, &redactor.text(draft.trim()), "  >   ");
+            write_quoted_block(
+                md,
+                &truncate_with_notice(&redactor.text(draft.trim()), MAX_AUDIT_DRAFT_CHARS),
+                "  >   ",
+            );
         }
     }
 }
@@ -2344,5 +2589,227 @@ mod tests {
         assert!(out.contains("<EMAIL>"));
         assert!(out.contains("<SECRET>"));
         assert!(out.contains("<PRIVATE_KEY>"));
+    }
+
+    #[test]
+    fn redactor_blocks_c4_cjk_adjacent_leaks_and_h1_angle_brackets_and_patterns() {
+        let mut r = Redactor::new(true, true);
+        r.register_person("张三");
+        r.register_conversation("g1", "group", "华东交付群");
+        r.register_projects(&[Project {
+            id: "p1".into(),
+            name: "核心中台".into(),
+            aliases: vec![],
+            path: r"C:\Users\alice\work\core".into(),
+            notes: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        }]);
+        r.finalize();
+
+        // C4: 中文紧邻密钥、数据库连接串、HTTP 凭据、邮箱与口令
+        let c4_sample = concat!(
+            "密钥sk-1234567890abcdef麻烦看下 ",
+            "连mysql://root:SuperPass@10.0.0.1/oms报错 ",
+            "仓库https://deploy:ghp_secret1234567890@git.corp.com/a.git ",
+            "联系alice@corp.example.com处理 ",
+            "配置password=SuperSecret123"
+        );
+        let c4_out = r.text(c4_sample);
+        assert!(!c4_out.contains("sk-1234567890abcdef"), "C4 sk- 漏脱敏：{c4_out}");
+        assert!(!c4_out.contains("SuperPass"), "C4 mysql 密码漏脱敏：{c4_out}");
+        assert!(!c4_out.contains("ghp_secret1234567890"), "C4 HTTP 凭据漏脱敏：{c4_out}");
+        assert!(!c4_out.contains("alice@corp.example.com"), "C4 中文紧邻邮箱漏脱敏：{c4_out}");
+        assert!(!c4_out.contains("SuperSecret123"), "C4 中文紧邻 password 漏脱敏：{c4_out}");
+
+        // H1: 普通 `< ... >` 不得令中间的人名/群名免脱敏；覆盖前缀键、JSON 转义引号、未闭合 PEM、
+        //     Gemini/GitHub PAT/AWS ASIA/+86 手机/IP/双反斜杠路径
+        let h1_sample = concat!(
+            "if count < 10，张三在华东交付群确认 -> 完成\n",
+            "DB_PASSWORD=DbSecret999 SPRING_DATASOURCE_PASSWORD=SpringPwd888 dbPassword=\"CamelPwd 777\"\n",
+            "json: {\\\"password\\\":\\\"EscapedJsonPwd666\\\"}\n",
+            "Gemini: AIzaSyD1234567890abcdefghijk12345678901\n",
+            "PAT: github_pat_11ABCDEFGH0123456789abcdef\n",
+            "AWS: ASIAIOSFODNN7EXAMPLE 手机+8613812345678 节点10.20.30.40\n",
+            "path: \"C:\\\\Users\\\\alice\\\\work\\\\core\\\\src\\\\app.rs\"\n",
+            "-----BEGIN PRIVATE KEY-----\nTRUNCATED_SECRET_KEY_MATERIAL_NO_END_LINE"
+        );
+        let h1_out = r.text(h1_sample);
+        assert!(!h1_out.contains("张三"), "H1 <...> 绕过人名脱敏：{h1_out}");
+        assert!(!h1_out.contains("华东交付群"), "H1 <...> 绕过群名脱敏：{h1_out}");
+        assert!(!h1_out.contains("DbSecret999"), "H1 DB_PASSWORD 漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("SpringPwd888"), "H1 SPRING_DATASOURCE_PASSWORD 漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("CamelPwd 777"), "H1 含空格引号密码漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("EscapedJsonPwd666"), "H1 JSON 转义引号密码漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("AIzaSyD1234567890"), "H1 Gemini key 漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("github_pat_11ABCDEFGH"), "H1 github_pat 漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("ASIAIOSFODNN7EXAMPLE"), "H1 AWS ASIA key 漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("13812345678"), "H1 +86 手机号漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("10.20.30.40"), "H1 IPv4 漏脱敏：{h1_out}");
+        assert!(!h1_out.contains("alice"), "H1 JSON 双反斜杠路径漏脱敏：{h1_out}");
+        assert!(
+            !h1_out.contains("TRUNCATED_SECRET_KEY_MATERIAL"),
+            "H1 未闭合 PEM 私钥漏脱敏：{h1_out}"
+        );
+    }
+
+    #[test]
+    fn home_re_preserves_chinese_prose_and_single_conv_respects_size_limit() {
+        let mut r = Redactor::new(true, true);
+        r.finalize();
+
+        // Unix 路径在中英混排中不得吞噬中间正文
+        let unix_prose = r.text("我在 /Users/alice 看了一下 /tmp/foo 和 /home/bob/src/app.rs");
+        assert!(
+            unix_prose.contains("看了一下 /tmp/foo"),
+            "home_re 不得吞噬中英混排正文：{unix_prose}"
+        );
+        assert!(!unix_prose.contains("alice"), "{unix_prose}");
+        assert!(!unix_prose.contains("bob"), "{unix_prose}");
+        assert!(unix_prose.contains("<HOME>/src/app.rs"), "{unix_prose}");
+
+        // Windows 含空格用户名应脱敏，同时不跨中文或盘符吞噬正文
+        let win_space = r.text(r"路径 C:\Users\John Doe\work\a.rs 与 我在 C:\Users\alice 看了一下 D:\tmp\foo");
+        assert!(!win_space.contains("John Doe"), "{win_space}");
+        assert!(win_space.contains(r"<HOME>\work\a.rs"), "{win_space}");
+        assert!(win_space.contains(r"看了一下 D:\tmp\foo"), "{win_space}");
+
+        // 单会话大量消息/分析在受限 max_bytes 下必须在会话内部触发截断保护
+        let mut msgs = Vec::new();
+        for i in 0..40 {
+            let body = format!("第 {i} 条长消息：{}", "日志内容".repeat(40));
+            msgs.push(ChatMessage {
+                msg_ref: crate::chat::MsgRef::new("dingtalk:main", "c_big", format!("m{i}")),
+                sender_id: "u1".into(),
+                sender_name: "张三".into(),
+                is_mine: false,
+                is_system: false,
+                sender_is_bot: false,
+                created_at: 1_700_000_000_000 + (i as i64) * 1000,
+                reply_body: body.clone(),
+                text: body,
+                images: vec![],
+                mentions: Default::default(),
+                quote: None,
+                merge_bucket: 0,
+            });
+        }
+        let bundle = AuditConversationBundle {
+            source: "dingtalk:main".into(),
+            platform_label: "钉钉".into(),
+            snapshot_available: true,
+            cid: "c_big".into(),
+            conv_type: "group".into(),
+            title: "大群".into(),
+            other_uid: String::new(),
+            bound_project_names: vec![],
+            bound_hint: String::new(),
+            messages: msgs,
+            todos: vec![],
+            triage_logs: vec![],
+            detection_runs: HashMap::new(),
+        };
+        let settings = Settings::default();
+        let model_settings = ModelSettings::default();
+        let opts = RenderAuditOptions {
+            title: "体积截断测试",
+            days: Some(1),
+            since_ms: 1_700_000_000_000,
+            until_ms: 1_700_000_060_000,
+            redact: true,
+            redact_projects: true,
+            include_bots: false,
+            compact: false,
+            snapshot_available: true,
+            focus_todo_id: None,
+            self_names: &[],
+            participant_alias_groups: &[],
+            settings: &settings,
+            model_settings: &model_settings,
+            all_projects: &[],
+        };
+        let res = render_audit_markdown_with_limit(&[bundle], &opts, 2048);
+        assert!(
+            res.markdown.contains("导出内容达到单次体积上限"),
+            "单会话超限时必须在内部截断并附带提示"
+        );
+        assert!(
+            res.markdown.len() < 6000,
+            "单会话内部截断后体积应受控，实际 {} 字节",
+            res.markdown.len()
+        );
+
+        // L1：当单会话原始消息超过 MAX_MESSAGES_PER_CONV_AUDIT（5000）条截断早期消息时，
+        // 锚定到被省略早期消息的分诊流水不得静默丢失，应自动转为 orphan 区块输出。
+        let total = MAX_MESSAGES_PER_CONV_AUDIT + 5;
+        let mut many_msgs = Vec::with_capacity(total);
+        for i in 0..total {
+            let body = format!("m{i}");
+            many_msgs.push(ChatMessage {
+                msg_ref: crate::chat::MsgRef::new("dingtalk:main", "c_over", format!("msg_{i}")),
+                sender_id: "u1".into(),
+                sender_name: "张三".into(),
+                is_mine: false,
+                is_system: false,
+                sender_is_bot: false,
+                created_at: 1_700_000_000_000 + (i as i64) * 1000,
+                reply_body: body.clone(),
+                text: body,
+                images: vec![],
+                mentions: Default::default(),
+                quote: None,
+                merge_bucket: 0,
+            });
+        }
+        let early_key = many_msgs[0].msg_ref.display_key();
+        let early_log = TriageLogEntry {
+            id: "tl_early".into(),
+            source: "dingtalk:main".into(),
+            cid: "c_over".into(),
+            conv_type: "group".into(),
+            conv_title: "超长群".into(),
+            sender_id: "u1".into(),
+            sender_name: "张三".into(),
+            msg_keys: vec![early_key],
+            content: "早期被截断消息上的关键分诊".into(),
+            image_count: 0,
+            mentions_me: true,
+            mentions_all: false,
+            quote_mid: None,
+            first_msg_time: 1_700_000_000_000,
+            last_msg_time: 1_700_000_000_000,
+            trigger: "mention".into(),
+            is_outbound_reply: false,
+            stage: "ai_triage".into(),
+            outcome: "skip".into(),
+            matched_rule: "early_anchor_preserved".into(),
+            target_todo_id: None,
+            model: "test-model".into(),
+            raw_response: String::new(),
+            decision_json: String::new(),
+            duration_ms: 12,
+            usage: None,
+            created_at: 1_700_000_000_000,
+        };
+        let over_bundle = AuditConversationBundle {
+            source: "dingtalk:main".into(),
+            platform_label: "钉钉".into(),
+            snapshot_available: true,
+            cid: "c_over".into(),
+            conv_type: "group".into(),
+            title: "超长群".into(),
+            other_uid: String::new(),
+            bound_project_names: vec![],
+            bound_hint: String::new(),
+            messages: many_msgs,
+            todos: vec![],
+            triage_logs: vec![early_log],
+            detection_runs: HashMap::new(),
+        };
+        let over_res = render_audit_markdown(&[over_bundle], &opts);
+        assert!(
+            over_res.markdown.contains("early_anchor_preserved"),
+            "L1：被截断早期消息关联的分诊流水必须降级为 orphan 输出，不得静默消失"
+        );
     }
 }

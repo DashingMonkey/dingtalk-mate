@@ -2,18 +2,17 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::Read,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::AtomicBool,
         mpsc::{self, RecvTimeoutError},
     },
-    thread,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
 
 use crate::{
     error::{CoreError, Result},
@@ -66,20 +65,36 @@ enum ThinkingDialect {
     Compatible,
 }
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 fn detect_dialect(settings: &ModelSettings) -> ThinkingDialect {
     let preset = settings.preset_id.as_str();
-    let url = settings.base_url.to_ascii_lowercase();
-    if preset == "deepseek" || url.contains("deepseek.com") {
+    let host = url::Url::parse(settings.base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if preset == "deepseek" || host_matches_domain(&host, "deepseek.com") {
         ThinkingDialect::DeepSeek
-    } else if preset == "glm" || url.contains("bigmodel.cn") || url.contains("z.ai") {
+    } else if preset == "glm"
+        || host_matches_domain(&host, "bigmodel.cn")
+        || host_matches_domain(&host, "z.ai")
+    {
         ThinkingDialect::Glm
-    } else if preset == "volcengine" || url.contains("volces.com") {
+    } else if preset == "volcengine" || host_matches_domain(&host, "volces.com") {
         ThinkingDialect::Volcengine
-    } else if preset == "dashscope" || url.contains("dashscope") {
+    } else if preset == "dashscope"
+        || host_matches_domain(&host, "dashscope.aliyuncs.com")
+        || host_matches_domain(&host, "dashscope-intl.aliyuncs.com")
+    {
         ThinkingDialect::DashScope
-    } else if preset == "gemini" || url.contains("generativelanguage.googleapis.com") {
+    } else if preset == "gemini" || host == "generativelanguage.googleapis.com" {
         ThinkingDialect::Gemini
-    } else if preset == "openai" || url.contains("api.openai.com") {
+    } else if preset == "openai" || host == "api.openai.com" {
         ThinkingDialect::OpenAi
     } else {
         ThinkingDialect::Compatible
@@ -170,30 +185,31 @@ pub(crate) fn strip_thinking_from_body(body: &Value) -> Option<Value> {
     if removed { Some(stripped) } else { None }
 }
 
-fn read_bounded_response(
-    resp: reqwest::blocking::Response,
+async fn read_bounded_async_response(
+    mut resp: reqwest::Response,
     max_bytes: u64,
 ) -> std::result::Result<String, RawHttpError> {
     let mut buf = Vec::new();
-    let mut limited = resp.take(max_bytes.saturating_add(1));
-    limited.read_to_end(&mut buf).map_err(|e| RawHttpError {
-        timeout: e.kind() == std::io::ErrorKind::TimedOut,
+    while let Some(chunk) = resp.chunk().await.map_err(|e| RawHttpError {
+        timeout: e.is_timeout(),
         message: e.to_string(),
-    })?;
-    if buf.len() as u64 > max_bytes {
-        return Err(RawHttpError {
-            timeout: false,
-            message: format!(
-                "响应体超过上限（{} MiB），已中止读取",
-                max_bytes / (1024 * 1024)
-            ),
-        });
+    })? {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(RawHttpError {
+                timeout: false,
+                message: format!(
+                    "响应体超过上限（{} MiB），已中止读取",
+                    max_bytes / (1024 * 1024)
+                ),
+            });
+        }
+        buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn error_detail(text: &str) -> String {
-    serde_json::from_str::<Value>(text)
+    let raw = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|v| {
             v.pointer("/error/message")
@@ -201,7 +217,14 @@ fn error_detail(text: &str) -> String {
                 .and_then(|m| m.as_str())
                 .map(|s| s.to_string())
         })
-        .unwrap_or_else(|| tail(text, 300))
+        .unwrap_or_else(|| tail(text, 300));
+    let scrubbed = crate::audit::scrub_secrets_and_pii(&raw);
+    let chars: Vec<char> = scrubbed.chars().collect();
+    if chars.len() <= 300 {
+        scrubbed
+    } else {
+        format!("{}…", chars[..300].iter().collect::<String>())
+    }
 }
 
 fn status_hint(code: u16) -> &'static str {
@@ -225,25 +248,44 @@ struct RawReply {
     body: std::result::Result<String, RawHttpError>,
 }
 
-static SHARED_CHAT_HTTP: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+static SHARED_ASYNC_RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+    OnceLock::new();
+static SHARED_ASYNC_HTTP: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
 
-/// 生产默认实现：OpenAI Chat Completions 兼容 HTTP 客户端（复用连接池、多厂商方言、429/5xx 退避重试、参数降级）。
+fn shared_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    SHARED_ASYNC_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("dm-llm-http")
+                .enable_all()
+                .build()
+                .map_err(|e| format!("初始化异步 HTTP 运行时失败：{e}"))
+        })
+        .as_ref()
+        .map_err(|e| CoreError::msg(e.clone()))
+}
+
+fn shared_async_http() -> Result<reqwest::Client> {
+    SHARED_ASYNC_HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .pool_idle_timeout(Duration::from_secs(90))
+                // 禁止跟随 3xx 重定向，防止 SSRF 跳板以及 Authorization Bearer 跨源泄露
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
+        })
+        .clone()
+        .map_err(CoreError::msg)
+}
+
+/// 生产默认实现：OpenAI Chat Completions 兼容异步 HTTP 客户端（复用连接池、真取消立即断连、禁用重定向、多厂商方言、429/5xx 退避重试、参数降级）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenAiCompatProvider;
 
 impl OpenAiCompatProvider {
-    fn shared_http() -> Result<reqwest::blocking::Client> {
-        if let Some(client) = SHARED_CHAT_HTTP.get() {
-            return Ok(client.clone());
-        }
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build()
-            .map_err(|e| CoreError::msg(format!("初始化 HTTP 客户端失败：{e}")))?;
-        Ok(SHARED_CHAT_HTTP.get_or_init(|| client).clone())
-    }
-
     fn attempt_timeout(configured_secs: u64, deadline: Option<Instant>) -> Result<Duration> {
         let configured = Duration::from_secs(configured_secs.max(1));
         match deadline {
@@ -262,28 +304,29 @@ impl OpenAiCompatProvider {
     }
 
     fn post_with_cancel(
-        http: &reqwest::blocking::Client,
+        http: &reqwest::Client,
         url: &str,
         body: &Value,
         api_key: &str,
         cancel: Option<&AtomicBool>,
         timeout: Duration,
     ) -> Result<RawReply> {
+        let rt = shared_runtime()?;
         let http = http.clone();
         let url = url.to_string();
         let body = body.clone();
-        let api_key = api_key.to_string();
-        let (tx, rx) = mpsc::channel::<RawReply>();
-        thread::spawn(move || {
+        let api_key = Zeroizing::new(api_key.to_string());
+        let (tx, rx) = mpsc::sync_channel::<RawReply>(1);
+        let handle = rt.spawn(async move {
             let mut req = http
                 .post(&url)
                 .timeout(timeout)
                 .header("Accept", "application/json")
                 .json(&body);
             if !api_key.is_empty() {
-                req = req.bearer_auth(&api_key);
+                req = req.bearer_auth(api_key.as_str());
             }
-            let reply = match req.send() {
+            let reply = match req.send().await {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let retry_after = response
@@ -291,7 +334,8 @@ impl OpenAiCompatProvider {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.trim().parse::<u64>().ok());
-                    let body = read_bounded_response(response, MAX_CHAT_RESPONSE_BYTES);
+                    let body =
+                        read_bounded_async_response(response, MAX_CHAT_RESPONSE_BYTES).await;
                     RawReply {
                         status,
                         retry_after,
@@ -311,13 +355,16 @@ impl OpenAiCompatProvider {
         });
         loop {
             if is_cancelled(cancel) {
+                // 立即中止 Tokio 任务：丢弃 Hyper/Reqwest future、立刻关闭连接并释放请求体与零化密钥
+                handle.abort();
                 return Err(CoreError::cancelled());
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(reply) => return Ok(reply),
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(CoreError::msg("模型请求线程异常退出"));
+                    handle.abort();
+                    return Err(CoreError::msg("模型请求任务异常退出"));
                 }
             }
         }
@@ -329,7 +376,7 @@ impl LlmProvider for OpenAiCompatProvider {
         if is_cancelled(cancel) {
             return Err(CoreError::cancelled());
         }
-        let http = Self::shared_http()?;
+        let http = shared_async_http()?;
         let url = format!(
             "{}/chat/completions",
             req.settings.base_url.trim_end_matches('/')
@@ -436,8 +483,11 @@ impl LlmProvider for OpenAiCompatProvider {
                     if matches!(code, 429 | 500 | 502 | 503 | 504)
                         && network_attempt < req.max_retries
                     {
-                        let delay_secs =
-                            reply.retry_after.unwrap_or(2u64 << network_attempt).min(15);
+                        let shift = network_attempt.min(4);
+                        let delay_secs = reply
+                            .retry_after
+                            .unwrap_or(2u64.saturating_mul(1u64 << shift))
+                            .min(15);
                         if let Some(deadline) = req.deadline {
                             if Instant::now() + Duration::from_secs(delay_secs) >= deadline {
                                 return Err(CoreError::msg(
@@ -463,7 +513,8 @@ impl LlmProvider for OpenAiCompatProvider {
                         CoreError::msg(format!("无法连接模型服务（{url}）：{}", err.message))
                     };
                     if network_attempt < req.max_retries && !err.timeout {
-                        let delay = Duration::from_secs(1u64 << network_attempt);
+                        let shift = network_attempt.min(4);
+                        let delay = Duration::from_secs((1u64 << shift).min(15));
                         if let Some(deadline) = req.deadline {
                             if Instant::now() + delay >= deadline {
                                 return Err(CoreError::msg(
@@ -492,32 +543,43 @@ impl LlmProvider for OpenAiCompatProvider {
     }
 }
 
-/// 参考 Collate `fetch_models`：拉取远端 OpenAI 兼容接口的 `/models` 列表。
+/// 参考 Collate `fetch_models`：拉取远端 OpenAI 兼容接口的 `/models` 列表（复用共享客户端、禁用重定向）。
 pub fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<RemoteModelInfo>> {
     let trimmed = crate::model::normalize_base_url(base_url);
     if trimmed.is_empty() {
         return Err(CoreError::msg("请先填写 API 地址"));
     }
     let url = format!("{trimmed}/models");
-    let http = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| CoreError::msg(format!("初始化 HTTP 客户端失败：{e}")))?;
-    let mut req = http.get(&url).header("Accept", "application/json");
-    if !api_key.trim().is_empty() {
-        req = req.bearer_auth(api_key.trim());
-    }
-    let resp = req
-        .send()
-        .map_err(|e| CoreError::msg(format!("拉取模型列表失败：{e}")))?;
-    let status = resp.status();
-    let text = read_bounded_response(resp, MAX_META_RESPONSE_BYTES)
-        .map_err(|e| CoreError::msg(format!("读取模型列表响应失败：{}", e.message)))?;
-    if !status.is_success() {
+    let http = shared_async_http()?;
+    let rt = shared_runtime()?;
+    let api_key = Zeroizing::new(api_key.trim().to_string());
+    let (tx, rx) = mpsc::sync_channel::<Result<(u16, String)>>(1);
+    rt.spawn(async move {
+        let mut req = http
+            .get(&url)
+            .timeout(Duration::from_secs(15))
+            .header("Accept", "application/json");
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key.as_str());
+        }
+        let res = match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                match read_bounded_async_response(resp, MAX_META_RESPONSE_BYTES).await {
+                    Ok(text) => Ok((status, text)),
+                    Err(e) => Err(CoreError::msg(format!("读取模型列表响应失败：{}", e.message))),
+                }
+            }
+            Err(e) => Err(CoreError::msg(format!("拉取模型列表失败：{e}"))),
+        };
+        let _ = tx.send(res);
+    });
+    let (status, text) = rx
+        .recv()
+        .map_err(|_| CoreError::msg("拉取模型列表任务异常退出"))??;
+    if !(200..300).contains(&status) {
         return Err(CoreError::msg(format!(
-            "拉取模型列表失败（HTTP {}）：{}",
-            status.as_u16(),
+            "拉取模型列表失败（HTTP {status}）：{}",
             error_detail(&text)
         )));
     }
@@ -557,7 +619,7 @@ pub fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<RemoteModelInfo
     Ok(seen.into_values().collect())
 }
 
-/// 测试连接：发一条极小的 chat 请求验证地址、模型与 Key。
+/// 测试连接：发一条极小的 chat 请求验证地址、模型与 Key（复用共享客户端、禁用重定向）。
 pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
     let settings = settings.clone().sanitized();
     if settings.base_url.is_empty() || settings.model.is_empty() {
@@ -576,16 +638,22 @@ pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
         };
     }
     let started = Instant::now();
-    let http = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(settings.timeout_secs.min(60)))
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-    {
+    let http = match shared_async_http() {
         Ok(client) => client,
         Err(e) => {
             return ModelProbe {
                 ok: false,
-                message: format!("初始化 HTTP 客户端失败：{e}"),
+                message: e.to_string(),
+                latency_ms: None,
+            };
+        }
+    };
+    let rt = match shared_runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            return ModelProbe {
+                ok: false,
+                message: e.to_string(),
                 latency_ms: None,
             };
         }
@@ -607,28 +675,53 @@ pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
     if let Some(obj) = body.as_object_mut() {
         obj.insert(max_key.into(), json!(16));
     }
-    let mut req = http
-        .post(&url)
-        .header("Accept", "application/json")
-        .json(&body);
-    if !api_key.trim().is_empty() {
-        req = req.bearer_auth(api_key.trim());
-    }
-    match req.send() {
-        Ok(response) => {
-            let status = response.status();
-            let text = match read_bounded_response(response, MAX_META_RESPONSE_BYTES) {
-                Ok(t) => t,
-                Err(e) => {
-                    return ModelProbe {
-                        ok: false,
-                        message: format!("读取响应失败：{}", e.message),
-                        latency_ms: Some(started.elapsed().as_millis() as u64),
-                    };
+    let timeout = Duration::from_secs(settings.timeout_secs.min(60));
+    let api_key = Zeroizing::new(api_key.trim().to_string());
+    let (tx, rx) = mpsc::sync_channel::<RawReply>(1);
+    rt.spawn(async move {
+        let mut req = http
+            .post(&url)
+            .timeout(timeout)
+            .header("Accept", "application/json")
+            .json(&body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key.as_str());
+        }
+        let reply = match req.send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let body = read_bounded_async_response(response, MAX_META_RESPONSE_BYTES).await;
+                RawReply {
+                    status,
+                    retry_after: None,
+                    body,
                 }
+            }
+            Err(e) => RawReply {
+                status: 0,
+                retry_after: None,
+                body: Err(RawHttpError {
+                    timeout: e.is_timeout(),
+                    message: e.to_string(),
+                }),
+            },
+        };
+        let _ = tx.send(reply);
+    });
+    let reply = match rx.recv() {
+        Ok(r) => r,
+        Err(_) => {
+            return ModelProbe {
+                ok: false,
+                message: "连接测试任务异常退出".into(),
+                latency_ms: None,
             };
-            let latency = Some(started.elapsed().as_millis() as u64);
-            if status.is_success() {
+        }
+    };
+    let latency = Some(started.elapsed().as_millis() as u64);
+    match reply.body {
+        Ok(text) => {
+            if (200..300).contains(&reply.status) {
                 match serde_json::from_str::<Value>(&text) {
                     Ok(v) if v.get("choices").is_some() => ModelProbe {
                         ok: true,
@@ -642,7 +735,7 @@ pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
                     },
                 }
             } else {
-                let code = status.as_u16();
+                let code = reply.status;
                 ModelProbe {
                     ok: false,
                     message: format!(
@@ -656,12 +749,14 @@ pub fn probe_model(settings: &ModelSettings, api_key: &str) -> ModelProbe {
         }
         Err(e) => ModelProbe {
             ok: false,
-            message: if e.is_timeout() {
+            message: if e.timeout {
                 "连接超时".into()
+            } else if reply.status != 0 {
+                format!("读取响应失败：{}", e.message)
             } else {
-                format!("连接失败：{e}")
+                format!("连接失败：{}", e.message)
             },
-            latency_ms: None,
+            latency_ms: if reply.status != 0 { latency } else { None },
         },
     }
 }
@@ -950,6 +1045,7 @@ mod tests {
     #[test]
     fn chat_aborts_in_flight_request_once_cancelled() {
         use std::net::TcpListener;
+        use std::thread;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -993,8 +1089,9 @@ mod tests {
 
     #[test]
     fn chat_400_strips_thinking_before_images_and_decouples_retry_budget() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::thread;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

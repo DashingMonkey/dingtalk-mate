@@ -55,6 +55,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const toast = useApp((s) => s.toast);
 
   const [draft, setDraft] = useState(todo.replyDraft ?? '');
+  const [incomingServerDraft, setIncomingServerDraft] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<'evidence' | 'timeline'>('evidence');
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [loadedPaths, setLoadedPaths] = useState<Record<string, true>>({});
@@ -69,8 +70,11 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const lastAutoHeightRef = useRef<number | null>(null);
   const manuallyResizedRef = useRef(false);
   const dirtyRef = useRef(false);
+  const deletedRef = useRef(false);
   const draftRef = useRef(todo.replyDraft ?? '');
   const lastServerDraftRef = useRef(todo.replyDraft ?? '');
+  const todoIdRef = useRef(todo.id);
+  todoIdRef.current = todo.id;
   const [autoFitTick, setAutoFitTick] = useState(0);
 
   const fitReplyHeight = useCallback(() => {
@@ -96,22 +100,32 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
 
   useEffect(() => {
     const incoming = todo.replyDraft ?? '';
-    if (!dirtyRef.current && incoming !== lastServerDraftRef.current) {
+    if (incoming === lastServerDraftRef.current) return;
+    if (!dirtyRef.current) {
       lastServerDraftRef.current = incoming;
       draftRef.current = incoming;
       setDraft(incoming);
+      setIncomingServerDraft(null);
       setAutoFitTick((n) => n + 1);
+    } else if (incoming && incoming !== draftRef.current) {
+      // 用户草稿处于脏态时后台 AI 生成了新版回复：提示用户选择，绝不静默覆盖或掩盖
+      setIncomingServerDraft(incoming);
     }
   }, [todo.replyDraft]);
 
   const flushDraft = async (): Promise<boolean> => {
-    if (!dirtyRef.current) return true;
+    if (!dirtyRef.current || deletedRef.current) return true;
+    const id = todoIdRef.current;
+    if (!useApp.getState().todos.some((t) => t.id === id)) {
+      dirtyRef.current = false;
+      return false;
+    }
     const value = draftRef.current;
     if (value === lastServerDraftRef.current) {
       dirtyRef.current = false;
       return true;
     }
-    const ok = await saveDraft(todo.id, value);
+    const ok = await saveDraft(id, value);
     if (!ok) return false;
     lastServerDraftRef.current = value;
     if (draftRef.current === value) dirtyRef.current = false;
@@ -122,7 +136,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   flushRef.current = flushDraft;
   useEffect(
     () => () => {
-      // 切换/关闭详情面板时兜底保存尚未失焦的草稿
+      // 切换/关闭详情面板时兜底保存尚未失焦的草稿（若任务已删除则跳过）
       void flushRef.current();
     },
     [],
@@ -151,32 +165,36 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
       if (ok) {
         lastServerDraftRef.current = value;
         dirtyRef.current = false;
+        setIncomingServerDraft(null);
       }
     });
 
   const clearDirtyDraft = useCallback(() => {
     dirtyRef.current = false;
+    setIncomingServerDraft(null);
   }, []);
 
   const handleVoid = () =>
     void runAction(async () => {
-      clearDirtyDraft();
-      await voidTodo(todo.id);
+      const ok = await voidTodo(todo.id);
+      if (ok) clearDirtyDraft();
     });
 
   const handleStop = () =>
     void runAction(async () => {
-      clearDirtyDraft();
-      await stopTodo(todo.id);
+      const ok = await stopTodo(todo.id);
+      if (ok) clearDirtyDraft();
     });
 
   const handleRecheck = () =>
     void runAction(async () => {
-      clearDirtyDraft();
-      lastServerDraftRef.current = '';
-      draftRef.current = '';
-      setDraft('');
-      await recheckTodo(todo.id);
+      const ok = await recheckTodo(todo.id);
+      if (ok) {
+        clearDirtyDraft();
+        lastServerDraftRef.current = '';
+        draftRef.current = '';
+        setDraft('');
+      }
     });
 
   const intentMeta = INTENT_META[todo.intent] ?? INTENT_META.general;
@@ -266,12 +284,13 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   useEffect(() => {
     if (!exportMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
+      if (exportingMode) return;
       if (exportWrapRef.current && !exportWrapRef.current.contains(e.target as Node)) {
         setExportMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setExportMenuOpen(false);
+      if (e.key === 'Escape' && !exportingMode) setExportMenuOpen(false);
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKey);
@@ -279,7 +298,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [exportMenuOpen]);
+  }, [exportMenuOpen, exportingMode]);
 
   const handleExportTodo = async (mode: 'save' | 'copy') => {
     if (exportingMode) return;
@@ -394,7 +413,13 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
         </div>
 
         <div className="detail-actions">
-          <button type="button" className="btn primary" disabled={!draft.trim()} onClick={() => void handleCopyReply()}>
+          <button
+            type="button"
+            className="btn primary"
+            data-skip-draft-blur="true"
+            disabled={!draft.trim()}
+            onClick={() => void handleCopyReply()}
+          >
             <Copy size={14} />
             复制答案
           </button>
@@ -403,6 +428,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
             <button
               type="button"
               className="btn danger"
+              data-skip-draft-blur="true"
               disabled={busy}
               onClick={handleStop}
               title="立即停止正在进行的分析，之后可更换项目并重新分析"
@@ -416,6 +442,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               <button
                 type="button"
                 className="btn soft"
+                data-skip-draft-blur="true"
                 disabled={busy}
                 onClick={handleComplete}
                 title={running ? '标记完成并立即停止当前 AI 分析' : '标记任务已完成'}
@@ -426,6 +453,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               <button
                 type="button"
                 className="btn"
+                data-skip-draft-blur="true"
                 disabled={busy}
                 onClick={handleVoid}
                 title={running ? '作废并立即停止当前 AI 分析' : '标记为作废（非有效需求或已无需处理）'}
@@ -437,6 +465,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                 <button
                   type="button"
                   className="btn"
+                  data-skip-draft-blur="true"
                   disabled={busy}
                   onClick={handleRecheck}
                   title="基于当前关联项目与最新讨论时间线重新检索资料并生成回复"
@@ -447,7 +476,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               )}
             </>
           ) : (
-            <button type="button" className="btn" disabled={busy} onClick={handleRecheck}>
+            <button type="button" className="btn" data-skip-draft-blur="true" disabled={busy} onClick={handleRecheck}>
               <RotateCcw size={14} />
               重新分析
             </button>
@@ -524,6 +553,35 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               <ClipboardCheck size={15} />
               AI 建议回复
             </div>
+            {incomingServerDraft !== null && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
+                <span style={{ color: 'var(--warn)', fontWeight: 500 }}>后台已生成新版回复</span>
+                <button
+                  type="button"
+                  className="btn sm soft"
+                  onClick={() => {
+                    lastServerDraftRef.current = incomingServerDraft;
+                    draftRef.current = incomingServerDraft;
+                    dirtyRef.current = false;
+                    setDraft(incomingServerDraft);
+                    setIncomingServerDraft(null);
+                    setAutoFitTick((n) => n + 1);
+                  }}
+                >
+                  采用新版
+                </button>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  onClick={() => {
+                    lastServerDraftRef.current = incomingServerDraft;
+                    setIncomingServerDraft(null);
+                  }}
+                >
+                  保留当前
+                </button>
+              </div>
+            )}
           </div>
 
           <textarea
@@ -536,7 +594,12 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               setDraft(e.target.value);
               fitReplyHeight();
             }}
-            onBlur={() => void flushDraft()}
+            onBlur={(e) => {
+              // 点击任务状态流转/复制/删除按钮时跳过失焦草稿写盘，避免与生命周期操作竞态
+              const nextTarget = e.relatedTarget as HTMLElement | null;
+              if (nextTarget?.closest?.('[data-skip-draft-blur="true"]')) return;
+              void flushDraft();
+            }}
             placeholder={
               running
                 ? '正在生成回复...'
@@ -592,12 +655,16 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
             <button
               type="button"
               className="btn sm ghost"
+              data-skip-draft-blur="true"
               disabled={busy}
               onClick={() => {
                 if (window.confirm('确定要永久删除这条任务记录吗？此操作不可恢复。')) {
-                  dirtyRef.current = false;
                   void runAction(async () => {
-                    await deleteTodo(todo.id);
+                    const ok = await deleteTodo(todo.id);
+                    if (ok) {
+                      deletedRef.current = true;
+                      dirtyRef.current = false;
+                    }
                   });
                 }
               }}

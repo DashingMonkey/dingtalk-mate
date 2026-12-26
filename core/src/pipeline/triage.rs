@@ -11,14 +11,18 @@ use crate::{
         TriageContext, TriageDecision,
     },
     ingest,
-    model::{Binding, NewTodo, Project, Todo, TokenUsage},
+    model::{NewTodo, Project, Todo, TokenUsage},
     pipeline::{
         CANCEL_REASON_FOLLOWUP, CANCEL_REASON_RESOLVED_BY_SENDER, PipelineCtx, PipelineHost,
         SettledCache, TriageAuditParams, append_project_compatible, match_projects_by_alias,
         preceding_for_store, record_triage_audit_at, resolve_project_refs,
     },
-    store::{AppStore, PrecedingMessage},
+    store::{AppStore, CreateTodoAtomicParams, ExtraTaskMessage, PrecedingMessage},
 };
+
+/// 引用 `reviewing`/`failed`/`stopped` 旧任务时允许走轻量裁判快轨的最大跨度（24 小时），
+/// 超过此跨度的一律交回 Stage 3 分诊，避免无界复活陈旧任务。
+const QUOTE_SUPERVISION_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub enum BatchEventOutcome {
     Deferred { first_time: i64 },
@@ -31,10 +35,16 @@ pub(crate) struct AppliedTriage {
     pub target_todo_id: Option<String>,
 }
 
-fn settle_batch(settled: &mut SettledCache, batch: &ingest::MessageBatch) {
+fn settle_batch(
+    store: &AppStore,
+    settled: &mut SettledCache,
+    batch: &ingest::MessageBatch,
+) -> Result<()> {
     for m in &batch.messages {
         settled.mark(m.msg_ref.clone());
+        store.mark_settled_message(&m.msg_ref)?;
     }
+    Ok(())
 }
 
 pub fn append_batch_to_closed_todo(
@@ -144,24 +154,11 @@ pub fn append_and_steer_or_requeue<H: PipelineHost>(
 pub fn handle_batch_event<H: PipelineHost>(
     host: &H,
     ctx: &PipelineCtx<'_>,
-    projects: &[Project],
-    bindings: &[Binding],
     batch: ingest::MessageBatch,
 ) -> Result<BatchEventOutcome> {
-    let Some(conv) = ctx.session.conversation(&batch.cid)? else {
-        host.with_store_and_settled(|_, settled| {
-            settle_batch(settled, &batch);
-            Ok(())
-        })?;
-        return Ok(BatchEventOutcome::Settled {
-            changed: false,
-            last_time: batch.last_time,
-        });
-    };
-
-    let conv_type = conv.kind.as_str();
     let now = ctx.clock.now_ms();
-    // 入站静默期防抖：非强制同步时，等待对方停手 10s（最长等 30s）再合批分诊
+    // 入站静默期防抖：非强制同步时，先于会话元数据查询等待对方停手 10s（最长等 30s），
+    // 同时也避免新建会话元数据尚未同步落库时立即结算丢消息。
     let in_quiet_window = !ctx.force
         && now.saturating_sub(batch.last_time) < ingest::COALESCE_QUIET_MS
         && now.saturating_sub(batch.first_time) < ingest::COALESCE_MAX_WAIT_MS;
@@ -171,18 +168,30 @@ pub fn handle_batch_event<H: PipelineHost>(
         });
     }
 
+    let Some(conv) = ctx.session.conversation(&batch.cid)? else {
+        host.with_store_and_settled(|store, settled| settle_batch(store, settled, &batch))?;
+        return Ok(BatchEventOutcome::Settled {
+            changed: false,
+            last_time: batch.last_time,
+        });
+    };
+
+    let conv_type = conv.kind.as_str();
+
     struct SupervisionContextData {
         target: Todo,
         trigger: String,
         fallback_cand: Option<ingest::IncomingCandidate>,
         unfinished: Vec<Todo>,
         recent_closed: Vec<Todo>,
+        projects: Vec<Project>,
     }
     struct TriageContextData {
         cand: ingest::IncomingCandidate,
         has_active: bool,
         unfinished: Vec<Todo>,
         recent_closed: Vec<Todo>,
+        projects: Vec<Project>,
     }
     enum FastPath {
         Handled(bool),
@@ -190,25 +199,43 @@ pub fn handle_batch_event<H: PipelineHost>(
         NeedsTriage(Box<TriageContextData>),
     }
 
-    // 阶段 2.8：纯规则快速通道（引用回复强绑定 / 门禁 / 单聊活跃任务轻量 AI 裁判）
+    // 阶段 2.8：每批次实时读取最新的 projects/bindings 快照，执行纯规则快速通道
     let fast = host.with_store_and_settled(|store, settled| {
+        let projects = store.list_projects()?;
+        let bindings = store.list_bindings()?;
+        let reply_body_fast = ingest::extract_batch_reply_body(&batch);
+
         let quote_fast: Option<FastPath> = if let Some(qmid) = batch.quote_msg_id.as_deref() {
-            if let Some(quoted_todo) = store.find_todo_by_msg_ref(&batch.source, &batch.cid, qmid)? {
+            if let Some(quoted_todo) = store.find_todo_by_msg_ref(&batch.source, &batch.cid, qmid)?
+            {
                 let is_unfinished = matches!(
                     quoted_todo.status.as_str(),
                     "pending" | "detecting" | "reviewing" | "failed" | "stopped"
                 );
+                // 群聊中未 @我 且明确 @了其他同事时不允许借引用快轨串台复活任务
                 let group_quote_allowed = conv.kind == ConvKind::Direct
                     || batch.mentions_me
-                    || batch.sender_id == quoted_todo.sender_id;
+                    || (!batch.mentions_others && batch.sender_id == quoted_todo.sender_id);
                 if is_unfinished && ctx.settings.auto_merge_followups && group_quote_allowed {
                     let is_ack = ingest::is_batch_short_non_actionable_ack(&batch);
                     let paused_by_live_chat =
                         matches!(quoted_todo.status.as_str(), "stopped" | "reviewing")
                             && ingest::is_live_human_takeover(&quoted_todo, batch.last_time);
-                    let has_projects = !quoted_todo.project_ids.is_empty()
-                        || !quoted_todo.project_path.trim().is_empty();
-                    if is_ack || paused_by_live_chat || !has_projects {
+                    let has_live_projects = quoted_todo
+                        .project_ids
+                        .iter()
+                        .any(|pid| projects.iter().any(|p| &p.id == pid));
+                    let last_msg_time = quoted_todo
+                        .messages
+                        .last()
+                        .map(|m| m.msg_time)
+                        .unwrap_or(quoted_todo.msg_time);
+                    let within_resurrect_window =
+                        matches!(quoted_todo.status.as_str(), "pending" | "detecting")
+                            || batch.first_time.saturating_sub(last_msg_time)
+                                <= QUOTE_SUPERVISION_MAX_AGE_MS;
+
+                    if is_ack || paused_by_live_chat || !has_live_projects {
                         let _ = append_batch_silent(store, &quoted_todo.id, &batch)?;
                         record_triage_audit_at(
                             TriageAuditParams {
@@ -223,7 +250,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                                 outcome: "append_silent",
                                 matched_rule: if is_ack {
                                     "quote_active_ack_silent"
-                                } else if !has_projects {
+                                } else if !has_live_projects {
                                     "quote_unassigned_silent"
                                 } else {
                                     "quote_live_takeover_silent"
@@ -237,21 +264,29 @@ pub fn handle_batch_event<H: PipelineHost>(
                             },
                             ctx.clock.now_ms(),
                         );
-                        settle_batch(settled, &batch);
+                        settle_batch(store, settled, &batch)?;
                         Some(FastPath::Handled(false))
-                    } else if matches!(quoted_todo.status.as_str(), "pending" | "detecting") {
+                    } else if within_resurrect_window
+                        && append_project_compatible(
+                            &quoted_todo,
+                            &reply_body_fast,
+                            &[],
+                            &projects,
+                        )
+                    {
+                        // 无论 pending/detecting 还是 reviewing/failed/stopped，非短确认引用回复一律经由轻量裁判
+                        // 甄别「已解决/不用查了」「旁白」「换话题」或「有效追问」，严禁无条件复活重排
                         let rep = batch.as_representative();
                         let fallback_cand = ingest::match_incoming(
                             &rep,
                             &conv,
-                            bindings,
-                            projects,
+                            &bindings,
+                            &projects,
                             ctx.settings.fallback_all_projects,
                             Some(&quoted_todo),
                         );
-                        let unfinished = store
-                            .list_unfinished_todos_for_source(&batch.source)
-                            .unwrap_or_default();
+                        let unfinished =
+                            store.list_unfinished_todos_in_conv(&batch.source, &batch.cid, 50)?;
                         let closed_since = now.saturating_sub(ingest::CLOSED_CONTEXT_WINDOW_MS);
                         let recent_closed = store
                             .recent_closed_todos_in_conv(&batch.source, &batch.cid, closed_since, 2)
@@ -263,34 +298,12 @@ pub fn handle_batch_event<H: PipelineHost>(
                                 fallback_cand,
                                 unfinished,
                                 recent_closed,
+                                projects: projects.clone(),
                             },
                         )))
                     } else {
-                        let changed =
-                            append_and_steer_or_requeue(host, store, &quoted_todo.id, &batch, true)?;
-                        record_triage_audit_at(
-                            TriageAuditParams {
-                                store,
-                                audit_enabled: ctx.settings.audit_enabled,
-                                batch: &batch,
-                                conv_type,
-                                conv_title: &conv.title,
-                                trigger: "quote",
-                                is_outbound_reply: false,
-                                stage: "fast_path",
-                                outcome: "append",
-                                matched_rule: "quote_active_todo",
-                                target_todo_id: Some(quoted_todo.id.clone()),
-                                model: "",
-                                raw_response: "",
-                                decision_json: "",
-                                duration_ms: 0,
-                                usage: None,
-                            },
-                            ctx.clock.now_ms(),
-                        );
-                        settle_batch(settled, &batch);
-                        Some(FastPath::Handled(changed))
+                        // 超龄旧任务或显式切换到其他项目：交回常规门禁与 Stage 3 分诊
+                        None
                     }
                 } else if quoted_todo.status == "done"
                     && group_quote_allowed
@@ -318,7 +331,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                         },
                         ctx.clock.now_ms(),
                     );
-                    settle_batch(settled, &batch);
+                    settle_batch(store, settled, &batch)?;
                     Some(FastPath::Handled(false))
                 } else if quoted_todo.status == "voided"
                     && ((conv.kind != ConvKind::Direct && !batch.mentions_me)
@@ -326,7 +339,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                             &batch,
                             conv.kind,
                             &quoted_todo,
-                            projects,
+                            &projects,
                             now,
                         ))
                 {
@@ -351,7 +364,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                         },
                         ctx.clock.now_ms(),
                     );
-                    settle_batch(settled, &batch);
+                    settle_batch(store, settled, &batch)?;
                     Some(FastPath::Handled(false))
                 } else {
                     None
@@ -372,8 +385,8 @@ pub fn handle_batch_event<H: PipelineHost>(
         match ingest::match_incoming(
             &rep,
             &conv,
-            bindings,
-            projects,
+            &bindings,
+            &projects,
             ctx.settings.fallback_all_projects,
             active_in_conv.as_ref(),
         ) {
@@ -405,7 +418,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                         ctx.clock.now_ms(),
                     );
                 }
-                settle_batch(settled, &batch);
+                settle_batch(store, settled, &batch)?;
                 Ok(FastPath::Handled(false))
             }
             Some(cand) => {
@@ -446,18 +459,17 @@ pub fn handle_batch_event<H: PipelineHost>(
                         },
                         ctx.clock.now_ms(),
                     );
-                    settle_batch(settled, &batch);
+                    settle_batch(store, settled, &batch)?;
                     Ok(FastPath::Handled(false))
                 } else if matches!(cand.trigger.as_str(), "direct")
                     && ctx.settings.auto_merge_followups
                     && active_in_conv
                         .as_ref()
-                        .is_some_and(|a| ingest::should_fast_merge_direct(&batch, a, projects))
+                        .is_some_and(|a| ingest::should_fast_merge_direct(&batch, a, &projects))
                 {
                     let target = active_in_conv.unwrap();
-                    let unfinished = store
-                        .list_unfinished_todos_for_source(&batch.source)
-                        .unwrap_or_default();
+                    let unfinished =
+                        store.list_unfinished_todos_in_conv(&batch.source, &batch.cid, 50)?;
                     let closed_since = now.saturating_sub(ingest::CLOSED_CONTEXT_WINDOW_MS);
                     let recent_closed = store
                         .recent_closed_todos_in_conv(&batch.source, &batch.cid, closed_since, 2)
@@ -469,12 +481,12 @@ pub fn handle_batch_event<H: PipelineHost>(
                             fallback_cand: Some(cand),
                             unfinished,
                             recent_closed,
+                            projects,
                         },
                     )))
                 } else {
-                    let unfinished = store
-                        .list_unfinished_todos_for_source(&batch.source)
-                        .unwrap_or_default();
+                    let unfinished =
+                        store.list_unfinished_todos_in_conv(&batch.source, &batch.cid, 50)?;
                     let closed_since = now.saturating_sub(ingest::CLOSED_CONTEXT_WINDOW_MS);
                     let recent_closed = store
                         .recent_closed_todos_in_conv(&batch.source, &batch.cid, closed_since, 2)
@@ -484,13 +496,14 @@ pub fn handle_batch_event<H: PipelineHost>(
                         has_active: active_in_conv.is_some(),
                         unfinished,
                         recent_closed,
+                        projects,
                     })))
                 }
             }
         }
     })?;
 
-    let (cand, has_active, unfinished, recent_closed) = match fast {
+    let (cand, has_active, unfinished, recent_closed, projects) = match fast {
         FastPath::Handled(changed) => {
             return Ok(BatchEventOutcome::Settled {
                 changed,
@@ -504,6 +517,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                 fallback_cand,
                 unfinished,
                 recent_closed,
+                projects,
             } = *sup_data;
             let reply_body = ingest::extract_batch_reply_body(&batch);
             let sup_ctx = FollowupSupervisionContext {
@@ -515,10 +529,16 @@ pub fn handle_batch_event<H: PipelineHost>(
                 new_sender_name: &batch.sender_name,
                 new_text: &reply_body,
                 new_images: &batch.images,
+                cancel: ctx.cancel,
             };
             let sup = ctx
                 .engine
                 .supervise(ctx.model_settings, ctx.api_key, &sup_ctx);
+            if crate::pipeline::is_cancelled(ctx.cancel) {
+                return Ok(BatchEventOutcome::Deferred {
+                    first_time: batch.first_time,
+                });
+            }
             let sup_json = if ctx.settings.audit_enabled {
                 serde_json::to_string(&sup.decision).unwrap_or_default()
             } else {
@@ -556,7 +576,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                         );
                         Ok(())
                     })?;
-                    (cand, true, unfinished, recent_closed)
+                    (cand, true, unfinished, recent_closed, projects)
                 } else {
                     host.with_store_and_settled(|store, settled| {
                         record_triage_audit_at(
@@ -580,7 +600,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                             },
                             ctx.clock.now_ms(),
                         );
-                        settle_batch(settled, &batch);
+                        settle_batch(store, settled, &batch)?;
                         Ok(())
                     })?;
                     return Ok(BatchEventOutcome::Settled {
@@ -624,10 +644,11 @@ pub fn handle_batch_event<H: PipelineHost>(
                             },
                             ctx.clock.now_ms(),
                         );
-                        settle_batch(settled, &batch);
+                        settle_batch(store, settled, &batch)?;
                         return Ok(false);
                     }
                     let fresh_target = latest_target.unwrap();
+                    let fresh_projects = store.list_projects()?;
                     if let Some(ref usage) = sup.usage {
                         let _ = store.add_todo_usage(
                             &fresh_target.id,
@@ -671,9 +692,17 @@ pub fn handle_batch_event<H: PipelineHost>(
                                     &fresh_target,
                                     batch.last_time,
                                 );
-                                let has_projects = !fresh_target.project_ids.is_empty()
-                                    || !fresh_target.project_path.trim().is_empty();
-                                let allow_requeue = !paused_by_live_chat && has_projects;
+                                let has_projects = fresh_target
+                                    .project_ids
+                                    .iter()
+                                    .any(|pid| fresh_projects.iter().any(|p| &p.id == pid));
+                                let proj_ok = append_project_compatible(
+                                    &fresh_target,
+                                    &reply_body,
+                                    &[],
+                                    &fresh_projects,
+                                );
+                                let allow_requeue = !paused_by_live_chat && has_projects && proj_ok;
                                 let changed = append_and_steer_or_requeue(
                                     host,
                                     store,
@@ -723,7 +752,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                         },
                         ctx.clock.now_ms(),
                     );
-                    settle_batch(settled, &batch);
+                    settle_batch(store, settled, &batch)?;
                     Ok(changed)
                 })?;
                 return Ok(BatchEventOutcome::Settled {
@@ -737,6 +766,7 @@ pub fn handle_batch_event<H: PipelineHost>(
             triage_data.has_active,
             triage_data.unfinished,
             triage_data.recent_closed,
+            triage_data.projects,
         ),
     };
 
@@ -792,7 +822,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                 },
                 ctx.clock.now_ms(),
             );
-            settle_batch(settled, &batch);
+            settle_batch(store, settled, &batch)?;
             Ok(())
         })?;
         return Ok(BatchEventOutcome::Settled {
@@ -801,19 +831,18 @@ pub fn handle_batch_event<H: PipelineHost>(
         });
     }
 
-    // 纯规则：终态冷却窗（done 收尾客套 + voided 同人延续）
+    // 纯规则：终态冷却窗（done 收尾客套 + voided 同人延续，均基于消息时间戳评估）
     if let Some(latest_done) = recent_closed.iter().find(|t| t.status == "done") {
         let sender_ok = conv.kind == ConvKind::Direct
             || batch.sender_id == latest_done.sender_id
             || batch.mentions_me;
         if sender_ok
-            && now >= latest_done.updated_at
-            && now - latest_done.updated_at <= ingest::DONE_COOLDOWN_MS
             && batch.first_time >= latest_done.msg_time
             && batch.first_time
                 >= latest_done
                     .updated_at
                     .saturating_sub(ingest::CLOCK_SKEW_TOLERANCE_MS)
+            && batch.first_time.saturating_sub(latest_done.updated_at) <= ingest::DONE_COOLDOWN_MS
             && ingest::is_batch_closing_remark(&batch)
         {
             host.with_store_and_settled(|store, settled| {
@@ -839,7 +868,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                     },
                     ctx.clock.now_ms(),
                 );
-                settle_batch(settled, &batch);
+                settle_batch(store, settled, &batch)?;
                 Ok(())
             })?;
             return Ok(BatchEventOutcome::Settled {
@@ -849,7 +878,8 @@ pub fn handle_batch_event<H: PipelineHost>(
         }
     }
     if let Some(latest_voided) = recent_closed.iter().find(|t| t.status == "voided") {
-        if ingest::should_block_by_voided_cooldown(&batch, conv.kind, latest_voided, projects, now) {
+        if ingest::should_block_by_voided_cooldown(&batch, conv.kind, latest_voided, &projects, now)
+        {
             host.with_store_and_settled(|store, settled| {
                 record_triage_audit_at(
                     TriageAuditParams {
@@ -872,7 +902,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                     },
                     ctx.clock.now_ms(),
                 );
-                settle_batch(settled, &batch);
+                settle_batch(store, settled, &batch)?;
                 Ok(())
             })?;
             return Ok(BatchEventOutcome::Settled {
@@ -947,9 +977,9 @@ pub fn handle_batch_event<H: PipelineHost>(
         now_ms: now,
         history: &history,
         images: &batch.images,
-        allowed_image_roots: Some(ctx.allowed_image_roots),
+        allowed_image_roots: ctx.allowed_image_roots,
         bound_projects: &cand.bound_projects,
-        all_projects: projects,
+        all_projects: &projects,
         unfinished_todos: &unfinished,
         recent_closed_todos: &recent_closed,
         recent_chat: &recent_chat,
@@ -957,12 +987,18 @@ pub fn handle_batch_event<H: PipelineHost>(
         fallback_all: ctx.settings.fallback_all_projects,
         auto_merge: ctx.settings.auto_merge_followups,
         filter_chitchat: ctx.settings.filter_chitchat,
+        cancel: ctx.cancel,
     };
 
     // 阶段 3：完全在互斥锁外执行远程分诊请求
     let triage_outcome = ctx
         .engine
         .triage(ctx.model_settings, ctx.api_key, &triage_ctx);
+    if crate::pipeline::is_cancelled(ctx.cancel) || triage_outcome.stage == "cancelled" {
+        return Ok(BatchEventOutcome::Deferred {
+            first_time: batch.first_time,
+        });
+    }
     let decision_json = if ctx.settings.audit_enabled {
         serde_json::to_string(&triage_outcome.decision).unwrap_or_default()
     } else {
@@ -975,15 +1011,21 @@ pub fn handle_batch_event<H: PipelineHost>(
             ""
         };
 
-    // 阶段 4：短持锁落库分诊结果
+    // 阶段 4：短持锁读取最新项目列表并落库分诊结果（防止分诊期间删除的项目被写入新任务）
     let created_now = ctx.clock.now_ms();
     let changed = host.with_store_and_settled(|store, settled| {
+        let fresh_projects = store.list_projects()?;
+        let fresh_bound_projects: Vec<Project> = cand
+            .bound_projects
+            .iter()
+            .filter_map(|bp| fresh_projects.iter().find(|p| p.id == bp.id).cloned())
+            .collect();
         let res = apply_triage_decision(
             host,
             store,
             created_now,
-            &cand.bound_projects,
-            projects,
+            &fresh_bound_projects,
+            &fresh_projects,
             ctx.settings.fallback_all_projects,
             &batch,
             conv_type,
@@ -1018,7 +1060,7 @@ pub fn handle_batch_event<H: PipelineHost>(
             },
             created_now,
         );
-        settle_batch(settled, &batch);
+        settle_batch(store, settled, &batch)?;
         Ok(res.changed)
     })?;
 
@@ -1049,96 +1091,108 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
     triage_model: &str,
 ) -> Result<AppliedTriage> {
     let reply_body = ingest::extract_batch_reply_body(batch);
+    let mut reroute_append_to_create = false;
     if matches!(
         decision.action.as_str(),
         "append" | "append_silent" | "stop_resolved"
     ) {
-        if let Some(target_id) = decision.target_task_id.as_deref() {
-            if let Some(target) = store.get_todo(target_id)? {
-                let is_unfinished = matches!(
-                    target.status.as_str(),
-                    "pending" | "detecting" | "reviewing" | "failed" | "stopped"
-                );
-                let decision_project_ids =
-                    resolve_project_refs(&decision.project_ids, all_projects);
-                if target.source == batch.source
-                    && target.cid == batch.cid
-                    && is_unfinished
-                    && (decision.action != "append"
-                        || append_project_compatible(
-                            &target,
-                            &reply_body,
-                            &decision_project_ids,
-                            all_projects,
-                        ))
-                {
-                    if let Some(usage) = triage_usage {
-                        if let Err(err) = store.add_todo_usage(target_id, usage, triage_model) {
-                            eprintln!(
-                                "[dingtalkmate] 写入追问分诊 Token 用量失败（todo={target_id}）：{err}"
-                            );
-                        }
-                    }
-                    if decision.action == "stop_resolved" {
-                        let _ = append_batch_silent(store, target_id, batch)?;
-                        let stop_reason = if decision.routing_reason.trim().is_empty() {
-                            CANCEL_REASON_RESOLVED_BY_SENDER.to_string()
-                        } else {
-                            format!(
-                                "{}（{}）",
-                                CANCEL_REASON_RESOLVED_BY_SENDER,
-                                decision.routing_reason.trim()
-                            )
-                        };
-                        let stopped = store
-                            .stop_todo_if_active(target_id, Some(&stop_reason))
-                            .unwrap_or(false);
-                        if stopped {
-                            host.signal_cancel_with_reason(
-                                target_id,
-                                CANCEL_REASON_RESOLVED_BY_SENDER.to_string(),
-                            );
-                        }
-                        return Ok(AppliedTriage {
-                            changed: stopped,
-                            outcome: "stop_resolved",
-                            target_todo_id: Some(target_id.to_string()),
-                        });
-                    }
-                    if decision.action == "append_silent" {
-                        let _ = append_batch_silent(store, target_id, batch)?;
-                        return Ok(AppliedTriage {
-                            changed: false,
-                            outcome: "append_silent",
-                            target_todo_id: Some(target_id.to_string()),
-                        });
-                    }
-                    let is_ack = ingest::is_batch_short_non_actionable_ack(batch);
-                    let paused_by_live_chat =
-                        matches!(target.status.as_str(), "stopped" | "reviewing")
-                            && ingest::is_live_human_takeover(&target, batch.last_time);
-                    let has_projects = !target.project_ids.is_empty()
-                        || !target.project_path.trim().is_empty();
-                    let allow_requeue = !is_ack && !paused_by_live_chat && has_projects;
-                    let changed =
-                        append_and_steer_or_requeue(host, store, target_id, batch, allow_requeue)?;
-                    return Ok(AppliedTriage {
-                        changed,
-                        outcome: if allow_requeue {
-                            "append"
-                        } else {
-                            "append_silent"
-                        },
-                        target_todo_id: Some(target_id.to_string()),
-                    });
+        let matched_target = if let Some(target_id) = decision.target_task_id.as_deref() {
+            store.get_todo(target_id)?.filter(|t| {
+                t.source == batch.source
+                    && t.cid == batch.cid
+                    && matches!(
+                        t.status.as_str(),
+                        "pending" | "detecting" | "reviewing" | "failed" | "stopped"
+                    )
+            })
+        } else {
+            None
+        };
+
+        let Some(target) = matched_target else {
+            // 目标任务在分诊期间已完成/作废/忽略/删除，或模型给出了无效 targetTaskId：
+            // 严禁把 stop_resolved / append_silent / append 穿透新建为 pending 任务（防止 TOCTOU 误建）。
+            return Ok(AppliedTriage {
+                changed: false,
+                outcome: "skip",
+                target_todo_id: None,
+            });
+        };
+
+        let target_id = target.id.as_str();
+        let decision_project_ids = resolve_project_refs(&decision.project_ids, all_projects);
+        if decision.action == "append"
+            && !append_project_compatible(&target, &reply_body, &decision_project_ids, all_projects)
+        {
+            // 目标仍未完成但新消息明确指向另一项目：仅允许该场景穿透改建新任务
+            reroute_append_to_create = true;
+        } else {
+            if let Some(usage) = triage_usage {
+                if let Err(err) = store.add_todo_usage(target_id, usage, triage_model) {
+                    eprintln!(
+                        "[dingtalkmate] 写入追问分诊 Token 用量失败（todo={target_id}）：{err}"
+                    );
                 }
             }
+            if decision.action == "stop_resolved" {
+                let _ = append_batch_silent(store, target_id, batch)?;
+                let stop_reason = if decision.routing_reason.trim().is_empty() {
+                    CANCEL_REASON_RESOLVED_BY_SENDER.to_string()
+                } else {
+                    format!(
+                        "{}（{}）",
+                        CANCEL_REASON_RESOLVED_BY_SENDER,
+                        decision.routing_reason.trim()
+                    )
+                };
+                let stopped = store
+                    .stop_todo_if_active(target_id, Some(&stop_reason))
+                    .unwrap_or(false);
+                if stopped {
+                    host.signal_cancel_with_reason(
+                        target_id,
+                        CANCEL_REASON_RESOLVED_BY_SENDER.to_string(),
+                    );
+                }
+                return Ok(AppliedTriage {
+                    changed: stopped,
+                    outcome: "stop_resolved",
+                    target_todo_id: Some(target_id.to_string()),
+                });
+            }
+            if decision.action == "append_silent" {
+                let _ = append_batch_silent(store, target_id, batch)?;
+                return Ok(AppliedTriage {
+                    changed: false,
+                    outcome: "append_silent",
+                    target_todo_id: Some(target_id.to_string()),
+                });
+            }
+            let is_ack = ingest::is_batch_short_non_actionable_ack(batch);
+            let paused_by_live_chat = matches!(target.status.as_str(), "stopped" | "reviewing")
+                && ingest::is_live_human_takeover(&target, batch.last_time);
+            let has_projects = target
+                .project_ids
+                .iter()
+                .any(|pid| all_projects.iter().any(|p| &p.id == pid));
+            let allow_requeue = !is_ack && !paused_by_live_chat && has_projects;
+            let changed =
+                append_and_steer_or_requeue(host, store, target_id, batch, allow_requeue)?;
+            return Ok(AppliedTriage {
+                changed,
+                outcome: if allow_requeue {
+                    "append"
+                } else {
+                    "append_silent"
+                },
+                target_todo_id: Some(target_id.to_string()),
+            });
         }
     }
 
     if decision.action == "ignore_closed" {
         let mut closed_id = None;
-        if let Some(closed) = recent_closed.first().filter(|t| t.status == "done") {
+        if let Some(closed) = recent_closed.iter().find(|t| t.status == "done") {
             let _ = append_batch_to_closed_todo(store, &closed.id, batch);
             closed_id = Some(closed.id.clone());
         }
@@ -1157,6 +1211,15 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
         });
     }
 
+    // 仅允许显式 create / ignore（或项目不兼容的 append 改建）进入建单逻辑；未知非法 action 直接跳过
+    if !reroute_append_to_create && !matches!(decision.action.as_str(), "create" | "ignore") {
+        return Ok(AppliedTriage {
+            changed: false,
+            outcome: "skip",
+            target_todo_id: None,
+        });
+    }
+
     if trigger == "followup" {
         return Ok(AppliedTriage {
             changed: false,
@@ -1171,11 +1234,17 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
         bound_projects
     };
     let mut valid_project_ids = resolve_project_refs(&decision.project_ids, alias_scope);
-    let local_hits = match_projects_by_alias(&reply_body, alias_scope);
-    if !local_hits.is_empty() {
-        let overlaps_local = valid_project_ids.iter().any(|pid| local_hits.contains(pid));
-        if valid_project_ids.is_empty() || !overlaps_local {
-            valid_project_ids = local_hits;
+    // 禁止全量项目关键词命中覆写 AI 已选定的有效项目（避免通用别名劫持绑定路由）；
+    // 仅当 AI 未给出任何有效项目时，才优先在绑定项目内、其次（开启兜底时）在全量项目内按别名补全。
+    if valid_project_ids.is_empty() {
+        let bound_hits = match_projects_by_alias(&reply_body, bound_projects);
+        if !bound_hits.is_empty() {
+            valid_project_ids = bound_hits;
+        } else if fallback_all {
+            let all_hits = match_projects_by_alias(&reply_body, all_projects);
+            if !all_hits.is_empty() {
+                valid_project_ids = all_hits;
+            }
         }
     }
     let explicit_unassigned = decision.routing_mode == "unassigned";
@@ -1270,12 +1339,51 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
         },
     };
 
-    let Some(inserted) = store.insert_todo_with_first_message(
-        &new_todo,
-        &first_msg.text,
-        first_msg.effective_reply_body(),
-        &first_msg.images,
-    )?
+    let initial_status = if decision.action == "ignore" {
+        "ignored"
+    } else if new_todo.project_ids.is_empty() {
+        "stopped"
+    } else {
+        "pending"
+    };
+    let preceding_slice: &[PrecedingMessage] = if decision.action == "ignore" {
+        &[]
+    } else {
+        preceding
+    };
+    let extra_messages: Vec<ExtraTaskMessage<'_>> = batch
+        .messages
+        .iter()
+        .skip(1)
+        .map(|m| {
+            let sender_name = if m.sender_name.is_empty() {
+                batch.sender_name.as_str()
+            } else {
+                m.sender_name.as_str()
+            };
+            ExtraTaskMessage {
+                msg_ref: &m.msg_ref,
+                sender_id: &m.sender_id,
+                sender_name,
+                is_mine: false,
+                content: &m.text,
+                reply_body: m.effective_reply_body(),
+                msg_time: m.created_at,
+                auto_merged: true,
+                images: &m.images,
+            }
+        })
+        .collect();
+
+    let Some(inserted) = store.create_todo_atomic(&CreateTodoAtomicParams {
+        todo: &new_todo,
+        initial_status,
+        first_msg_content: &first_msg.text,
+        first_msg_reply_body: first_msg.effective_reply_body(),
+        first_msg_images: &first_msg.images,
+        preceding: preceding_slice,
+        extra_messages: &extra_messages,
+    })?
     else {
         return Ok(AppliedTriage {
             changed: false,
@@ -1283,29 +1391,9 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
             target_todo_id: None,
         });
     };
-    if decision.action != "ignore" && !preceding.is_empty() {
-        store.backfill_preceding_messages(&inserted.id, preceding)?;
-    }
-    for m in batch.messages.iter().skip(1) {
-        let _ = store.append_closed_task_message_with_images(
-            &inserted.id,
-            &m.msg_ref,
-            &m.sender_id,
-            &batch.sender_name,
-            false,
-            &m.text,
-            m.effective_reply_body(),
-            m.created_at,
-            &m.images,
-        );
-    }
     let outcome = if decision.action == "ignore" {
-        store.ignore_todo(&inserted.id, Some(&decision.routing_reason))?;
         "ignore"
     } else {
-        if inserted.project_ids.is_empty() {
-            store.stop_todo(&inserted.id)?;
-        }
         "create"
     };
     Ok(AppliedTriage {

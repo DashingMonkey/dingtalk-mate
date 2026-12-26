@@ -1,15 +1,42 @@
 import type { Accent, TaskIntent, ThinkingMode, Todo, TodoStatus, Trigger } from '../shared/api';
 
-/** 与后端 model::is_loopback_base_url 同源：严格按 URL host 判定回环地址（localhost / 127.x / [::1]）。 */
+/** 与后端 model::is_loopback_base_url 同源：严格校验 http/https 协议并按 URL host 判定回环地址（localhost / 127.x / [::1]）。 */
 export function isLoopbackBaseUrl(raw?: string | null): boolean {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return false;
   try {
-    const host = new URL(trimmed).hostname.toLowerCase();
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
     const bare = host.replace(/^\[|\]$/g, '');
     if (bare === 'localhost' || bare === '::1') return true;
     const parts = bare.split('.');
     return parts.length === 4 && parts[0] === '127' && parts.every((p) => /^\d+$/.test(p) && Number(p) <= 255);
+  } catch {
+    return false;
+  }
+}
+
+/** 与后端 service::same_api_origin 同源：比较两个 API Base URL 是否属于同一来源（协议 + 主机 + 有效端口）。 */
+export function sameApiOrigin(a?: string | null, b?: string | null): boolean {
+  const sa = (a ?? '').trim();
+  const sb = (b ?? '').trim();
+  if (!sa || !sb) return false;
+  try {
+    const ua = new URL(sa);
+    const ub = new URL(sb);
+    if (
+      (ua.protocol !== 'http:' && ua.protocol !== 'https:') ||
+      (ub.protocol !== 'http:' && ub.protocol !== 'https:')
+    ) {
+      return false;
+    }
+    const defaultPort = (u: URL) => u.port || (u.protocol === 'https:' ? '443' : '80');
+    return (
+      ua.protocol === ub.protocol &&
+      ua.hostname.toLowerCase() === ub.hostname.toLowerCase() &&
+      defaultPort(ua) === defaultPort(ub)
+    );
   } catch {
     return false;
   }
@@ -275,5 +302,9 @@ export function isRunningStatus(status: TodoStatus): boolean {
 }
 
 export function presetById(id: string): ProviderPreset {
-  return PROVIDER_PRESETS.find((p) => p.id === id) ?? PROVIDER_PRESETS[0];
+  return (
+    PROVIDER_PRESETS.find((p) => p.id === id) ??
+    PROVIDER_PRESETS.find((p) => p.id === 'compatible') ??
+    PROVIDER_PRESETS[PROVIDER_PRESETS.length - 1]
+  );
 }

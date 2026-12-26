@@ -28,25 +28,25 @@ pub struct AppState {
     pub wakes: worker::WorkerWakes,
     pub tray_available: AtomicBool,
     pub tray_sync_running: AtomicBool,
+    pub quitting: AtomicBool,
     pub recent_export_dirs: Mutex<Vec<PathBuf>>,
     pub clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
 impl AppState {
-    pub fn record_export_dir(&self, dir: PathBuf) {
-        let Ok(canon) = dir.canonicalize() else {
-            return;
-        };
+    pub fn record_export_dir(&self, dir: PathBuf) -> Option<PathBuf> {
+        let canon = dir.canonicalize().ok()?;
         let mut guard = self
             .recent_export_dirs
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         guard.retain(|p| p != &canon);
-        guard.push(canon);
+        guard.push(canon.clone());
         if guard.len() > 16 {
             let excess = guard.len() - 16;
             guard.drain(0..excess);
         }
+        Some(canon)
     }
 
     pub fn set_clipboard_text(&self, text: String) -> Result<(), String> {
@@ -204,6 +204,28 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn initiate_graceful_quit(app: AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        app.exit(0);
+        return;
+    };
+    if state
+        .quitting
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    state.wakes.signal_shutdown();
+    let service = state.service.clone();
+    let app_clone = app.clone();
+    // 在后台阻塞线程等待在途轮询/快照释放并清理明文快照，再退出应用，既不阻塞 UI 线程也不残留明文库
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || service.shutdown()).await;
+        app_clone.exit(0);
+    });
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
     let sync_item = MenuItem::with_id(app, "tray_sync", "立即同步钉钉", true, None::<&str>)?;
@@ -241,7 +263,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "tray_quit" => {
-                app.exit(0);
+                initiate_graceful_quit(app.clone());
             }
             _ => {}
         })
@@ -292,6 +314,7 @@ pub fn run() {
                 wakes: wakes.clone(),
                 tray_available: AtomicBool::new(tray_ok),
                 tray_sync_running: AtomicBool::new(false),
+                quitting: AtomicBool::new(false),
                 recent_export_dirs: Mutex::new(Vec::new()),
                 clipboard: Mutex::new(None),
             });
@@ -337,6 +360,7 @@ pub fn run() {
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                state.wakes.signal_shutdown();
                 state.service.shutdown();
             }
         }

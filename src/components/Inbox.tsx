@@ -247,6 +247,7 @@ export function Inbox() {
       onKeyDown={(event) => {
         const target = event.target as HTMLElement | null;
         if (target?.closest?.('input, textarea, select')) return;
+        if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
         if (event.key === 'Escape') {
           if (ctxMenu) {
             setCtxMenu(null);
@@ -406,29 +407,19 @@ export function Inbox() {
                   }}
                   onContextMenu={(event) => {
                     event.preventDefault();
-                    // 右键未选中的项：收敛选择为该单条；右键已选中的项：保留多选
-                    if (!multiSelected.has(todo.id) || multiSelected.size === 0) {
-                      setMultiSelected(new Set([todo.id]));
-                      setAnchorId(todo.id);
+                    // 右键未选中的项：不写入幽灵 multiSelected，直接以该单条作为右键目标；右键已选中项则保留多选
+                    if (!multiSelected.has(todo.id) && multiSelected.size > 0) {
+                      setMultiSelected(new Set());
+                      setAnchorId(null);
                     }
                     setCtxMenu({ x: event.clientX, y: event.clientY, todoId: todo.id });
                   }}
                 >
                   {analyzing && (
-                    <>
-                      <span className="task-card-glow-aura" aria-hidden="true">
-                        <span className="task-card-glow-rotor" />
-                      </span>
-                      <span className="task-card-glow" aria-hidden="true">
-                        <span className="task-card-glow-rotor" />
-                        <span className="task-card-glow-inner">
-                          <span className="task-card-glow-bleed">
-                            <span className="task-card-glow-rotor" />
-                            <span className="task-card-glow-bleed-hole" />
-                          </span>
-                        </span>
-                      </span>
-                    </>
+                    <span className="task-card-glow" aria-hidden="true">
+                      <span className="task-card-glow-rotor" />
+                      <span className="task-card-glow-inner" />
+                    </span>
                   )}
 
                   <div className="task-card-top">

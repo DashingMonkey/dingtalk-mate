@@ -9,14 +9,18 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+use zeroize::Zeroizing;
 
 use crate::{
     audit,
     builtin::{self, DetectionOutcome, DetectionResult},
     chat::{
         ChatMessage, ChatSource, DEFAULT_DINGTALK_SOURCE_ID, Mentions, MsgRef, SourceHub,
-        cursor_meta_key, fingerprint_meta_key, self_names_meta_key, status_meta_key,
+        cursor_floor_meta_key, cursor_meta_key, fingerprint_meta_key, self_names_meta_key,
+        status_meta_key,
     },
     clock::{Clock, SystemClock},
     error::{CoreError, Result},
@@ -31,7 +35,7 @@ use crate::{
     },
     pipeline::{self, CANCEL_REASON_STOPPED, PipelineCtx, PipelineHost, SettledCache},
     secrets::{MODEL_API_KEY, SecretVault},
-    store::{AppStore, INBOX_DEFAULT_RETENTION_MS},
+    store::{AppStore, INBOX_DEFAULT_RETENTION_MS, SETTLED_DEFAULT_RETENTION_MS},
 };
 
 #[cfg(feature = "source-dingtalk")]
@@ -40,12 +44,78 @@ use crate::{
     sources::dingtalk::{DingTalkSource, ResolvedAccount},
 };
 
+/// 拒绝 Windows UNC 路径（含混合斜杠 `\/` 与 `/\`）、设备命名空间（`\\.\`、`\\?\UNC\`、`\\?\GLOBALROOT`、`\\?\Volume{`）及 NUL 字节，
+/// 防止触发外部 SMB / Net-NTLM 凭据泄露或绕过目录边界校验。
+pub fn reject_unc_or_device_path(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains('\0') {
+        return Err(CoreError::msg("路径包含非法空字符"));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\')
+    {
+        return Err(CoreError::msg(
+            "安全策略拒绝：不支持网络共享（UNC）或设备命名空间路径",
+        ));
+    }
+    let normalized = trimmed.replace('/', "\\").to_ascii_lowercase();
+    if normalized.starts_with(r"\\?\")
+        || normalized.starts_with(r"\\.\")
+        || normalized.contains(r"\unc\")
+        || normalized.starts_with(r"\??\")
+    {
+        return Err(CoreError::msg(
+            "安全策略拒绝：不支持网络共享（UNC）或设备命名空间路径",
+        ));
+    }
+    Ok(())
+}
+
+/// 严格校验模型 API Base URL：必须是合法 `http`/`https` URL，带有效主机名，不含凭据、查询参数或片段。
+fn validate_api_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::msg("请填写模型 API 地址"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| CoreError::msg("模型 API 地址格式无效，请填写完整的 http:// 或 https:// 地址"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::msg("API 地址需要以 http:// 或 https:// 开头"));
+    }
+    if parsed.host_str().is_none() {
+        return Err(CoreError::msg("模型 API 地址缺少有效主机名"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::msg("模型 API 地址不允许包含用户名或密码"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CoreError::msg("模型 API 地址不允许包含查询参数或锚点"));
+    }
+    Ok(crate::model::normalize_base_url(trimmed))
+}
+
+fn fail_closed_model_settings() -> ModelSettings {
+    ModelSettings {
+        preset_id: "compatible".into(),
+        base_url: String::new(),
+        model: String::new(),
+        thinking: "default".into(),
+        max_rounds: FIXED_MAX_ROUNDS,
+        timeout_secs: 120,
+    }
+}
+
 /// 比较两个 API Base URL 是否属于同一来源（协议 + 主机 + 有效端口一致，且禁止凭据跨越不同来源）。
 fn same_api_origin(saved_url: &str, target_url: &str) -> bool {
-    let Ok(saved) = reqwest::Url::parse(saved_url.trim()) else {
+    let Ok(saved) = url::Url::parse(saved_url.trim()) else {
         return false;
     };
-    let Ok(target) = reqwest::Url::parse(target_url.trim()) else {
+    let Ok(target) = url::Url::parse(target_url.trim()) else {
         return false;
     };
     if !matches!(saved.scheme(), "http" | "https") || !matches!(target.scheme(), "http" | "https") {
@@ -64,6 +134,8 @@ struct Inner {
     settings: Settings,
     source_statuses: HashMap<String, SourceStatus>,
     deferred_sources: HashSet<String>,
+    /// 存在未落盘图片待重试的数据源：`source_id -> (记录时快照指纹, 允许重试的最早时间戳)`
+    unready_image_retry: HashMap<String, (String, i64)>,
     settled: SettledCache,
 }
 
@@ -130,10 +202,15 @@ struct ActiveDetectionGuard<'a> {
 }
 
 impl<'a> ActiveDetectionGuard<'a> {
-    fn disarm_and_take_reason(&mut self) -> Option<String> {
-        self.disarmed = true;
+    /// 释放活跃槽位并取回取消原因，但保持守卫武装直到最终数据库落盘成功后再 `disarm()`，
+    /// 避免 SQLite 瞬时报错导致任务永久卡在 `detecting`。
+    fn take_cancel_reason(&self) -> Option<String> {
         self.service
             .clear_active_detection(&self.todo_id, &self.cancel)
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
     }
 }
 
@@ -155,7 +232,6 @@ impl Drop for ActiveDetectionGuard<'_> {
 }
 
 pub struct Service {
-    #[allow(dead_code)]
     data_dir: PathBuf,
     db_path: PathBuf,
     app_version: String,
@@ -166,7 +242,10 @@ pub struct Service {
     #[cfg(feature = "source-dingtalk")]
     default_dingtalk: Option<Arc<DingTalkSource>>,
     minimize_to_tray: AtomicBool,
+    shutting_down: Arc<AtomicBool>,
+    shutdown_done: AtomicBool,
     last_prune_ms: AtomicI64,
+    model_config_lock: Mutex<()>,
     poll_lock: Mutex<()>,
     detect_lock: Mutex<()>,
     active_detection: Mutex<Option<ActiveDetection>>,
@@ -226,10 +305,8 @@ impl Service {
             INBOX_DEFAULT_RETENTION_MS
         };
         let _ = store.prune_all_inbox_messages(init_now.saturating_sub(inbox_ttl));
-        let _ = store.conn().execute(
-            "UPDATE todos SET status = 'pending' WHERE status = 'detecting'",
-            [],
-        );
+        let _ = store.prune_settled_messages(init_now.saturating_sub(SETTLED_DEFAULT_RETENTION_MS));
+        let _ = store.reset_stale_detecting_todos();
 
         #[cfg(feature = "source-dingtalk")]
         let default_dingtalk = if register_default_sources {
@@ -282,7 +359,10 @@ impl Service {
             #[cfg(feature = "source-dingtalk")]
             default_dingtalk,
             minimize_to_tray,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_done: AtomicBool::new(false),
             last_prune_ms: AtomicI64::new(init_now),
+            model_config_lock: Mutex::new(()),
             poll_lock: Mutex::new(()),
             detect_lock: Mutex::new(()),
             active_detection: Mutex::new(None),
@@ -291,6 +371,7 @@ impl Service {
                 settings,
                 source_statuses,
                 deferred_sources: HashSet::new(),
+                unready_image_retry: HashMap::new(),
                 settled: SettledCache::default(),
             }),
         })
@@ -304,8 +385,21 @@ impl Service {
         &self.db_path
     }
 
-    /// 进程退出前主动取消运行中任务并清理所有数据源的临时明文快照等副产物。
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        self.shutting_down.clone()
+    }
+
+    /// 进程退出前广播停机信号、取消在跑任务并在有界超时内等待在途轮询/快照释放，随后清理全部临时明文快照。
+    /// 幂等：重复调用（如托盘退出与窗口退出事件并触发）仅执行一次。
     pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        if self.shutdown_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
         {
             let mut slot = self
                 .active_detection
@@ -323,7 +417,21 @@ impl Service {
                 steer.accepting = false;
             }
         }
-        let _poll = self.poll_lock.try_lock();
+        // 在有界超时（最多 5s）内等待在途 poll_source / build_snapshot 释放 poll_lock 并 Drop SnapshotGuard，
+        // 避免与在途快照落盘竞态或在 Windows 上因句柄占用导致明文快照残留。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _poll_guard = loop {
+            match self.poll_lock.try_lock() {
+                Ok(g) => break Some(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        };
         self.hub.cleanup_all();
     }
 
@@ -350,6 +458,8 @@ impl Service {
 
     // ------------------------------------------------------------------ bootstrap / settings
     pub fn bootstrap(&self) -> Result<Bootstrap> {
+        // 先在锁外探测凭据库（涉及磁盘/DPAPI），避免持有 Service::inner 互斥锁阻塞并发 RPC
+        let has_key = self.vault.has(MODEL_API_KEY);
         let mut inner = self.lock();
         let settings = inner.store.get_settings()?;
         inner.settings = settings.clone();
@@ -385,7 +495,7 @@ impl Service {
         };
         let cursor_ms = source.cursor_ms;
         let model_settings = inner.store.get_model_settings()?;
-        let model = ModelInfo::new(&model_settings, self.vault.has(MODEL_API_KEY));
+        let model = ModelInfo::new(&model_settings, has_key);
         Ok(Bootstrap {
             settings,
             projects,
@@ -410,6 +520,12 @@ impl Service {
     }
 
     pub fn save_settings(&self, mut settings: Settings) -> Result<Settings> {
+        reject_unc_or_device_path(&settings.dingtalk_dir)?;
+        for src in &settings.sources {
+            if src.id == DEFAULT_DINGTALK_SOURCE_ID {
+                reject_unc_or_device_path(&src.option_str("dir"))?;
+            }
+        }
         let mut inner = self.lock();
         let prev = inner.store.get_settings()?;
 
@@ -489,20 +605,71 @@ impl Service {
     }
 
     // ------------------------------------------------------------------ built-in read-only model
+    /// 在 `model_config_lock` 保护下原子读取 `(ModelSettings, api_key)` 快照（先锁 `model_config_lock`，
+    /// 再短持 `self.lock()` 读 SQLite，释放 `self.lock()` 后在锁内读 Vault），杜绝跨源切换期间的
+    /// `(旧 URL, 新 Key)` 或 `(新 URL, 旧 Key)` 撕裂读取。
+    fn snapshot_model_config_and_key(&self) -> Result<(ModelSettings, Zeroizing<String>)> {
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let model_settings = self.lock().store.get_model_settings()?;
+        // 本机 Ollama 等无需 API Key 的回环端点不因 Vault 损坏而被连带阻断
+        let api_key = if crate::model::is_loopback_base_url(&model_settings.base_url) {
+            self.vault
+                .get_zeroizing(MODEL_API_KEY)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Zeroizing::new(String::new()))
+        } else {
+            self.vault
+                .get_zeroizing(MODEL_API_KEY)?
+                .unwrap_or_else(|| Zeroizing::new(String::new()))
+        };
+        Ok((model_settings, api_key))
+    }
+
+    /// Fail-Closed 变体：供 `probe_model` / `fetch_remote_models` 使用；当存储配置 JSON 损坏时返回
+    /// 空 `base_url` 与空 Key，确保同源校验与 Vault 读在同一次 `model_config_lock` 临界区内完成。
+    fn snapshot_model_config_and_key_for_probe(&self) -> (ModelSettings, Zeroizing<String>) {
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let stored = self
+            .lock()
+            .store
+            .get_model_settings()
+            .unwrap_or_else(|_| fail_closed_model_settings());
+        let key = if stored.base_url.is_empty() {
+            Zeroizing::new(String::new())
+        } else {
+            self.vault
+                .get_zeroizing(MODEL_API_KEY)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Zeroizing::new(String::new()))
+        };
+        (stored, key)
+    }
+
     pub fn model_info(&self) -> ModelInfo {
-        let settings = self.lock().store.get_model_settings().unwrap_or_default();
-        ModelInfo::new(&settings, self.vault.has(MODEL_API_KEY))
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let settings = self
+            .lock()
+            .store
+            .get_model_settings()
+            .unwrap_or_else(|_| fail_closed_model_settings());
+        let has_key = !settings.base_url.is_empty() && self.vault.has(MODEL_API_KEY);
+        ModelInfo::new(&settings, has_key)
     }
 
     pub fn save_model_settings(&self, input: ModelSaveInput) -> Result<ModelInfo> {
-        let base_url = input.base_url.trim().to_string();
+        let base_url = validate_api_base_url(&input.base_url)?;
         let model = input.model.trim().to_string();
-        if base_url.is_empty() {
-            return Err(CoreError::msg("请填写模型 API 地址"));
-        }
-        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-            return Err(CoreError::msg("API 地址需要以 http:// 或 https:// 开头"));
-        }
         if model.is_empty() {
             return Err(CoreError::msg("请填写模型名"));
         }
@@ -515,21 +682,66 @@ impl Service {
             timeout_secs: input.timeout_secs.unwrap_or(120),
         }
         .sanitized();
-        let saved = self.lock().store.save_model_settings(&settings)?;
-        if input.clear_key {
+
+        // 使用独立 model_config_lock 串行化配置与凭据更新，严格校验跨源切换并杜绝 (新 URL, 旧 Key) 撕裂态
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = self
+            .lock()
+            .store
+            .get_model_settings()
+            .unwrap_or_else(|_| fail_closed_model_settings());
+        // 即使旧配置 JSON 损坏（fail_closed 的 base_url == ""），same_api_origin 也返回 false，
+        // 强制清空旧 API Key（Fail-Closed），杜绝未知旧源凭据发往新主机。
+        let origin_changed = !same_api_origin(&prev.base_url, &settings.base_url);
+        let new_key = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // 跨源切换且未提供新 Key 时，强制清除旧源 API Key，防止将 DeepSeek/OpenAI 等旧 Key 发给新主机或明文 Ollama
+        let must_clear_old_key = input.clear_key || (origin_changed && new_key.is_none());
+        let old_key_backup = if must_clear_old_key || new_key.is_some() {
+            self.vault.get_zeroizing(MODEL_API_KEY).ok().flatten()
+        } else {
+            None
+        };
+
+        if must_clear_old_key {
+            self.vault.delete(MODEL_API_KEY)?;
+        } else if origin_changed && new_key.is_some() {
+            // 跨源同时换新 Key：先删旧 Key 再落新 URL 再写新 Key，中途失败回滚旧状态，确保绝不会出现 (新 URL, 旧 Key)
             self.vault.delete(MODEL_API_KEY)?;
         }
-        if let Some(key) = input.api_key.as_deref() {
-            let key = key.trim();
-            if !key.is_empty() {
-                self.vault.set(MODEL_API_KEY, key)?;
+
+        let saved = match self.lock().store.save_model_settings(&settings) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref backup) = old_key_backup {
+                    let _ = self.vault.set(MODEL_API_KEY, backup.as_str());
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(key) = new_key {
+            if let Err(err) = self.vault.set(MODEL_API_KEY, key) {
+                let _ = self.lock().store.save_model_settings(&prev);
+                if let Some(ref backup) = old_key_backup {
+                    let _ = self.vault.set(MODEL_API_KEY, backup.as_str());
+                }
+                return Err(err);
             }
         }
-        Ok(ModelInfo::new(&saved, self.vault.has(MODEL_API_KEY)))
+        let has_key = self.vault.has(MODEL_API_KEY);
+        Ok(ModelInfo::new(&saved, has_key))
     }
 
     pub fn probe_model(&self, input: ModelProbeInput) -> ModelProbe {
-        let stored = self.lock().store.get_model_settings().unwrap_or_default();
+        let (stored, stored_key) = self.snapshot_model_config_and_key_for_probe();
         let saved_base_url = stored.base_url.clone();
         let input_url = input
             .base_url
@@ -540,7 +752,24 @@ impl Service {
             settings.preset_id = preset;
         }
         if let Some(url) = input_url.clone() {
-            settings.base_url = url;
+            match validate_api_base_url(&url) {
+                Ok(valid) => settings.base_url = valid,
+                Err(e) => {
+                    return ModelProbe {
+                        ok: false,
+                        message: e.to_string(),
+                        latency_ms: None,
+                    };
+                }
+            }
+        } else if !settings.base_url.is_empty() {
+            if let Err(e) = validate_api_base_url(&settings.base_url) {
+                return ModelProbe {
+                    ok: false,
+                    message: e.to_string(),
+                    latency_ms: None,
+                };
+            }
         }
         if let Some(model) = input
             .model
@@ -553,52 +782,43 @@ impl Service {
             settings.timeout_secs = timeout;
         }
         let settings = settings.sanitized();
-        let allow_stored_key =
-            input_url.is_none() || same_api_origin(&saved_base_url, &settings.base_url);
-        let key = match input
+        let allow_stored_key = !input.ignore_stored_key
+            && (input_url.is_none() || same_api_origin(&saved_base_url, &settings.base_url));
+        let key: Zeroizing<String> = match input
             .api_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(k) => k.to_string(),
-            None if allow_stored_key => self
-                .vault
-                .get(MODEL_API_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            None => String::new(),
+            Some(k) => Zeroizing::new(k.to_string()),
+            None if allow_stored_key => stored_key,
+            None => Zeroizing::new(String::new()),
         };
-        self.engine.probe(&settings, &key)
+        self.engine.probe(&settings, key.as_str())
     }
 
     pub fn fetch_remote_models(&self, input: ModelProbeInput) -> Result<Vec<RemoteModelInfo>> {
-        let stored = self.lock().store.get_model_settings().unwrap_or_default();
+        let (stored, stored_key) = self.snapshot_model_config_and_key_for_probe();
         let saved_base_url = stored.base_url.clone();
         let input_url = input
             .base_url
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let base_url = input_url.clone().unwrap_or_else(|| saved_base_url.clone());
-        let allow_stored_key =
-            input_url.is_none() || same_api_origin(&saved_base_url, &base_url);
-        let key = match input
+        let raw_base = input_url.clone().unwrap_or_else(|| saved_base_url.clone());
+        let base_url = validate_api_base_url(&raw_base)?;
+        let allow_stored_key = !input.ignore_stored_key
+            && (input_url.is_none() || same_api_origin(&saved_base_url, &base_url));
+        let key: Zeroizing<String> = match input
             .api_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(k) => k.to_string(),
-            None if allow_stored_key => self
-                .vault
-                .get(MODEL_API_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            None => String::new(),
+            Some(k) => Zeroizing::new(k.to_string()),
+            None if allow_stored_key => stored_key,
+            None => Zeroizing::new(String::new()),
         };
-        self.engine.fetch_models(&base_url, &key)
+        self.engine.fetch_models(&base_url, key.as_str())
     }
 
     pub fn reset_cursor(&self) -> Result<SourceStatus> {
@@ -614,6 +834,9 @@ impl Service {
             inner
                 .store
                 .set_meta(&cursor_meta_key(&pid), &now.to_string())?;
+            inner
+                .store
+                .set_meta(&cursor_floor_meta_key(&pid), &now.to_string())?;
             inner.deferred_sources.remove(&pid);
             inner.save_source_status(&pid, &pplat)?;
             return Ok(inner.status_for(&pid, &pplat).clone());
@@ -623,6 +846,9 @@ impl Service {
             inner
                 .store
                 .set_meta(&cursor_meta_key(sid), &now.to_string())?;
+            inner
+                .store
+                .set_meta(&cursor_floor_meta_key(sid), &now.to_string())?;
             inner.deferred_sources.remove(sid);
             inner.save_source_status(sid, src.platform())?;
         }
@@ -645,6 +871,9 @@ impl Service {
         inner
             .store
             .set_meta(&cursor_meta_key(source_id), &now.to_string())?;
+        inner
+            .store
+            .set_meta(&cursor_floor_meta_key(source_id), &now.to_string())?;
         inner.deferred_sources.remove(source_id);
         inner.save_source_status(source_id, &platform)?;
         Ok(inner.status_for(source_id, &platform).clone())
@@ -684,15 +913,18 @@ impl Service {
     }
 
     // ------------------------------------------------------------------ multi-source polling
-    /// 判断当前是否具备开始监听/分析的条件：至少有一个项目资产，且 AI 引擎可用。
-    fn listening_block_reason(&self, inner: &Inner) -> Option<String> {
+    /// 判断当前是否具备开始监听/分析的条件：至少有一个项目资产，且 AI 引擎可用（锁外已读完 `has_key`）。
+    fn listening_block_reason(&self, inner: &Inner, has_key: bool) -> Option<String> {
         let has_projects = inner
             .store
             .list_projects()
             .map(|list| !list.is_empty())
             .unwrap_or(false);
-        let model = inner.store.get_model_settings().unwrap_or_default();
-        let ai_ready = self.engine.is_ready(&model, self.vault.has(MODEL_API_KEY));
+        let model = inner
+            .store
+            .get_model_settings()
+            .unwrap_or_else(|_| fail_closed_model_settings());
+        let ai_ready = self.engine.is_ready(&model, has_key);
         let label = self.primary_platform_label();
         match (has_projects, ai_ready) {
             (true, true) => None,
@@ -709,6 +941,9 @@ impl Service {
     }
 
     pub fn poll_source(&self, force: bool) -> Result<bool> {
+        if self.is_shutting_down() {
+            return Ok(false);
+        }
         let _poll_guard = match self.poll_lock.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
@@ -721,10 +956,13 @@ impl Service {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
             }
         };
+        if self.is_shutting_down() {
+            return Ok(false);
+        }
 
         let sources = self.hub.all();
 
-        // 定期清理过期审计日志与推送源临时消息缓存（即使当前处于暂停监听状态也要按时执行）
+        // 定期清理过期审计日志、已结算去重记录与推送源临时消息缓存（即使处于暂停监听状态也按时执行）
         {
             const PRUNE_INTERVAL_MS: i64 = 60 * 60 * 1000;
             let now_prune = self.clock.now_ms();
@@ -747,14 +985,19 @@ impl Service {
                 let _ = inner
                     .store
                     .prune_all_inbox_messages(now_prune.saturating_sub(inbox_ttl));
+                let _ = inner
+                    .store
+                    .prune_settled_messages(now_prune.saturating_sub(SETTLED_DEFAULT_RETENTION_MS));
                 self.last_prune_ms.store(now_prune, Ordering::Relaxed);
             }
         }
 
+        // 先在锁外检查 Vault，避免持锁进行磁盘/DPAPI I/O
+        let has_key = self.vault.has(MODEL_API_KEY);
         // 未添加项目或未配置 AI 引擎时：不读取任何数据源、不建任务、不推进游标
         let resumed_sources: HashSet<String> = {
             let mut inner = self.lock();
-            if let Some(reason) = self.listening_block_reason(&inner) {
+            if let Some(reason) = self.listening_block_reason(&inner, has_key) {
                 let mut any_changed = false;
                 if sources.is_empty() {
                     let (pid, pplat) = self.primary_source_identity();
@@ -803,20 +1046,22 @@ impl Service {
             return Ok(false);
         }
 
-        let (settings, model_settings) = {
+        let settings = {
             let mut inner = self.lock();
             let settings = inner.store.get_settings()?;
             inner.settings = settings.clone();
-            let model_settings = inner.store.get_model_settings()?;
-            (settings, model_settings)
+            settings
         };
-        let api_key = self.vault.get(MODEL_API_KEY)?.unwrap_or_default();
+        let (model_settings, api_key) = self.snapshot_model_config_and_key()?;
 
         let mut any_changed = false;
         let mut succeeded_count = 0usize;
         let mut first_err: Option<CoreError> = None;
 
         for src in sources {
+            if self.is_shutting_down() {
+                break;
+            }
             let explicitly_disabled = settings
                 .sources
                 .iter()
@@ -830,7 +1075,7 @@ impl Service {
                 src.as_ref(),
                 &settings,
                 &model_settings,
-                &api_key,
+                api_key.as_str(),
                 force,
                 resumed,
             ) {
@@ -899,6 +1144,13 @@ impl Service {
             let mut inner = self.lock();
             let stored_fp = inner.store.get_meta(&fp_key)?;
             let has_deferred = inner.deferred_sources.contains(source_id);
+            let now_check = self.clock.now_ms();
+            let unready_throttled = inner.unready_image_retry.get(source_id).is_some_and(
+                |(recorded_fp, retry_after)| {
+                    fingerprint_opt.as_deref() == Some(recorded_fp.as_str())
+                        && now_check < *retry_after
+                },
+            );
             let st = inner.status_for(source_id, platform);
             st.configured = meta.configured;
             st.dir = meta.dir;
@@ -910,7 +1162,7 @@ impl Service {
                 && st.ok
                 && !has_deferred
                 && fingerprint_opt.is_some()
-                && stored_fp.as_deref() == fingerprint_opt.as_deref()
+                && (stored_fp.as_deref() == fingerprint_opt.as_deref() || unready_throttled)
             {
                 return Ok(false);
             }
@@ -948,12 +1200,14 @@ impl Service {
             self_names: &me.names,
             allowed_image_roots: &allowed_image_roots,
             force,
+            cancel: Some(self.shutting_down.as_ref()),
         };
         let outcome = pipeline::run_source_poll(self, &ctx)?;
         drop(session);
 
         // 阶段 3：短持锁更新该数据源的会话列表、指纹与同步状态
         {
+            let now_ms = self.clock.now_ms();
             let mut inner = self.lock();
             if outcome.has_deferred {
                 inner.deferred_sources.insert(source_id.to_string());
@@ -963,14 +1217,27 @@ impl Service {
             inner
                 .store
                 .replace_conversations_for_source(source_id, &conversations)?;
-            if !outcome.truncated_batch && !outcome.has_deferred {
+            let can_persist_fp = !outcome.truncated_batch
+                && !outcome.has_deferred
+                && !outcome.has_unready_images;
+            if can_persist_fp {
+                inner.unready_image_retry.remove(source_id);
                 if let Some(ref fp) = fingerprint_opt {
                     inner.store.set_meta(&fp_key, fp)?;
                 }
+            } else if outcome.has_unready_images {
+                if let Some(ref fp) = fingerprint_opt {
+                    inner.unready_image_retry.insert(
+                        source_id.to_string(),
+                        (
+                            fp.clone(),
+                            now_ms.saturating_add(pipeline::IMAGE_UPGRADE_MIN_INTERVAL_MS),
+                        ),
+                    );
+                }
             }
-            let now_ms = self.clock.now_ms();
             let st = inner.status_for(source_id, platform);
-            if !outcome.truncated_batch && !outcome.has_deferred {
+            if can_persist_fp {
                 st.fingerprint = fingerprint_opt;
             }
             st.last_sync_at = Some(now_ms);
@@ -995,12 +1262,54 @@ impl Service {
         self.lock().store.list_projects()
     }
 
+    fn validate_project_path(&self, raw: &str) -> Result<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::msg("请填写项目本地目录"));
+        }
+        reject_unc_or_device_path(trimmed)?;
+        let candidate = Path::new(trimmed);
+        // 拒绝系统根目录（如 `/` 或 `C:\`），防止挂载全盘绕过目录边界
+        if candidate.parent().is_none()
+            || matches!(trimmed, "/" | "\\" | "." | "..")
+            || (trimmed.len() <= 3
+                && trimmed.as_bytes().get(1) == Some(&b':')
+                && trimmed
+                    .as_bytes()
+                    .get(2)
+                    .is_none_or(|b| matches!(b, b'/' | b'\\')))
+        {
+            return Err(CoreError::msg(
+                "安全策略拒绝：不能将磁盘根目录作为项目目录",
+            ));
+        }
+        let canon_data = fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        let resolved = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        if resolved.parent().is_none() {
+            return Err(CoreError::msg(
+                "安全策略拒绝：不能将磁盘根目录作为项目目录",
+            ));
+        }
+        if resolved.starts_with(&canon_data) || canon_data.starts_with(&resolved) {
+            return Err(CoreError::msg(
+                "安全策略拒绝：项目目录不能与应用数据目录重叠（防止 AI 读取凭据或明文快照）",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn save_project(&self, input: ProjectInput) -> Result<Project> {
+        // 先在锁外完成路径安全校验与 canonicalize，绝不持锁阻塞 I/O
+        self.validate_project_path(&input.path)?;
         self.lock().store.save_project(&input)
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
-        self.lock().store.delete_project(id)
+        let to_cancel = self.lock().store.delete_project_and_revoke_todos(id)?;
+        for todo_id in to_cancel {
+            self.signal_cancel(&todo_id);
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ bindings (M:N)
@@ -1157,6 +1466,21 @@ impl Service {
         self.lock().store.mark_copied(id)
     }
 
+    fn resolve_allowed_image_roots(&self, source_id: &str) -> Vec<PathBuf> {
+        let roots = self.hub.allowed_image_roots(source_id);
+        #[cfg(feature = "source-dingtalk")]
+        if roots.is_empty() {
+            if let Some(ref dt) = self.default_dingtalk {
+                if dt.id() == source_id {
+                    if let Ok(resolved) = dt.resolve_account() {
+                        return crate::sources::dingtalk::canonical_image_roots_for(&resolved.dir);
+                    }
+                }
+            }
+        }
+        roots
+    }
+
     /// 安全读取指定任务时间线里的本地图片（Fail-Closed：校验图片归属该任务 + 数据源目录白名单 + 魔数嗅探）。
     pub fn read_todo_image(&self, todo_id: &str, path: &str) -> Result<TodoImageData> {
         let requested = path.trim();
@@ -1178,18 +1502,7 @@ impl Service {
         if !belongs_to_todo {
             return Err(CoreError::msg("该图片不属于当前任务"));
         }
-        let mut allowed_roots = self.hub.allowed_image_roots(&todo.source);
-        #[cfg(feature = "source-dingtalk")]
-        if allowed_roots.is_empty() {
-            if let Some(ref dt) = self.default_dingtalk {
-                if dt.id() == todo.source {
-                    if let Ok(resolved) = dt.resolve_account() {
-                        allowed_roots =
-                            crate::sources::dingtalk::canonical_image_roots_for(&resolved.dir);
-                    }
-                }
-            }
-        }
+        let allowed_roots = self.resolve_allowed_image_roots(&todo.source);
         let (data_url, mime, bytes) =
             media::read_local_image_data_url(requested, &allowed_roots).map_err(CoreError::msg)?;
         Ok(TodoImageData {
@@ -1268,29 +1581,33 @@ impl Service {
     where
         F: FnMut(),
     {
+        if self.is_shutting_down() {
+            return Ok(false);
+        }
         let _detect_guard = self
             .detect_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_shutting_down() {
+            return Ok(false);
+        }
+        let has_key = self.vault.has(MODEL_API_KEY);
         let (
             todo,
             status_version,
             settings,
-            model_settings,
             target_projects,
             all_projects,
             platform_label,
-            allowed_image_roots,
             cancel,
             rounds_completed,
             steer_state,
         ) = {
             let inner = self.lock();
-            if self.listening_block_reason(&inner).is_some() {
+            if self.listening_block_reason(&inner, has_key).is_some() {
                 return Ok(false);
             }
             let settings = inner.store.get_settings()?;
-            let model_settings = inner.store.get_model_settings()?;
             let all_projects = inner.store.list_projects()?;
             let Some(todo) = inner.store.take_next_pending()? else {
                 return Ok(false);
@@ -1306,8 +1623,12 @@ impl Service {
                     matched.push(p.clone());
                 }
             }
+            // 安全防线（H4）：项目已被删除或未授权时，绝不回退挂载 todo.project_path 历史目录给 AI 读取
+            if matched.is_empty() {
+                let _ = inner.store.stop_detection_if_active(&todo.id, status_version);
+                return Ok(true);
+            }
             let platform_label = self.hub.platform_label(&todo.source);
-            let allowed_image_roots = self.hub.allowed_image_roots(&todo.source);
             let cancel = Arc::new(AtomicBool::new(false));
             let rounds_completed = Arc::new(AtomicU32::new(0));
             let steer_state = Arc::new(Mutex::new(builtin::SteerState::default()));
@@ -1328,11 +1649,9 @@ impl Service {
                 todo,
                 status_version,
                 settings,
-                model_settings,
                 matched,
                 all_projects,
                 platform_label,
-                allowed_image_roots,
                 cancel,
                 rounds_completed,
                 steer_state,
@@ -1347,19 +1666,26 @@ impl Service {
             disarmed: false,
         };
 
+        // 锁外解析图片白名单目录（含自动发现模式下钉钉账号兜底），避免启动初期或改配置后静默丢弃截图
+        let allowed_image_roots = self.resolve_allowed_image_roots(&todo.source);
+
         on_progress();
 
         let started = std::time::Instant::now();
-        let outcome = match self.vault.get(MODEL_API_KEY) {
+        // 在 `model_config_lock` 临界区内原子读取 `(model_settings, api_key)` 快照，杜绝与并发跨源切换产生撕裂态
+        let (model_settings, api_key_res) = match self.snapshot_model_config_and_key() {
+            Ok((ms, key)) => (ms, Ok(key)),
+            Err(err) => (fail_closed_model_settings(), Err(err)),
+        };
+        let outcome = match api_key_res {
             Ok(api_key) => {
-                let api_key = api_key.unwrap_or_default();
                 let inv_ctx = InvestigateContext {
                     platform_label: &platform_label,
                     todo: &todo,
                     projects: &target_projects,
                     all_projects: &all_projects,
                     allow_expand: settings.fallback_all_projects,
-                    allowed_image_roots: Some(&allowed_image_roots),
+                    allowed_image_roots: &allowed_image_roots,
                 };
                 let mut usage_cb = |round_usage: &TokenUsage| {
                     let updated = {
@@ -1390,7 +1716,7 @@ impl Service {
                     on_round_usage: &mut usage_cb,
                 };
                 self.engine
-                    .investigate(&model_settings, &api_key, &inv_ctx, &mut inv_hooks)
+                    .investigate(&model_settings, api_key.as_str(), &inv_ctx, &mut inv_hooks)
             }
             Err(err) => DetectionOutcome {
                 result: Err(err),
@@ -1403,7 +1729,7 @@ impl Service {
             },
         };
         let duration_ms = started.elapsed().as_millis() as i64;
-        let cancel_reason = active_guard.disarm_and_take_reason();
+        let cancel_reason = active_guard.take_cancel_reason();
         let inner = self.lock();
         let audit_enabled = settings.audit_enabled;
         let project_ids: Vec<String> = target_projects.iter().map(|p| p.id.clone()).collect();
@@ -1417,7 +1743,29 @@ impl Service {
                 expanded,
                 accessed_files,
             }) => {
+                // 先原子落库并校验是否被并发操作取代，再记录真实状态的审计快照，最后解除守卫
+                let applied = inner.store.finish_detection_if_active(
+                    &todo.id,
+                    status_version,
+                    &report_md,
+                    &reply_draft,
+                    sql_snippet.as_deref(),
+                    &tool_trace,
+                    duration_ms,
+                )?;
+                active_guard.disarm();
                 if audit_enabled {
+                    let (run_status, run_err) = if applied {
+                        ("ok".to_string(), None)
+                    } else {
+                        (
+                            "cancelled".to_string(),
+                            Some(
+                                cancel_reason
+                                    .unwrap_or_else(|| "结果已被并发状态变更取代".to_string()),
+                            ),
+                        )
+                    };
                     let _ = inner.store.insert_detection_run(&DetectionRunEntry {
                         id: String::new(),
                         todo_id: todo.id.clone(),
@@ -1430,7 +1778,7 @@ impl Service {
                         expanded,
                         rounds: outcome.rounds as i64,
                         finish_reason: outcome.finish_reason,
-                        status: "ok".into(),
+                        status: run_status,
                         duration_ms,
                         usage: outcome.usage,
                         tool_trace: tool_trace.clone(),
@@ -1438,19 +1786,10 @@ impl Service {
                         report_md: Some(report_md.clone()),
                         ai_reply_draft: Some(reply_draft.clone()),
                         sql_snippet: sql_snippet.clone(),
-                        error: None,
+                        error: run_err,
                         created_at: self.clock.now_ms(),
                     });
                 }
-                let applied = inner.store.finish_detection_if_active(
-                    &todo.id,
-                    status_version,
-                    &report_md,
-                    &reply_draft,
-                    sql_snippet.as_deref(),
-                    &tool_trace,
-                    duration_ms,
-                )?;
                 if applied && expanded {
                     apply_escalation_update(
                         &inner.store,
@@ -1462,6 +1801,10 @@ impl Service {
                 }
             }
             Err(err) if err.is_cancelled() => {
+                let _ = inner
+                    .store
+                    .stop_detection_if_active(&todo.id, status_version);
+                active_guard.disarm();
                 if audit_enabled {
                     let _ = inner.store.insert_detection_run(&DetectionRunEntry {
                         id: String::new(),
@@ -1489,12 +1832,13 @@ impl Service {
                         created_at: self.clock.now_ms(),
                     });
                 }
-                let _ = inner
-                    .store
-                    .stop_detection_if_active(&todo.id, status_version);
             }
             Err(err) => {
                 let err_msg = err.to_string();
+                inner
+                    .store
+                    .fail_detection_if_active(&todo.id, status_version, &err_msg)?;
+                active_guard.disarm();
                 if audit_enabled {
                     let _ = inner.store.insert_detection_run(&DetectionRunEntry {
                         id: String::new(),
@@ -1520,9 +1864,6 @@ impl Service {
                         created_at: self.clock.now_ms(),
                     });
                 }
-                inner
-                    .store
-                    .fail_detection_if_active(&todo.id, status_version, &err_msg)?;
             }
         }
         Ok(true)
@@ -1610,9 +1951,22 @@ impl Service {
 
         let mut out: Vec<AuditConversationSummary> = Vec::new();
         let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+        let mut excluded_bot_keys: HashSet<(String, String)> = HashSet::new();
 
         for src in self.hub.all() {
             if let Ok(session) = src.open_for_audit() {
+                if !include_bots {
+                    // 记录被排除的机器人会话，防止下方回补循环重新把机器人会话带回列表
+                    if let Ok(all_active) = session.active_conversations_since(since_ms, true) {
+                        for item in all_active {
+                            if let Ok(Some(conv)) = session.conversation(&item.conv_id) {
+                                if conv.is_bot {
+                                    excluded_bot_keys.insert((item.source, item.conv_id));
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Ok(active) = session.active_conversations_since(since_ms, include_bots) {
                     drop(session);
                     for item in active {
@@ -1647,14 +2001,14 @@ impl Service {
             }
         }
 
-        // 兜底补充：若某些会话在应用库里有任务或分诊流水但未能从活动会话扫到，也一并展示
+        // 兜底补充：若某些会话在应用库里有任务或分诊流水但未能从活动会话扫到，也一并展示（排除已屏蔽的机器人会话）
         let conv_by_key: HashMap<(&str, &str), &ConversationInfo> = cached_convs
             .iter()
             .map(|c| ((c.source.as_str(), c.cid.as_str()), c))
             .collect();
         let mut extra_keys: HashSet<(String, String)> = HashSet::new();
         for key in todo_counts.keys().chain(triage_counts.keys()) {
-            if !seen_keys.contains(key) {
+            if !seen_keys.contains(key) && !excluded_bot_keys.contains(key) {
                 extra_keys.insert(key.clone());
             }
         }
@@ -1738,6 +2092,12 @@ impl Service {
         }
         if explicit_targets.is_empty() && cids.is_empty() {
             return Err(CoreError::msg("请至少选择一个要导出的会话"));
+        }
+        const MAX_EXPORT_CONVS: usize = 100;
+        if explicit_targets.len() > MAX_EXPORT_CONVS || cids.len() > MAX_EXPORT_CONVS {
+            return Err(CoreError::msg(format!(
+                "单次最多导出 {MAX_EXPORT_CONVS} 个会话，请减少勾选数量或分批导出"
+            )));
         }
         let days = input.days.clamp(1, 30);
         let until_ms = self.clock.now_ms();
@@ -2079,23 +2439,29 @@ impl Service {
             .min()
             .unwrap_or(todo.msg_time)
             .min(todo.msg_time);
-        let last_run_ts = runs.iter().map(|r| r.created_at).max().unwrap_or(0);
-        let last_ts = todo
+        let last_msg_ts = todo
             .messages
             .iter()
             .map(|m| m.msg_time)
             .max()
             .unwrap_or(todo.msg_time)
-            .max(todo.msg_time)
-            .max(todo.completed_at.unwrap_or(0))
-            .max(todo.copied_at.unwrap_or(0))
-            .max(last_run_ts);
-
+            .max(todo.msg_time);
         const BEFORE_MS: i64 = 30 * 60 * 1000;
         const AFTER_MS: i64 = 2 * 60 * 60 * 1000;
+        // 单任务导出时间窗封顶：最多向消息活动结束之后延伸 24 小时，
+        // 避免数月前的旧任务今日复制/完成时把整个群数个月聊天记录全量导出导致隐私越界与 OOM。
+        const MAX_POST_ACTIVITY_SPAN_MS: i64 = 24 * 60 * 60 * 1000;
+        const MAX_SINGLE_TODO_HISTORY_MESSAGES: usize = 2_000;
+        let max_allowed_last_ts = last_msg_ts.saturating_add(MAX_POST_ACTIVITY_SPAN_MS);
+        let last_run_ts = runs.iter().map(|r| r.created_at).max().unwrap_or(0);
+        let last_ts = last_msg_ts
+            .max(todo.completed_at.unwrap_or(0).min(max_allowed_last_ts))
+            .max(todo.copied_at.unwrap_or(0).min(max_allowed_last_ts))
+            .max(last_run_ts.min(max_allowed_last_ts));
+
         let now = self.clock.now_ms();
         let since_ms = first_ts.saturating_sub(BEFORE_MS);
-        let until_ms = last_ts.saturating_add(AFTER_MS).min(now);
+        let until_ms = last_ts.saturating_add(AFTER_MS).min(now).max(since_ms);
         let query_until_ms = until_ms.saturating_add(5 * 60 * 1000);
 
         let triage_logs = {
@@ -2152,7 +2518,12 @@ impl Service {
                     participant_ids.insert(conv.peer_id);
                 }
             }
-            if let Ok(rows) = session.history(&todo.cid, since_ms, query_until_ms, 0) {
+            if let Ok(rows) = session.history(
+                &todo.cid,
+                since_ms,
+                query_until_ms,
+                MAX_SINGLE_TODO_HISTORY_MESSAGES,
+            ) {
                 snapshot_available = true;
                 for m in &rows {
                     participant_ids.insert(m.sender_id.clone());

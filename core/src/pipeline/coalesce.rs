@@ -53,8 +53,13 @@ pub fn build_poll_events<H: PipelineHost>(
                     && !message.sender_is_bot
                     && (!message.text.trim().is_empty() || !message.images.is_empty())
                 {
-                    if let Some(task_id) = store.todo_id_by_msg_ref(&message.msg_ref)? {
-                        if !store.has_self_message_before(&task_id, message.created_at)? {
+                    if let Some((task_id, status)) =
+                        store.todo_id_and_status_by_msg_ref(&message.msg_ref)?
+                    {
+                        if !matches!(status.as_str(), "ignored" | "voided")
+                            && !settled.is_backfill_checked(&task_id)
+                            && !store.has_self_message_before(&task_id, message.created_at)?
+                        {
                             backfill_candidates.push((task_id, msg_idx));
                         }
                     }
@@ -62,7 +67,8 @@ pub fn build_poll_events<H: PipelineHost>(
                 max_settled_ms = max_settled_ms.max(message.created_at);
                 continue;
             }
-            if settled.contains(&message.msg_ref) {
+            if settled.contains(&message.msg_ref) || store.is_settled_message(&message.msg_ref)? {
+                settled.mark(message.msg_ref.clone());
                 max_settled_ms = max_settled_ms.max(message.created_at);
                 continue;
             }
@@ -76,6 +82,7 @@ pub fn build_poll_events<H: PipelineHost>(
                 || (message.text.trim().is_empty() && message.images.is_empty())
             {
                 settled.mark(message.msg_ref.clone());
+                store.mark_settled_message(&message.msg_ref)?;
                 max_settled_ms = max_settled_ms.max(message.created_at);
                 continue;
             }
@@ -83,15 +90,33 @@ pub fn build_poll_events<H: PipelineHost>(
             let can_coalesce = open_batches.get(&batch_key).copied().and_then(|idx| {
                 if let PollEvent::Batch(b) = &events[idx] {
                     let same_quote = b.quote_msg_id.as_deref() == message.quote_msg_id();
-                    let same_bucket =
-                        b.messages.last().map(|m| m.merge_bucket) == Some(message.merge_bucket);
+                    let last_msg = b.messages.last();
+                    let same_bucket = last_msg.map(|m| m.merge_bucket) == Some(message.merge_bucket);
+                    // 1200 等无 quote_msg_id 的引用消息仅在引用原文相同时才允许合并，避免串台
+                    let same_quote_text =
+                        if message.merge_bucket != 0 && message.quote_msg_id().is_none() {
+                            let prev_qt = last_msg
+                                .and_then(|m| m.quote.as_ref())
+                                .map(|q| q.text.trim());
+                            let cur_qt = message.quote.as_ref().map(|q| q.text.trim());
+                            prev_qt == cur_qt
+                        } else {
+                            true
+                        };
                     let same_other_mention = b.mentions_others == message.mentions.others;
+                    let non_negative_delta =
+                        message.created_at >= b.last_time && message.created_at >= b.first_time;
+                    let under_caps = b.messages.len() < ingest::MAX_BATCH_MESSAGES
+                        && b.combined_text.chars().count() + message.text.chars().count()
+                            <= ingest::MAX_BATCH_CHARS;
                     if same_quote
+                        && same_quote_text
                         && same_bucket
                         && same_other_mention
-                        && message.created_at.saturating_sub(b.last_time) <= ingest::COALESCE_GAP_MS
-                        && message.created_at.saturating_sub(b.first_time)
-                            <= ingest::COALESCE_MAX_WAIT_MS
+                        && non_negative_delta
+                        && under_caps
+                        && message.created_at - b.last_time <= ingest::COALESCE_GAP_MS
+                        && message.created_at - b.first_time <= ingest::COALESCE_MAX_WAIT_MS
                     {
                         return Some(idx);
                     }
@@ -126,7 +151,12 @@ pub fn build_poll_events<H: PipelineHost>(
             .into_iter()
             .map(|(r, _, new)| (r, new))
             .collect();
-        host.with_store(|store| store.sync_message_images_batch(&updates, &sizes, true))?
+        let sync_res =
+            host.with_store(|store| store.sync_message_images_batch(&updates, &sizes, true))?;
+        for todo_id in sync_res.requeued_detecting_todo_ids {
+            host.signal_cancel_with_reason(&todo_id, "消息截图已补齐，正在结合图片重新分析".into());
+        }
+        sync_res.changed
     };
 
     Ok(CoalescedEvents {

@@ -27,11 +27,39 @@ const ICONS: Record<ToastTone, typeof Info> = {
 function ToastItem({ toast, exiting, dismiss }: { toast: Toast; exiting: boolean; dismiss: (id: string) => void }) {
   const [paused, setPaused] = useState(false);
   const action = toast.action;
+  const remainingRef = useRef(toast.ttl);
+  const startedAtRef = useRef(0);
+
+  // 同内容合并刷新 createdAt 或 ttl 变更时重置剩余倒计时，与进度条 key={toast.createdAt} 保持一致
+  useEffect(() => {
+    remainingRef.current = toast.ttl;
+    startedAtRef.current = 0;
+  }, [toast.createdAt, toast.ttl]);
 
   useEffect(() => {
-    if (!toast.ttl || paused || exiting) return;
-    const timer = window.setTimeout(() => dismiss(toast.id), toast.ttl);
-    return () => window.clearTimeout(timer);
+    if (!toast.ttl || exiting) return;
+    if (paused) {
+      if (startedAtRef.current > 0) {
+        const elapsed = Date.now() - startedAtRef.current;
+        remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+        startedAtRef.current = 0;
+      }
+      return;
+    }
+    const waitMs = Math.max(50, remainingRef.current);
+    startedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      remainingRef.current = 0;
+      dismiss(toast.id);
+    }, waitMs);
+    return () => {
+      window.clearTimeout(timer);
+      if (startedAtRef.current > 0) {
+        const elapsed = Date.now() - startedAtRef.current;
+        remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+        startedAtRef.current = 0;
+      }
+    };
   }, [toast.id, toast.ttl, toast.createdAt, paused, exiting, dismiss]);
 
   const Icon = ICONS[toast.tone];

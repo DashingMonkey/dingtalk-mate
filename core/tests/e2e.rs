@@ -732,8 +732,24 @@ fn service_saves_model_settings_and_keeps_key_out_of_settings() {
     assert_eq!(saved.max_rounds, 24);
     assert_eq!(saved.timeout_secs, 15);
 
-    // 不传 apiKey 时保留已有 Key
-    let saved2 = service
+    // 同源修改（DeepSeek 改模型/路径）且不传 apiKey 时保留已有 Key
+    let saved_same_origin = service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("deepseek".into()),
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-v4-pro".into(),
+            thinking: Some("high".into()),
+            timeout_secs: Some(90),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(saved_same_origin.has_key);
+    assert_eq!(saved_same_origin.preset_id, "deepseek");
+    assert_eq!(saved_same_origin.model, "deepseek-v4-pro");
+
+    // C5 跨源切换（DeepSeek -> 智谱 GLM）且未传新 apiKey：必须强制清除旧 Key，绝不跨源外泄
+    let saved_cross_origin = service
         .save_model_settings(ModelSaveInput {
             preset_id: Some("glm".into()),
             base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
@@ -744,9 +760,26 @@ fn service_saves_model_settings_and_keeps_key_out_of_settings() {
             clear_key: false,
         })
         .unwrap();
+    assert!(
+        !saved_cross_origin.has_key,
+        "跨源切换模型服务商且未提供新 Key 时必须清空旧 Key，防止旧凭据外泄给新主机"
+    );
+    assert_eq!(saved_cross_origin.preset_id, "glm");
+    assert_eq!(saved_cross_origin.model, "glm-5.3-flash");
+
+    // 显式写入新厂商 Key 后生效
+    let saved2 = service
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("glm".into()),
+            base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+            model: "glm-5.3-flash".into(),
+            thinking: Some("disabled".into()),
+            timeout_secs: Some(90),
+            api_key: Some("glm-secret-456".into()),
+            clear_key: false,
+        })
+        .unwrap();
     assert!(saved2.has_key);
-    assert_eq!(saved2.preset_id, "glm");
-    assert_eq!(saved2.model, "glm-5.3-flash");
 
     // 设置表里不应出现 Key 明文
     let conn = Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
@@ -758,6 +791,7 @@ fn service_saves_model_settings_and_keeps_key_out_of_settings() {
         )
         .unwrap();
     assert!(!raw.contains("sk-secret-123"));
+    assert!(!raw.contains("glm-secret-456"));
     assert!(raw.contains("glm-5.3-flash"));
     drop(conn);
 
@@ -2830,4 +2864,98 @@ fn ai_supervisor_handles_silent_append_steer_and_human_resolved_stop() {
     assert!(exported.markdown.contains("stop_resolved="));
     assert!(exported.markdown.contains("静默记入对话流（不动查询）"));
     assert!(exported.markdown.contains("判定已解决并停止后台查询"));
+}
+
+#[test]
+fn snapshot_decrypts_encrypted_wal_frames_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    let account_dir = root.path().join("wal_acc_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(format!("{{\"salt\":\"{SALT}\"}}")),
+    )
+    .unwrap();
+
+    let plain_path = root.path().join("plain_wal.db");
+    let t0 = now_ms() - 60_000;
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA page_size = 4096;
+            PRAGMA journal_mode = WAL;
+            PRAGMA wal_autocheckpoint = 0;
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        // 先 checkpoint 基表结构到主库，再禁用 autocheckpoint 写入只存在于 WAL 的消息
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (1000, 'me', '我自己', 0), (2000, 'zs', '张三', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('g_wal', 0, 'WAL验证群', 3, 0, ?1, 0, 0, 1000, 0, '', 1)",
+            params![t0 + 5_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (501, 'g_wal', 2000, ?1, 1, '{\"text\":\"仅存在于WAL帧中的核心消息\"}', 0, '{}', '[]', 0)",
+            params![t0 + 5_000],
+        )
+        .unwrap();
+
+        // 在保持 conn 打开（不触发关闭时自动 checkpoint）的前提下拷贝主库与 WAL 文件
+        let main_plain = fs::read(&plain_path).unwrap();
+        let wal_plain = fs::read(root.path().join("plain_wal.db-wal")).unwrap();
+        assert!(
+            wal_plain.len() >= 32 + 24 + 4096,
+            "测试前置条件：plain_wal.db-wal 必须包含至少 1 个有效 WAL 帧"
+        );
+
+        let key = crypto::derive_key_v3(&MY_UID.to_string(), SALT);
+        let main_enc = encrypt_pages(&main_plain, &key);
+        let mut wal_enc = wal_plain.clone();
+        // 加密 WAL 每帧 4096 字节页负载（保留 32B WAL 头 + 每帧 24B 帧头明文）
+        let frame_stride = 24 + 4096;
+        let cipher = aes::Aes128::new(GenericArray::from_slice(&key));
+        let mut off = 32;
+        while off + frame_stride <= wal_enc.len() {
+            let page = &mut wal_enc[off + 24..off + frame_stride];
+            for chunk in page.as_chunks_mut::<16>().0 {
+                cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+            }
+            off += frame_stride;
+        }
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db"), main_enc).unwrap();
+        fs::write(account_dir.join("DBFiles").join("dingtalk.db-wal"), wal_enc).unwrap();
+    }
+
+    let snap_dir = root.path().join("snaps");
+    let info = build_snapshot(&account_dir, &MY_UID.to_string(), &snap_dir)
+        .expect("含真实加密 WAL 帧时 build_snapshot（PRAGMA wal_checkpoint(RESTART)）必须成功合入");
+    let snap = Snapshot::open(&info.path, MY_UID).unwrap();
+    let msgs = snap.fetch_messages(t0).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(
+        msgs[0].text.contains("仅存在于WAL帧中的核心消息"),
+        "快照必须完整合入加密 WAL 中的新消息：{:?}",
+        msgs
+    );
 }

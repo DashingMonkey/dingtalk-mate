@@ -19,6 +19,7 @@ import type {
   Todo,
 } from '../shared/api';
 import { rpc } from './bridge';
+import { evictTodoImages } from './components/TimelineImages';
 import { isActiveStatus } from './lib';
 import { applyAppearance } from './theme';
 import { createToast, dropToast, pushToast, type Toast, type ToastOptions, type ToastTone } from './toast';
@@ -91,8 +92,8 @@ interface AppStore {
   voidTodos: (ids: string[]) => Promise<boolean>;
   stopTodo: (id: string) => Promise<boolean>;
   setTodoProjects: (id: string, projectIds: string[]) => Promise<boolean>;
-  recheckTodo: (id: string) => Promise<void>;
-  ignoreTodo: (id: string) => Promise<void>;
+  recheckTodo: (id: string) => Promise<boolean>;
+  ignoreTodo: (id: string) => Promise<boolean>;
   deleteTodo: (id: string) => Promise<boolean>;
   deleteTodos: (ids: string[]) => Promise<boolean>;
   restoreTodos: (ids: string[]) => Promise<boolean>;
@@ -146,9 +147,50 @@ const DEFAULT_MODEL: ModelInfo = {
   requiresKey: true,
 };
 
-let loadSeq = 0;
+let loadGen = 0;
+const sliceVersions = {
+  settings: 0,
+  source: 0,
+  model: 0,
+};
+let committedSettings: Settings = DEFAULT_SETTINGS;
+let nextSettingsPatchId = 0;
+let pendingSettingsPatches: Array<{ id: number; patch: Partial<Settings> }> = [];
 let settingsQueue: Promise<void> = Promise.resolve();
+
+interface TodoLocalPatch {
+  epoch: number;
+  draftSeq?: number;
+  replyDraft?: string | null;
+  draftUpdatedAt?: number;
+  copiedSeq?: number;
+  copiedAt?: number | null;
+  copiedUpdatedAt?: number;
+}
+
+const todoEpochs = new Map<string, number>();
 const draftQueues = new Map<string, Promise<boolean>>();
+let todoPatchSeq = 0;
+const todoLocalPatches = new Map<string, TodoLocalPatch>();
+
+function getTodoEpoch(id: string): number {
+  return todoEpochs.get(id) ?? 0;
+}
+
+function bumpTodoEpoch(id: string): number {
+  const next = getTodoEpoch(id) + 1;
+  todoEpochs.set(id, next);
+  todoLocalPatches.delete(id);
+  return next;
+}
+
+function applySettingsPatches(base: Settings, patches: Array<{ patch: Partial<Settings> }>): Settings {
+  let out = base;
+  for (const entry of patches) {
+    out = { ...out, ...entry.patch };
+  }
+  return out;
+}
 
 export const useApp = create<AppStore>((set, get) => ({
   loaded: false,
@@ -213,30 +255,99 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   load: async () => {
-    const seq = ++loadSeq;
+    const gen = ++loadGen;
+    const startVersions = { ...sliceVersions };
+    const startPatchSeq = todoPatchSeq;
     try {
       const data = await rpc<Bootstrap>('app.bootstrap');
-      if (seq !== loadSeq) return;
-      applyAppearance(data.settings.theme, data.settings.accent);
+      if (gen !== loadGen) return;
+
+      // 分离 loadGen 与各切片修改版本号：即使在途 bootstrap 期间发生了设置/模型/游标/草稿写入，
+      // 也绝不整包丢弃 bootstrap（杜绝首次加载永久卡死在「加载中...」），而是按切片合并最新状态。
+      const settingsChanged = sliceVersions.settings !== startVersions.settings;
+      const sourceChanged = sliceVersions.source !== startVersions.source;
+      const modelChanged = sliceVersions.model !== startVersions.model;
+
+      if (!settingsChanged && pendingSettingsPatches.length === 0) {
+        committedSettings = data.settings;
+      }
+      const nextSettings =
+        settingsChanged || pendingSettingsPatches.length > 0
+          ? applySettingsPatches(committedSettings, pendingSettingsPatches)
+          : data.settings;
+
+      // 合并在本次 load() 启动后才成功落库的局部草稿/复制补丁，防止陈旧 bootstrap 快照闪回刚保存的回复草稿
+      const mergedTodos = data.todos.map((t) => {
+        const patch = todoLocalPatches.get(t.id);
+        if (!patch) return t;
+        if (patch.epoch !== getTodoEpoch(t.id)) {
+          todoLocalPatches.delete(t.id);
+          return t;
+        }
+        let out = t;
+        let keepDraft = false;
+        let keepCopied = false;
+        if (
+          patch.draftSeq !== undefined &&
+          patch.draftSeq > startPatchSeq &&
+          patch.draftUpdatedAt !== undefined &&
+          t.updatedAt <= patch.draftUpdatedAt
+        ) {
+          out = {
+            ...out,
+            replyDraft: patch.replyDraft ?? null,
+            updatedAt: Math.max(out.updatedAt, patch.draftUpdatedAt),
+          };
+          keepDraft = true;
+        }
+        if (
+          patch.copiedSeq !== undefined &&
+          patch.copiedSeq > startPatchSeq &&
+          patch.copiedUpdatedAt !== undefined &&
+          (t.copiedAt == null || (patch.copiedAt != null && t.copiedAt < patch.copiedAt))
+        ) {
+          out = {
+            ...out,
+            copiedAt: patch.copiedAt ?? null,
+            updatedAt: Math.max(out.updatedAt, patch.copiedUpdatedAt),
+          };
+          keepCopied = true;
+        }
+        if (!keepDraft && !keepCopied) {
+          todoLocalPatches.delete(t.id);
+        }
+        return out;
+      });
+      if (todoLocalPatches.size > 0) {
+        const incomingIds = new Set(data.todos.map((t) => t.id));
+        for (const [tid, patch] of todoLocalPatches) {
+          const maxSeq = Math.max(patch.draftSeq ?? 0, patch.copiedSeq ?? 0);
+          if (!incomingIds.has(tid) && maxSeq <= startPatchSeq) {
+            todoLocalPatches.delete(tid);
+          }
+        }
+      }
+
+      applyAppearance(nextSettings.theme, nextSettings.accent);
       const prevSelected = get().selectedId;
-      const exists = prevSelected && data.todos.some((t) => t.id === prevSelected);
-      const firstActive = data.todos.find((t) => isActiveStatus(t.status));
-      const fallbackId = exists ? prevSelected : (firstActive?.id ?? data.todos[0]?.id ?? null);
-      set({
+      const exists = prevSelected && mergedTodos.some((t) => t.id === prevSelected);
+      const firstActive = mergedTodos.find((t) => isActiveStatus(t.status));
+      const fallbackId = exists ? prevSelected : (firstActive?.id ?? mergedTodos[0]?.id ?? null);
+      set((s) => ({
         loaded: true,
         loadError: null,
-        settings: data.settings,
+        settings: nextSettings,
         projects: data.projects,
         bindings: data.bindings,
-        todos: data.todos,
+        todos: mergedTodos,
         conversations: data.conversations,
-        source: data.source,
-        model: data.model,
+        source: sourceChanged ? s.source : data.source,
+        model: modelChanged ? s.model : data.model,
         appVersion: data.appVersion,
         selectedId: fallbackId,
-      });
+      }));
     } catch (e) {
-      if (seq !== loadSeq) return;
+      if (gen !== loadGen) return;
       const msg = String(e);
       if (!get().loaded) {
         set({ loadError: msg });
@@ -247,27 +358,44 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   saveSettings: async (patch) => {
-    // 立即乐观更新界面外观，并将落盘请求按序串行化，防止快速连续切换多个开关时后端乱序覆写或错回滚
-    const optimistic = { ...get().settings, ...patch };
+    // 基于服务端已提交快照 + 待提交队列计算乐观态，回滚与落盘全部在队列内串行完成，
+    // 防止快速连点多个开关时前次响应回弹后一个开关，或失败脏状态污染后续保存。
+    const patchId = ++nextSettingsPatchId;
+    pendingSettingsPatches = [...pendingSettingsPatches, { id: patchId, patch }];
+    sliceVersions.settings += 1;
+    const optimistic = applySettingsPatches(committedSettings, pendingSettingsPatches);
     applyAppearance(optimistic.theme, optimistic.accent);
     set({ settings: optimistic });
 
+    let ok = false;
+    let errorMsg = '';
     const run = settingsQueue.then(async () => {
-      const payload = { ...get().settings, ...patch };
-      const saved = await rpc<Settings>('settings.save', payload);
-      loadSeq += 1;
-      applyAppearance(saved.theme, saved.accent);
-      set({ settings: saved });
+      try {
+        const payload = { ...committedSettings, ...patch };
+        const saved = await rpc<Settings>('settings.save', payload);
+        committedSettings = saved;
+        pendingSettingsPatches = pendingSettingsPatches.filter((p) => p.id !== patchId);
+        sliceVersions.settings += 1;
+        const merged = applySettingsPatches(committedSettings, pendingSettingsPatches);
+        applyAppearance(merged.theme, merged.accent);
+        set({ settings: merged });
+        ok = true;
+      } catch (e) {
+        errorMsg = String(e);
+        pendingSettingsPatches = pendingSettingsPatches.filter((p) => p.id !== patchId);
+        sliceVersions.settings += 1;
+        const reverted = applySettingsPatches(committedSettings, pendingSettingsPatches);
+        applyAppearance(reverted.theme, reverted.accent);
+        set({ settings: reverted });
+        ok = false;
+      }
     });
     settingsQueue = run.catch(() => {});
-    try {
-      await run;
-      return true;
-    } catch (e) {
-      get().toast(`保存设置失败：${String(e)}`, 'error');
-      await get().load();
-      return false;
+    await run;
+    if (!ok) {
+      get().toast(`保存设置失败：${errorMsg}`, 'error');
     }
+    return ok;
   },
 
   refreshSource: async () => {
@@ -275,7 +403,7 @@ export const useApp = create<AppStore>((set, get) => ({
     set({ refreshingSource: true });
     try {
       const source = await rpc<SourceStatus>('source.refresh');
-      loadSeq += 1;
+      sliceVersions.source += 1;
       set({ source });
       await get().load();
       if (source.paused) {
@@ -296,7 +424,7 @@ export const useApp = create<AppStore>((set, get) => ({
   resetCursor: async () => {
     try {
       const source = await rpc<SourceStatus>('source.resetCursor');
-      loadSeq += 1;
+      sliceVersions.source += 1;
       set({ source });
       get().toast('同步游标已推进到当前最新时间', 'success');
     } catch (e) {
@@ -348,6 +476,7 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   completeTodo: async (id, reply) => {
+    bumpTodoEpoch(id);
     try {
       await rpc<Todo>('todo.complete', { id, reply });
       await get().load();
@@ -360,6 +489,7 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   voidTodo: async (id) => {
+    bumpTodoEpoch(id);
     try {
       await rpc<Todo>('todo.void', { id });
       await get().load();
@@ -372,6 +502,7 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   stopTodo: async (id) => {
+    bumpTodoEpoch(id);
     try {
       await rpc<Todo>('todo.stop', { id });
       await get().load();
@@ -384,6 +515,7 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   setTodoProjects: async (id, projectIds) => {
+    bumpTodoEpoch(id);
     try {
       const updated = await rpc<Todo>('todo.setProjects', { id, projectIds });
       await get().load();
@@ -405,27 +537,34 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   recheckTodo: async (id) => {
+    bumpTodoEpoch(id);
     try {
       await rpc<Todo>('todo.recheck', { id });
       await get().load();
       get().toast('已重新发起分析', 'info');
+      return true;
     } catch (e) {
       get().toast(`重新分析失败：${String(e)}`, 'error');
+      return false;
     }
   },
 
   ignoreTodo: async (id) => {
+    bumpTodoEpoch(id);
     try {
       await rpc<Todo>('todo.ignore', { id });
       await get().load();
       get().toast('已移入已过滤', 'info');
+      return true;
     } catch (e) {
       get().toast(`忽略任务失败：${String(e)}`, 'error');
+      return false;
     }
   },
 
   completeTodos: async (ids) => {
     if (ids.length === 0) return true;
+    for (const id of ids) bumpTodoEpoch(id);
     const failed: string[] = [];
     let lastError = '';
     for (const id of ids) {
@@ -452,6 +591,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
   voidTodos: async (ids) => {
     if (ids.length === 0) return true;
+    for (const id of ids) bumpTodoEpoch(id);
     const failed: string[] = [];
     let lastError = '';
     for (const id of ids) {
@@ -482,6 +622,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
   restoreTodos: async (ids) => {
     if (ids.length === 0) return true;
+    for (const id of ids) bumpTodoEpoch(id);
     const failed: string[] = [];
     let lastError = '';
     for (const id of ids) {
@@ -508,15 +649,21 @@ export const useApp = create<AppStore>((set, get) => ({
 
   deleteTodos: async (ids) => {
     if (ids.length === 0) return true;
+    for (const id of ids) bumpTodoEpoch(id);
+    const deleted: string[] = [];
     const failed: string[] = [];
     let lastError = '';
     for (const id of ids) {
       try {
         await rpc('todo.delete', { id });
+        deleted.push(id);
       } catch (e) {
         failed.push(id);
         lastError = String(e);
       }
+    }
+    if (deleted.length > 0) {
+      evictTodoImages(deleted);
     }
     await get().load();
     if (failed.length === 0) {
@@ -533,18 +680,37 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   saveDraft: async (id, reply) => {
+    const startEpoch = getTodoEpoch(id);
     const prev = draftQueues.get(id) ?? Promise.resolve(true);
     const task = prev
       .catch(() => true)
       .then(async () => {
+        // 若排队期间发生了完成/作废/重跑/删除等生命周期变更，直接放弃陈旧草稿写入
+        if (getTodoEpoch(id) !== startEpoch) return false;
+        if (!get().todos.some((t) => t.id === id)) return false;
         try {
           const updated = await rpc<Todo>('todo.saveDraft', { id, reply });
-          loadSeq += 1;
+          if (getTodoEpoch(id) !== startEpoch) return false;
+          const seq = ++todoPatchSeq;
+          const prevPatch = todoLocalPatches.get(id);
+          todoLocalPatches.set(id, {
+            ...(prevPatch && prevPatch.epoch === startEpoch ? prevPatch : { epoch: startEpoch }),
+            draftSeq: seq,
+            replyDraft: updated.replyDraft,
+            draftUpdatedAt: updated.updatedAt,
+          });
+          // 仅局部补丁 replyDraft 与 updatedAt，避免用陈旧快照覆盖并发状态变化
           set((s) => ({
-            todos: s.todos.map((t) => (t.id === id ? updated : t)),
+            todos: s.todos.map((t) =>
+              t.id === id ? { ...t, replyDraft: updated.replyDraft, updatedAt: updated.updatedAt } : t,
+            ),
           }));
           return true;
         } catch (e) {
+          // 若任务在途被删除或发生生命周期变更，不再弹出误导性草稿报错
+          if (getTodoEpoch(id) !== startEpoch || !get().todos.some((t) => t.id === id)) {
+            return false;
+          }
           get().toast(`保存草稿失败：${String(e)}`, 'error');
           return false;
         }
@@ -564,11 +730,21 @@ export const useApp = create<AppStore>((set, get) => ({
     try {
       await rpc('app.copy', { text });
       if (todoId) {
+        const startEpoch = getTodoEpoch(todoId);
         const updated = await rpc<Todo>('todo.markCopied', { id: todoId }).catch(() => null);
-        if (updated) {
-          loadSeq += 1;
+        if (updated && getTodoEpoch(todoId) === startEpoch) {
+          const seq = ++todoPatchSeq;
+          const prevPatch = todoLocalPatches.get(todoId);
+          todoLocalPatches.set(todoId, {
+            ...(prevPatch && prevPatch.epoch === startEpoch ? prevPatch : { epoch: startEpoch }),
+            copiedSeq: seq,
+            copiedAt: updated.copiedAt,
+            copiedUpdatedAt: updated.updatedAt,
+          });
           set((s) => ({
-            todos: s.todos.map((t) => (t.id === todoId ? updated : t)),
+            todos: s.todos.map((t) =>
+              t.id === todoId ? { ...t, copiedAt: updated.copiedAt, updatedAt: updated.updatedAt } : t,
+            ),
           }));
         }
       }
@@ -601,7 +777,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
   saveModel: async (input) => {
     const saved = await rpc<ModelInfo>('model.save', input);
-    loadSeq += 1;
+    sliceVersions.model += 1;
     set({ model: saved });
     get().toast('AI 引擎配置已保存', 'success');
     return saved;

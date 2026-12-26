@@ -99,6 +99,18 @@ export default function App() {
   }, [load]);
 
   useEffect(() => {
+    const syncVisibility = () => {
+      document.documentElement.classList.toggle('page-hidden', document.hidden);
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      document.documentElement.classList.remove('page-hidden');
+    };
+  }, []);
+
+  useEffect(() => {
     if (!loaded) return;
     const syncTheme = () => {
       applyAppearance(theme, accent);

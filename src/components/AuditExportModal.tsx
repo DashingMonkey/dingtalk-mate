@@ -10,6 +10,14 @@ import { Segmented } from './Segmented';
 type DaysChoice = '30' | '7' | '3' | '1';
 type KindFilter = 'all' | 'group' | 'single';
 
+function convSource(c: AuditConversationSummary): string {
+  return c.source?.trim() || 'dingtalk:main';
+}
+
+function convKey(c: AuditConversationSummary): string {
+  return `${convSource(c)}::${c.cid}`;
+}
+
 function triggerBrowserDownload(filename: string, content: string) {
   const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -47,6 +55,7 @@ export function AuditExportModal() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [exporting, setExporting] = useState<'save' | 'copy' | null>(null);
   const latestReqIdRef = useRef(0);
+  const modalSessionRef = useRef(0);
 
   const fetchList = useCallback(async (targetDays: number, withBots: boolean) => {
     const reqId = ++latestReqIdRef.current;
@@ -61,7 +70,7 @@ export function AuditExportModal() {
       setConversations(list);
       setSelected((prev) => {
         if (prev.size === 0) return prev;
-        const valid = new Set(list.map((c) => c.cid));
+        const valid = new Set(list.map(convKey));
         const next = new Set<string>();
         for (const id of prev) {
           if (valid.has(id)) next.add(id);
@@ -72,6 +81,7 @@ export function AuditExportModal() {
       if (reqId !== latestReqIdRef.current) return;
       setLoadError(String(e));
       setConversations([]);
+      setSelected(new Set());
     } finally {
       if (reqId === latestReqIdRef.current) {
         setLoading(false);
@@ -82,6 +92,7 @@ export function AuditExportModal() {
   useEffect(() => {
     if (!open || !auditEnabled) {
       latestReqIdRef.current += 1;
+      modalSessionRef.current += 1;
       setLoading(false);
       return;
     }
@@ -96,12 +107,12 @@ export function AuditExportModal() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        close();
+        if (!exporting) close();
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, close]);
+  }, [open, close, exporting]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -119,7 +130,7 @@ export function AuditExportModal() {
     let msgs = 0;
     let todos = 0;
     for (const c of conversations) {
-      if (selected.has(c.cid)) {
+      if (selected.has(convKey(c))) {
         convs += 1;
         msgs += c.messageCount;
         todos += c.todoCount;
@@ -130,42 +141,49 @@ export function AuditExportModal() {
 
   if (!open || !auditEnabled) return null;
 
-  const toggleCid = (cid: string) => {
+  const tryClose = () => {
+    if (exporting) return;
+    close();
+  };
+
+  const toggleKey = (key: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(cid)) next.delete(cid);
-      else next.add(cid);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
 
-  const allFilteredSelected = filtered.length > 0 && filtered.every((c) => selected.has(c.cid));
+  const allFilteredSelected = filtered.length > 0 && filtered.every((c) => selected.has(convKey(c)));
 
   const toggleSelectAllFiltered = () => {
     setSelected((prev) => {
       const next = new Set(prev);
       if (allFilteredSelected) {
-        for (const c of filtered) next.delete(c.cid);
+        for (const c of filtered) next.delete(convKey(c));
       } else {
-        for (const c of filtered) next.add(c.cid);
+        for (const c of filtered) next.add(convKey(c));
       }
       return next;
     });
   };
 
   const selectWithTodos = () => {
-    setSelected(new Set(filtered.filter((c) => c.todoCount > 0 || c.triageCount > 0).map((c) => c.cid)));
+    setSelected(new Set(filtered.filter((c) => c.todoCount > 0 || c.triageCount > 0).map(convKey)));
   };
 
   const clearSelection = () => setSelected(new Set());
 
   const handleExport = async (mode: 'save' | 'copy') => {
-    if (selected.size === 0 || exporting) return;
+    if (selectedStats.convs === 0 || exporting) return;
+    const session = modalSessionRef.current;
     setExporting(mode);
     try {
-      const orderedCids = conversations.filter((c) => selected.has(c.cid)).map((c) => c.cid);
+      const ordered = conversations.filter((c) => selected.has(convKey(c)));
       const res = await rpc<AuditExportResult>('audit.exportMarkdown', {
-        cids: orderedCids,
+        cids: ordered.map((c) => c.cid),
+        targets: ordered.map((c) => ({ source: convSource(c), cid: c.cid })),
         days: daysNum,
         redact,
         redactProjects: redact && redactProjects,
@@ -199,7 +217,7 @@ export function AuditExportModal() {
             : { title: '复盘文件已保存' },
         );
       }
-      close();
+      if (session === modalSessionRef.current) close();
     } catch (e) {
       toast(`导出失败：${String(e)}`, 'error');
     } finally {
@@ -211,7 +229,7 @@ export function AuditExportModal() {
   const singleCount = conversations.filter((c) => c.type === 'single').length;
 
   return (
-    <div className="modal-backdrop" onMouseDown={close}>
+    <div className="modal-backdrop" onMouseDown={tryClose}>
       <div
         className="modal audit-export-modal"
         role="dialog"
@@ -224,7 +242,13 @@ export function AuditExportModal() {
             <FileDown size={16} style={{ color: 'var(--accent)' }} />
             导出聊天与 AI 审计复盘 (.md)
           </h3>
-          <button type="button" className="win-btn" onClick={close}>
+          <button
+            type="button"
+            className="win-btn"
+            aria-label="关闭导出弹窗"
+            disabled={Boolean(exporting)}
+            onClick={tryClose}
+          >
             <X size={15} />
           </button>
         </div>
@@ -307,10 +331,11 @@ export function AuditExportModal() {
             <div className="audit-empty">近 {days} 天内没有符合条件的活跃会话</div>
           ) : (
             filtered.map((c) => {
-              const checked = selected.has(c.cid);
+              const key = convKey(c);
+              const checked = selected.has(key);
               return (
-                <label key={c.cid} className={`audit-conv-item${checked ? ' checked' : ''}`}>
-                  <input type="checkbox" checked={checked} onChange={() => toggleCid(c.cid)} />
+                <label key={key} className={`audit-conv-item${checked ? ' checked' : ''}`}>
+                  <input type="checkbox" checked={checked} onChange={() => toggleKey(key)} />
                   <span className="audit-conv-icon" aria-hidden="true">
                     {c.type === 'group' ? <Users size={14} /> : <User size={14} />}
                   </span>
@@ -321,7 +346,7 @@ export function AuditExportModal() {
                       </span>
                       <span className="audit-conv-kind">{c.type === 'group' ? '群聊' : '单聊'}</span>
                       {c.boundProjectNames.map((pname, idx) => (
-                        <span key={`${c.cid}-${idx}-${pname}`} className="proj-pill">
+                        <span key={`${key}-${idx}-${pname}`} className="proj-pill">
                           {pname}
                         </span>
                       ))}
@@ -374,13 +399,13 @@ export function AuditExportModal() {
             <strong>{selectedStats.todos}</strong> 个任务
           </div>
           <div className="audit-foot-actions">
-            <button type="button" className="btn" disabled={Boolean(exporting)} onClick={close}>
+            <button type="button" className="btn" disabled={Boolean(exporting)} onClick={tryClose}>
               取消
             </button>
             <button
               type="button"
               className="btn"
-              disabled={selected.size === 0 || Boolean(exporting)}
+              disabled={selectedStats.convs === 0 || Boolean(exporting)}
               onClick={() => void handleExport('copy')}
             >
               <Copy size={13} />
@@ -389,7 +414,7 @@ export function AuditExportModal() {
             <button
               type="button"
               className="btn primary"
-              disabled={selected.size === 0 || Boolean(exporting)}
+              disabled={selectedStats.convs === 0 || Boolean(exporting)}
               onClick={() => void handleExport('save')}
             >
               <FileDown size={13} />

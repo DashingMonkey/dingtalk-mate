@@ -47,13 +47,16 @@ fn mk_msg(
 }
 
 /// 统一契约测试断言：所有 `ChatSource` 实现必须满足相同的数据读取、排序、边界、撤回与图片 Fail-Closed 语义。
+#[allow(clippy::too_many_arguments)]
 fn assert_chat_source_contract(
     source: &dyn ChatSource,
     conv_id: &str,
     active_msg_ids: (&str, &str),
     recalled_msg_id: &str,
     t0: i64,
+    expected_ok_img: &Path,
     outside_img: &Path,
+    escape_symlink: Option<&Path>,
 ) {
     let (meta, fp) = source.inspect_fingerprint().unwrap();
     assert!(meta.configured);
@@ -108,12 +111,31 @@ fn assert_chat_source_contract(
         assert!(!recalled.contains(&MsgRef::new(source.id(), conv_id, active_msg_ids.0)));
     }
 
-    // 5) Fail-Closed 图片白名单：白名单外图片绝不被暴露
-    let outside_str = outside_img.to_string_lossy().to_string();
+    // 5) Fail-Closed 图片白名单（统一规范化路径避免 macOS /var 与 /private/var 假阳性）：
+    //    - 白名单内的合法图片必须被返回；
+    //    - 白名单外图片及指向白名单外的符号链接必须被拒绝。
+    let ok_canon = fs::canonicalize(expected_ok_img)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let outside_raw = outside_img.to_string_lossy().to_string();
+    let outside_canon = fs::canonicalize(outside_img)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let symlink_raw = escape_symlink.map(|p| p.to_string_lossy().to_string());
+    assert!(
+        all[0].images.iter().any(|p| p == &ok_canon),
+        "白名单内的合法图片应被保留（expected={ok_canon}, actual={:?}）",
+        all[0].images
+    );
     for m in &all {
         assert!(
-            !m.images.iter().any(|p| p == &outside_str),
-            "白名单外图片绝不应出现在归一化消息中"
+            !m.images.iter().any(|p| p == &outside_raw
+                || p == &outside_canon
+                || symlink_raw.as_deref() == Some(p.as_str())),
+            "白名单外图片或越狱符号链接绝不应出现在归一化消息中：{:?}",
+            m.images
         );
     }
 
@@ -137,6 +159,14 @@ fn chat_source_contract_holds_for_fake_and_push_inbox() {
     let bad_img = outside_dir.join("secret.png");
     fs::write(&ok_img, b"\x89PNG\r\n\x1a\n1234").unwrap();
     fs::write(&bad_img, b"\x89PNG\r\n\x1a\n5678").unwrap();
+    #[cfg(unix)]
+    let escape_link = {
+        let p = allowed_dir.join("escape_link.png");
+        std::os::unix::fs::symlink(&bad_img, &p).unwrap();
+        Some(p)
+    };
+    #[cfg(not(unix))]
+    let escape_link: Option<std::path::PathBuf> = None;
 
     let t0 = 1_700_000_000_000i64;
     let clock = Arc::new(VirtualClock::new(t0));
@@ -167,6 +197,9 @@ fn chat_source_contract_holds_for_fake_and_push_inbox() {
         ok_img.to_string_lossy().to_string(),
         bad_img.to_string_lossy().to_string(),
     ];
+    if let Some(ref sym) = escape_link {
+        m1.images.push(sym.to_string_lossy().to_string());
+    }
     let m2 = mk_msg("sim:wechat", "room@chatroom", "wx_2", "wxid_a", "张三", t0 + 5_000, "第二条");
     let m3 = mk_msg("sim:wechat", "room@chatroom", "wx_3", "wxid_a", "张三", t0 + 8_000, "待撤回");
     fake.push_message(m1.clone());
@@ -174,7 +207,16 @@ fn chat_source_contract_holds_for_fake_and_push_inbox() {
     fake.push_message(m3.clone());
     fake.recall("room@chatroom", "wx_3");
 
-    assert_chat_source_contract(&fake, "room@chatroom", ("wx_1", "wx_2"), "wx_3", t0, &bad_img);
+    assert_chat_source_contract(
+        &fake,
+        "room@chatroom",
+        ("wx_1", "wx_2"),
+        "wx_3",
+        t0,
+        &ok_img,
+        &bad_img,
+        escape_link.as_deref(),
+    );
 
     // 2) PushInboxSource
     let db = dir.path().join("push.db");
@@ -201,7 +243,16 @@ fn chat_source_contract_holds_for_fake_and_push_inbox() {
         .unwrap();
     push.mark_recalled("room@chatroom", "wx_3").unwrap();
 
-    assert_chat_source_contract(&push, "room@chatroom", ("wx_1", "wx_2"), "wx_3", t0, &bad_img);
+    assert_chat_source_contract(
+        &push,
+        "room@chatroom",
+        ("wx_1", "wx_2"),
+        "wx_3",
+        t0,
+        &ok_img,
+        &bad_img,
+        escape_link.as_deref(),
+    );
 }
 
 #[cfg(feature = "source-dingtalk")]
@@ -214,7 +265,9 @@ fn chat_source_contract_holds_for_dingtalk_source() {
 
     let dir = tempfile::tempdir().unwrap();
     let account_dir = dir.path().join("contract_acc_v3");
+    let image_dir = account_dir.join("ImageFiles");
     fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    fs::create_dir_all(&image_dir).unwrap();
     let salt = "contract-salt";
     let my_uid = 1000i64;
     fs::write(
@@ -223,8 +276,18 @@ fn chat_source_contract_holds_for_dingtalk_source() {
     )
     .unwrap();
 
+    let ok_img = image_dir.join("ok.png");
     let outside_img = dir.path().join("outside.png");
+    fs::write(&ok_img, b"\x89PNG\r\n\x1a\n1234").unwrap();
     fs::write(&outside_img, b"\x89PNG\r\n\x1a\n0000").unwrap();
+    #[cfg(unix)]
+    let escape_link = {
+        let p = image_dir.join("escape_link.png");
+        std::os::unix::fs::symlink(&outside_img, &p).unwrap();
+        Some(p)
+    };
+    #[cfg(not(unix))]
+    let escape_link: Option<std::path::PathBuf> = None;
 
     let t0 = 1_700_000_000_000i64;
     let plain_path = dir.path().join("plain.db");
@@ -238,6 +301,7 @@ fn chat_source_contract_holds_for_dingtalk_source() {
             );
             CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
             CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE im_image_info (mid INTEGER, url TEXT, local_path TEXT, image_type INTEGER, size INTEGER);
             CREATE TABLE tbmsg_000 (
               mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
               recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
@@ -255,12 +319,27 @@ fn chat_source_contract_holds_for_dingtalk_source() {
             params![t0 + 10_000],
         )
         .unwrap();
+        // im_image_info 同时注入账号内合法图、父目录越界图与内部越狱符号链接
+        conn.execute(
+            "INSERT INTO im_image_info VALUES (101, 'media://ok', ?1, 1, 12)",
+            params![ok_img.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO im_image_info VALUES (101, 'media://outside', ?1, 1, 12)",
+            params![outside_img.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        if let Some(ref sym) = escape_link {
+            conn.execute(
+                "INSERT INTO im_image_info VALUES (101, 'media://sym', ?1, 1, 12)",
+                params![sym.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
         let img_json = json!({
             "text": "带图消息",
-            "attachments": [{
-                "type": 2,
-                "extension": { "blurredPath": outside_img.to_string_lossy().to_string() }
-            }]
+            "blurredPath": outside_img.to_string_lossy().to_string(),
         })
         .to_string();
         conn.execute(
@@ -268,9 +347,15 @@ fn chat_source_contract_holds_for_dingtalk_source() {
             params![t0 + 1_000, img_json],
         )
         .unwrap();
+        // 第 2 条消息测试顶层 blurredPath 指向账号父目录越界文件必须被拒绝
+        let blurred_outside_json = json!({
+            "text": "第二条",
+            "blurredPath": outside_img.to_string_lossy().to_string(),
+        })
+        .to_string();
         conn.execute(
-            "INSERT INTO tbmsg_000 VALUES (102, 'g_contract', 2000, ?1, 1, '{\"text\":\"第二条\"}', 0, '{}', '[]', 0)",
-            params![t0 + 5_000],
+            "INSERT INTO tbmsg_000 VALUES (102, 'g_contract', 2000, ?1, 2, ?2, 0, '{}', '[]', 0)",
+            params![t0 + 5_000, blurred_outside_json],
         )
         .unwrap();
         conn.execute(
@@ -300,7 +385,16 @@ fn chat_source_contract_holds_for_dingtalk_source() {
     )
     .unwrap();
 
-    assert_chat_source_contract(&dt, "g_contract", ("101", "102"), "103", t0, &outside_img);
+    assert_chat_source_contract(
+        &dt,
+        "g_contract",
+        ("101", "102"),
+        "103",
+        t0,
+        &ok_img,
+        &outside_img,
+        escape_link.as_deref(),
+    );
 }
 
 #[test]
@@ -1550,11 +1644,36 @@ fn review_regressions_conv_kind_serde_push_upsert_readonly_version_and_error_pro
         hub,
     )
     .unwrap();
+    // H7：禁止登记与 data_dir 重叠、根目录或混合斜杠 UNC 的项目路径
+    assert!(
+        svc.save_project(ProjectInput {
+            id: None,
+            name: "越界项目".into(),
+            aliases: vec![],
+            path: dir.path().to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .is_err(),
+        "覆盖 data_dir 的父目录必须被 save_project 拒绝"
+    );
+    assert!(
+        svc.save_project(ProjectInput {
+            id: None,
+            name: "UNC项目".into(),
+            aliases: vec![],
+            path: r"\/evil.corp\share\repo".into(),
+            notes: String::new(),
+        })
+        .is_err(),
+        "混合斜杠 UNC 路径必须被 save_project 拒绝"
+    );
+    let flaky_repo = dir.path().join("flaky_repo");
+    fs::create_dir_all(&flaky_repo).unwrap();
     svc.save_project(ProjectInput {
         id: None,
         name: "测试项目".into(),
         aliases: vec![],
-        path: dir.path().to_string_lossy().to_string(),
+        path: flaky_repo.to_string_lossy().to_string(),
         notes: String::new(),
     })
     .unwrap();
@@ -1790,4 +1909,770 @@ fn timeline_image_read_and_silent_hd_upgrade_do_not_retrigger_ai() {
     assert!(!svc.poll_source(true).unwrap());
     let final_todos = svc.list_todos().unwrap();
     assert_eq!(final_todos[0].messages[0].images, vec![hd_canon]);
+}
+
+#[test]
+fn security_and_pipeline_regressions_h4_h16_h17_h18_h19_h20() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::write(repo_a.join("secret.txt"), "repo-a-secret").unwrap();
+    fs::write(repo_b.join("api.txt"), "repo-b-api").unwrap();
+
+    let t0 = 1_700_000_000_000i64;
+    let clock = Arc::new(VirtualClock::new(t0));
+    let fake = Arc::new(FakeSource::new(
+        "sim:sec",
+        "wechat",
+        "微信",
+        SelfIdentity {
+            id: "me".into(),
+            names: vec!["我".into()],
+        },
+    ));
+    fake.add_conversation(ChatConversation {
+        source: "sim:sec".into(),
+        conv_id: "g_sec".into(),
+        kind: ConvKind::Group,
+        title: "研发群".into(),
+        peer_id: String::new(),
+        member_count: 10,
+        last_active: t0,
+        is_bot: false,
+    });
+    fake.add_conversation(ChatConversation {
+        source: "sim:sec".into(),
+        conv_id: "d_sec".into(),
+        kind: ConvKind::Direct,
+        title: "李四".into(),
+        peer_id: "u_lisi".into(),
+        member_count: 2,
+        last_active: t0,
+        is_bot: false,
+    });
+
+    let llm = Arc::new(MockLlmProvider::from_replies(vec![]));
+    let push_reply = |content: &str| {
+        llm.push_reply(Ok(ChatReply {
+            message: json!({ "role": "assistant", "content": content }),
+            finish_reason: Some("stop".into()),
+            usage: None,
+        }));
+    };
+
+    let hub = Arc::new(SourceHub::new(vec![fake.clone()]));
+    let engine = Arc::new(BuiltinEngine::new(llm.clone()));
+    let data_dir = dir.path().join("app_data");
+    let svc = Service::with_deps(&data_dir, "0.3.0", clock.clone(), engine, hub).unwrap();
+    svc.save_model_settings(dingtalk_mate_core::ModelSaveInput {
+        preset_id: Some("ollama".into()),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        model: "local-test".into(),
+        thinking: Some("default".into()),
+        timeout_secs: Some(30),
+        api_key: None,
+        clear_key: false,
+    })
+    .unwrap();
+
+    let proj_a = svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "核心订单".into(),
+            aliases: vec!["order".into()],
+            path: repo_a.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    let proj_b = svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "外部网关".into(),
+            aliases: vec!["api".into()],
+            path: repo_b.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    svc.save_binding(BindingInput {
+        id: None,
+        source: Some("sim:sec".into()),
+        kind: "group".into(),
+        target_id: "g_sec".into(),
+        target_name: "研发群".into(),
+        project_ids: vec![proj_a.id.clone()],
+        hint: String::new(),
+        enabled: true,
+    })
+    .unwrap();
+    svc.save_binding(BindingInput {
+        id: None,
+        source: Some("sim:sec".into()),
+        kind: "direct".into(),
+        target_id: "u_lisi".into(),
+        target_name: "李四".into(),
+        project_ids: vec![proj_a.id.clone()],
+        hint: String::new(),
+        enabled: true,
+    })
+    .unwrap();
+
+    // 1) H18：群绑定到 proj_a，fallback_all=true，无关项目 proj_b 配了通用别名 "api"；
+    //    Stage 1 AI 已明确选定 proj_a，local_hits("api") 不得劫持覆写为 proj_b。
+    let mut m_h18 = mk_msg(
+        "sim:sec",
+        "g_sec",
+        "m_h18",
+        "u_peer",
+        "张三",
+        t0 + 1_000,
+        "@我 订单接口 api 报 500 帮忙排查",
+    );
+    m_h18.mentions.me = true;
+    fake.push_message(m_h18);
+    push_reply(
+        &json!({
+            "action": "create",
+            "intent": "bug",
+            "title": "订单接口报错",
+            "projectIds": [proj_a.id],
+            "needFallback": false,
+            "routingMode": "bound",
+            "routingReason": "群绑定核心订单"
+        })
+        .to_string(),
+    );
+    clock.advance_secs(15);
+    assert!(svc.poll_source(true).unwrap());
+    let todo_h18 = svc.list_todos().unwrap().into_iter().find(|t| t.msg_id == "m_h18").unwrap();
+    assert_eq!(
+        todo_h18.project_ids,
+        vec![proj_a.id.clone()],
+        "H18：通用别名 local_hits 不得劫持 AI 已选定的绑定项目"
+    );
+
+    // 2) H17：Stage 1 AI 返回 stop_resolved / 未知 action 且 targetTaskId 不存在，严禁穿透新建 pending 任务
+    let mut m_h17_stop = mk_msg(
+        "sim:sec",
+        "g_sec",
+        "m_h17_stop",
+        "u_peer",
+        "张三",
+        t0 + 20_000,
+        "@我 没事不用查了",
+    );
+    m_h17_stop.mentions.me = true;
+    fake.push_message(m_h17_stop);
+    push_reply(
+        &json!({
+            "action": "stop_resolved",
+            "targetTaskId": "non-existent-id",
+            "intent": "general",
+            "title": "不用查了",
+            "projectIds": [],
+            "routingReason": "已解决"
+        })
+        .to_string(),
+    );
+    let mut m_h17_bad = mk_msg(
+        "sim:sec",
+        "g_sec",
+        "m_h17_bad",
+        "u_peer",
+        "张三",
+        t0 + 40_000,
+        "@我 随便说一句",
+    );
+    m_h17_bad.mentions.me = true;
+    fake.push_message(m_h17_bad);
+    push_reply(
+        &json!({
+            "action": "hallucinated_action",
+            "intent": "general",
+            "title": "非法动作",
+            "projectIds": []
+        })
+        .to_string(),
+    );
+    clock.advance_secs(60);
+    let _ = svc.poll_source(true).unwrap();
+    assert!(
+        svc.list_todos()
+            .unwrap()
+            .iter()
+            .all(|t| t.msg_id != "m_h17_stop" && t.msg_id != "m_h17_bad"),
+        "H17：目标缺失的 stop_resolved 与未知非法 action 绝不能穿透新建任务"
+    );
+
+    // 3) H19：群内原发起人引用旧任务但 @其他同事（!mentions_me && mentions_others），不得复活旧任务
+    //    先把 todo_h18 跑到 reviewing
+    push_reply("## 定位结论\n已定位。\n## 建议回复\n已查明。");
+    assert!(svc.run_one_detection().unwrap());
+    let reviewing_h18 = svc.list_todos().unwrap().into_iter().find(|t| t.id == todo_h18.id).unwrap();
+    assert_eq!(reviewing_h18.status, "reviewing");
+
+    let mut m_h19 = mk_msg(
+        "sim:sec",
+        "g_sec",
+        "m_h19",
+        "u_peer",
+        "张三",
+        t0 + 90_000,
+        "@王五 你顺便也看下这个报错",
+    );
+    m_h19.mentions.me = false;
+    m_h19.mentions.others = true;
+    m_h19.quote = Some(dingtalk_mate_core::QuoteRef {
+        msg_id: Some("m_h18".into()),
+        sender_name: Some("张三".into()),
+        text: "订单接口报错".into(),
+    });
+    fake.push_message(m_h19);
+    clock.advance_secs(40);
+    let _ = svc.poll_source(true).unwrap();
+    let after_h19 = svc.list_todos().unwrap().into_iter().find(|t| t.id == todo_h18.id).unwrap();
+    assert_eq!(
+        after_h19.status, "reviewing",
+        "H19：群内引用旧任务但 @其他同事不应复活/重排 reviewing 任务"
+    );
+
+    // 4) H16：同会话因果保序 —— 同事 t_ask 提问，我 t_ask+5s 回复「改好了」；
+    //    在 t_ask+6s 轮询时同事消息落入 10s 静默期延迟，我的 Mine 消息必须一并延后而非提前丢弃；
+    //    到 t_ask+12s 静默期结束后，先建单紧接着我的「改好了」自动刹车为 stopped！
+    let t_ask = clock.now_ms();
+    let m_ask = mk_msg(
+        "sim:sec",
+        "d_sec",
+        "m_h16_ask",
+        "u_lisi",
+        "李四",
+        t_ask,
+        "导出报表报 500 了帮忙看下",
+    );
+    let mut m_mine = mk_msg(
+        "sim:sec",
+        "d_sec",
+        "m_h16_mine",
+        "me",
+        "我",
+        t_ask + 5_000,
+        "改好了",
+    );
+    m_mine.is_mine = true;
+    fake.push_message(m_ask);
+    fake.push_message(m_mine);
+
+    clock.advance_ms(6_000);
+    assert!(!svc.poll_source(false).unwrap(), "静默期内同会话批次与 Mine 均应延迟");
+    assert!(
+        svc.list_todos().unwrap().iter().all(|t| t.msg_id != "m_h16_ask"),
+        "静默期内尚未建单"
+    );
+
+    push_reply(
+        &json!({
+            "action": "create",
+            "intent": "bug",
+            "title": "导出报表报错",
+            "projectIds": [proj_a.id],
+            "needFallback": false,
+            "routingMode": "bound",
+            "routingReason": "单聊绑定核心订单"
+        })
+        .to_string(),
+    );
+    clock.advance_ms(6_000); // now = t_ask + 12s，静默期已过
+    assert!(svc.poll_source(false).unwrap());
+    let todo_h16 = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_h16_ask")
+        .unwrap();
+    assert_eq!(
+        todo_h16.status, "stopped",
+        "H16：延后一起结算的本人「改好了」必须立即生效并自动刹车，而非被提前丢弃"
+    );
+    assert!(
+        todo_h16.messages.iter().any(|m| m.is_mine && m.content == "改好了"),
+        "时间线应包含本人回复"
+    );
+
+    // 5) H4：删除项目后撤销既有任务的 AI 目录读权限，不得再读取已删除项目目录
+    let m_h4 = mk_msg(
+        "sim:sec",
+        "d_sec",
+        "m_h4",
+        "u_lisi",
+        "李四",
+        clock.now_ms(),
+        "再帮我看下另一个订单字段逻辑",
+    );
+    fake.push_message(m_h4);
+    push_reply(
+        &json!({
+            "action": "create",
+            "intent": "field",
+            "title": "订单字段查询",
+            "projectIds": [proj_a.id],
+            "needFallback": false,
+            "routingMode": "bound",
+            "routingReason": "绑定核心订单"
+        })
+        .to_string(),
+    );
+    clock.advance_secs(15);
+    assert!(svc.poll_source(true).unwrap());
+    let todo_h4 = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_h4")
+        .unwrap();
+    assert_eq!(todo_h4.status, "pending");
+
+    svc.delete_project(&proj_a.id).unwrap();
+    let todo_h4_after = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == todo_h4.id)
+        .unwrap();
+    assert!(todo_h4_after.project_ids.is_empty());
+    assert!(todo_h4_after.project_path.is_empty());
+    assert_eq!(
+        todo_h4_after.status, "stopped",
+        "H4：删除项目后仅挂载该项目的 pending 任务应被撤销并停止"
+    );
+    assert!(
+        !svc.run_one_detection().unwrap(),
+        "H4：项目删除后不应再启动 AI 读取已删除的本地目录"
+    );
+    let _ = proj_b;
+}
+
+#[test]
+fn review_regressions_multi_project_detecting_cancel_corrupted_model_and_symlink_cache() {
+    use dingtalk_mate_core::inference::{ChatReply, ChatRequest, LlmProvider, ReasoningEngine};
+    use dingtalk_mate_core::model::ModelSaveInput;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_a = dir.path().join("repo_a");
+    let repo_b = dir.path().join("repo_b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::write(repo_a.join("a.rs"), "pub fn a() {}").unwrap();
+    fs::write(repo_b.join("b.rs"), "pub fn b() {}").unwrap();
+
+    let t0 = 1_736_200_000_000i64;
+    let clock = Arc::new(VirtualClock::new(t0));
+    let fake = Arc::new(FakeSource::new(
+        "sim:rev",
+        "simulator",
+        "模拟平台",
+        SelfIdentity {
+            id: "me".into(),
+            names: vec!["我".into()],
+        },
+    ));
+    fake.add_conversation(ChatConversation {
+        source: "sim:rev".into(),
+        conv_id: "d_rev".into(),
+        kind: ConvKind::Direct,
+        title: "王五".into(),
+        peer_id: "u_wangwu".into(),
+        member_count: 2,
+        last_active: t0,
+        is_bot: false,
+    });
+
+    let provider = Arc::new(MockLlmProvider::from_replies(vec![]));
+    let engine = Arc::new(BuiltinEngine::new(provider.clone()));
+    let hub = Arc::new(SourceHub::new(vec![fake.clone()]));
+    let data_dir = dir.path().join("data");
+    let svc = Arc::new(
+        Service::with_deps(&data_dir, "0.3.0", clock.clone(), engine, hub).unwrap(),
+    );
+
+    let proj_a = svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "项目A".into(),
+            aliases: vec![],
+            path: repo_a.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    let proj_b = svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "项目B".into(),
+            aliases: vec![],
+            path: repo_b.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    svc.save_binding(BindingInput {
+        id: None,
+        source: Some("sim:rev".into()),
+        kind: "direct".into(),
+        target_id: "u_wangwu".into(),
+        target_name: "王五".into(),
+        project_ids: vec![proj_a.id.clone(), proj_b.id.clone()],
+        hint: String::new(),
+        enabled: true,
+    })
+    .unwrap();
+
+    // 1) 多项目任务处于 detecting 时删除其中一个项目：必须切回 pending 并由剩余有效项目完成分析，绝不永久卡死在 detecting
+    let m1 = mk_msg(
+        "sim:rev",
+        "d_rev",
+        "m_multi_1",
+        "u_wangwu",
+        "王五",
+        clock.now_ms(),
+        "请查一下项目A和项目B联动失败的原因",
+    );
+    fake.push_message(m1);
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": json!({
+                "action": "create",
+                "intent": "bug",
+                "title": "联动失败排查",
+                "projectIds": [proj_a.id, proj_b.id],
+                "needFallback": false,
+                "routingMode": "bound",
+                "routingReason": "涉及两个项目"
+            })
+            .to_string()
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    clock.advance_secs(15);
+    assert!(svc.poll_source(true).unwrap());
+    let todo = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_multi_1")
+        .unwrap();
+    assert_eq!(todo.status, "pending");
+
+    // 模拟在途 detecting 期间删除项目 A（利用 on_progress 回调确保此时任务确已进入 detecting）
+    let svc_for_hook = svc.clone();
+    let proj_a_id = proj_a.id.clone();
+    let deleted_once = Arc::new(AtomicBool::new(false));
+    let deleted_clone = deleted_once.clone();
+    // 第一次检测期间会先触发工具调用（进 on_progress），我们在回调中删除项目 A 并立即触发取消
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "list_files",
+                    "arguments": json!({"project": "项目A"}).to_string()
+                }
+            }]
+        }),
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+    }));
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "## 结论\n已排查\n\n## 建议回复\n已在项目B定位到原因。"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    let _ = svc
+        .run_one_detection_with_hook(|| {
+            if !deleted_clone.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                svc_for_hook.delete_project(&proj_a_id).unwrap();
+            }
+        })
+        .unwrap();
+    assert!(deleted_once.load(std::sync::atomic::Ordering::SeqCst));
+    let after_del = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == todo.id)
+        .unwrap();
+    assert_eq!(
+        after_del.status, "pending",
+        "多项目 detecting 任务删掉一个项目后必须重置为 pending 而非永久卡死在 detecting"
+    );
+    assert_eq!(after_del.project_ids, vec![proj_b.id.clone()]);
+
+    // 下一次检测使用剩余项目 B 正常跑完进入 reviewing
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "## 结论\n项目B排查完成\n\n## 建议回复\n已核实项目B逻辑。"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.run_one_detection().unwrap());
+    let final_todo = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == todo.id)
+        .unwrap();
+    assert_eq!(final_todo.status, "reviewing");
+
+    // 2) settings['model'] JSON 损坏（fail-closed base_url == ""）后保存新源时仍必须清空旧 API Key
+    let saved_init = svc
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("deepseek".into()),
+            base_url: "https://api.deepseek.com".into(),
+            model: "deepseek-chat".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(120),
+            api_key: Some("sk-old-secret-123456".into()),
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(saved_init.has_key);
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+        conn.execute(
+            "UPDATE settings SET value = '{corrupted-json' WHERE key = 'model'",
+            [],
+        )
+        .unwrap();
+    }
+    let saved_after_corrupt = svc
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("compatible".into()),
+            base_url: "https://new-gateway.example.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(120),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(
+        !saved_after_corrupt.has_key,
+        "旧配置损坏（base_url 为空）保存新源时必须 Fail-Closed 清空旧 API Key"
+    );
+
+    // 3) 停机取消打断在途 AI 分诊时：绝不得降级启发式建单，也不得写入 settled_messages 或推进游标
+    struct CancellingProvider {
+        svc_slot: Arc<std::sync::Mutex<Option<Arc<Service>>>>,
+    }
+    impl LlmProvider for CancellingProvider {
+        fn requires_endpoint_config(&self) -> bool {
+            false
+        }
+        fn chat(
+            &self,
+            _req: &ChatRequest<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> dingtalk_mate_core::Result<ChatReply> {
+            if let Some(svc) = self.svc_slot.lock().unwrap().as_ref() {
+                svc.shutdown();
+            }
+            Err(dingtalk_mate_core::CoreError::cancelled())
+        }
+        fn probe(
+            &self,
+            _settings: &dingtalk_mate_core::model::ModelSettings,
+            _api_key: &str,
+        ) -> dingtalk_mate_core::ModelProbe {
+            dingtalk_mate_core::ModelProbe {
+                ok: false,
+                latency_ms: Some(0),
+                message: "stub".into(),
+            }
+        }
+        fn fetch_models(
+            &self,
+            _base_url: &str,
+            _api_key: &str,
+        ) -> dingtalk_mate_core::Result<Vec<dingtalk_mate_core::RemoteModelInfo>> {
+            Ok(vec![])
+        }
+    }
+    let cancel_slot = Arc::new(std::sync::Mutex::new(None));
+    let cancel_provider = Arc::new(CancellingProvider {
+        svc_slot: cancel_slot.clone(),
+    });
+    let cancel_engine: Arc<dyn ReasoningEngine> = Arc::new(BuiltinEngine::new(cancel_provider));
+    let t_cancel = 1_736_300_000_000i64;
+    let cancel_fake = Arc::new(FakeSource::new(
+        "sim:cancel",
+        "simulator",
+        "模拟平台",
+        SelfIdentity {
+            id: "me".into(),
+            names: vec!["我".into()],
+        },
+    ));
+    cancel_fake.add_conversation(ChatConversation {
+        source: "sim:cancel".into(),
+        conv_id: "d_c".into(),
+        kind: ConvKind::Direct,
+        title: "赵六".into(),
+        peer_id: "u_zhao".into(),
+        member_count: 2,
+        last_active: t_cancel,
+        is_bot: false,
+    });
+    let cancel_clock = Arc::new(VirtualClock::new(t_cancel));
+    let cancel_data_dir = dir.path().join("cancel_data");
+    let cancel_svc = Arc::new(
+        Service::with_deps(
+            cancel_data_dir.as_path(),
+            "0.3.0",
+            cancel_clock.clone(),
+            cancel_engine,
+            Arc::new(SourceHub::new(vec![cancel_fake.clone()])),
+        )
+        .unwrap(),
+    );
+    *cancel_slot.lock().unwrap() = Some(cancel_svc.clone());
+    let cancel_proj = cancel_svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "取消测试项目".into(),
+            aliases: vec!["cancel_alias".into()],
+            path: repo_b.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    let msg_c_time = cancel_clock.now_ms();
+    let msg_c = mk_msg(
+        "sim:cancel",
+        "d_c",
+        "m_cancel_1",
+        "u_zhao",
+        "赵六",
+        msg_c_time,
+        "帮我排查下单接口偶发超时问题",
+    );
+    cancel_fake.push_message(msg_c);
+    cancel_clock.advance_secs(15);
+    let _ = cancel_svc.poll_source(true);
+    assert!(
+        cancel_svc.list_todos().unwrap().is_empty(),
+        "停机取消打断在途 AI 分诊时不得静默降级为启发式新建任务"
+    );
+    assert!(
+        cancel_svc.source_status().cursor_ms.unwrap_or(i64::MAX) <= msg_c_time,
+        "L2：停机取消后游标不得越过未结算消息时间戳（cursor={:?}, msg_time={msg_c_time}）",
+        cancel_svc.source_status().cursor_ms
+    );
+    {
+        let conn = rusqlite::Connection::open(cancel_data_dir.join("dingtalkmate.db")).unwrap();
+        let settled_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settled_messages WHERE msg_id = 'm_cancel_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(settled_cnt, 0, "L2：被取消的消息绝不可写入 settled_messages");
+    }
+    // 模拟应用重启：用正常 Provider 重新打开同一数据目录，验证 m_cancel_1 可重新被拉起；
+    // 同时验证 M3：LLM 返回项目别名（而非 UUID）可正常归一化为真实 Project.id 而非 unassigned。
+    let restart_provider = Arc::new(MockLlmProvider::from_replies(vec![Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": json!({
+                "action": "create",
+                "intent": "bug",
+                "title": "下单接口超时",
+                "projectIds": ["cancel_alias"],
+                "needFallback": false,
+                "routingMode": "all",
+                "routingReason": "匹配取消测试项目别名"
+            })
+            .to_string()
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    })]));
+    let restart_svc = Service::with_deps(
+        cancel_data_dir.as_path(),
+        "0.3.0",
+        cancel_clock.clone(),
+        Arc::new(BuiltinEngine::new(restart_provider.clone())),
+        Arc::new(SourceHub::new(vec![cancel_fake.clone()])),
+    )
+    .unwrap();
+    assert!(restart_svc.poll_source(true).unwrap());
+    let recovered = restart_svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_cancel_1")
+        .expect("L2：重启后被取消的 m_cancel_1 必须能重新被分诊建单");
+    assert_eq!(
+        recovered.status, "pending",
+        "M3：LLM 返回项目别名时必须归一化为真实项目 ID 而非误标 unassigned/stopped"
+    );
+    assert_eq!(recovered.project_ids, vec![cancel_proj.id.clone()]);
+
+    // 3.5) M2：项目修改路径后新目录暂不存在时，存量任务分析绝不得静默回退挂载旧 todo.project_path
+    let moved_dir = dir.path().join("moved_then_removed_dir");
+    fs::create_dir_all(&moved_dir).unwrap();
+    restart_svc
+        .save_project(ProjectInput {
+            id: Some(cancel_proj.id.clone()),
+            name: cancel_proj.name.clone(),
+            aliases: cancel_proj.aliases.clone(),
+            path: moved_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    fs::remove_dir_all(&moved_dir).unwrap();
+    restart_provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "## 结论\n不该执行到此处\n\n## 建议回复\n不该执行"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(restart_svc.run_one_detection().unwrap());
+    let after_move_fail = restart_svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == recovered.id)
+        .unwrap();
+    assert_eq!(
+        after_move_fail.status, "failed",
+        "M2：项目新目录不可访问时必须失败报错，绝不可静默回退读取历史 todo.project_path（repo_b）"
+    );
+
+    // 4) 钉钉图片白名单：父目录 DingTalk 下的符号链接子目录（如 Cache -> outside）必须被拒绝
+    #[cfg(all(unix, feature = "source-dingtalk"))]
+    {
+        let dt_root = dir.path().join("DingTalkData");
+        let acc_dir = dt_root.join("account_1");
+        let outside = dir.path().join("victim_home");
+        fs::create_dir_all(&acc_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dt_root.join("Cache")).unwrap();
+        let roots = dingtalk_mate_core::sources::dingtalk::allowed_image_roots_for(&acc_dir);
+        let canon_outside = fs::canonicalize(&outside).unwrap();
+        assert!(
+            !roots.iter().any(|r| r == &canon_outside || r.starts_with(&canon_outside)),
+            "符号链接指向父目录外的 Cache 不得进入图片白名单：{roots:?}"
+        );
+    }
 }

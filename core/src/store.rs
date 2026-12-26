@@ -26,8 +26,11 @@ use crate::{
 };
 
 pub const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION_NUM: u32 = 2;
 /// 推送型数据源默认本地消息缓存保留期（2 小时，覆盖 60 分钟上下文与合批/回补余量）。
 pub const INBOX_DEFAULT_RETENTION_MS: i64 = 2 * 60 * 60 * 1000;
+/// 已结算（跳过/过滤/外发拦截）消息持久化去重表默认保留期（7 天）。
+pub const SETTLED_DEFAULT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// 在锁外批量统计本地图片路径的文件字节数（不存在、目录或空文件记为 0），
 /// 保证 `AppStore` 持锁期间只做纯 SQLite 与内存比对，绝不跨磁盘 I/O 阻塞并发 RPC。
@@ -51,9 +54,10 @@ pub fn stat_image_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashMap
 fn image_slice_quality_with_sizes(paths: &[String], sizes: &HashMap<String, u64>) -> (usize, u64) {
     let mut valid = 0usize;
     let mut bytes = 0u64;
+    let mut seen: HashSet<&str> = HashSet::new();
     for p in paths {
         let trimmed = p.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !seen.insert(trimmed) {
             continue;
         }
         let len = sizes.get(trimmed).copied().unwrap_or(0);
@@ -98,6 +102,13 @@ pub struct StoredImageState {
     pub all_paths: Vec<String>,
     /// 直接对应的 `todos.images_json` 是否滞后于 `task_messages`（缺少 `msg_images` 中任意路径）。
     pub todo_out_of_sync: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ImageSyncBatchResult {
+    pub changed: usize,
+    /// 因首次补齐图片而从 `detecting` 重置为 `pending` 的任务 ID，调用方需立即取消其旧的在途检测。
+    pub requeued_detecting_todo_ids: Vec<String>,
 }
 
 fn parse_clean_images_json(raw: &str) -> Vec<String> {
@@ -341,9 +352,20 @@ CREATE TABLE IF NOT EXISTS inbox_messages (
   PRIMARY KEY (source, conv_id, msg_id)
 );
 
+-- 已结算（冷却/外发拦截/跳过且未建任务）消息的持久化去重表，避免重启或批内中断后重复分诊或绕过冷却。
+CREATE TABLE IF NOT EXISTS settled_messages (
+  source     TEXT NOT NULL,
+  conv_id    TEXT NOT NULL,
+  msg_id     TEXT NOT NULL,
+  settled_at INTEGER NOT NULL,
+  PRIMARY KEY (source, conv_id, msg_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_unique_target ON bindings(source, kind, target_id);
 CREATE INDEX IF NOT EXISTS idx_bindings_source_target ON bindings(source, kind, target_id);
 CREATE INDEX IF NOT EXISTS idx_todos_status ON todos(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_todos_status_updated ON todos(status, updated_at ASC);
+CREATE INDEX IF NOT EXISTS idx_todos_updated ON todos(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_todos_created ON todos(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_todos_source_cid ON todos(source, cid, status);
 CREATE INDEX IF NOT EXISTS idx_todos_source_cid_status_updated ON todos(source, cid, status, updated_at DESC);
@@ -351,11 +373,13 @@ CREATE INDEX IF NOT EXISTS idx_task_messages_task ON task_messages(task_id, msg_
 CREATE INDEX IF NOT EXISTS idx_triage_logs_source_cid_time ON triage_logs(source, cid, first_msg_time ASC);
 CREATE INDEX IF NOT EXISTS idx_triage_logs_todo ON triage_logs(target_todo_id);
 CREATE INDEX IF NOT EXISTS idx_triage_logs_created ON triage_logs(created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_detection_runs_todo_seq ON detection_runs(todo_id, run_seq);
 CREATE INDEX IF NOT EXISTS idx_detection_runs_todo ON detection_runs(todo_id, run_seq ASC);
 CREATE INDEX IF NOT EXISTS idx_detection_runs_created ON detection_runs(created_at);
 CREATE INDEX IF NOT EXISTS idx_inbox_source_time ON inbox_messages(source, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_inbox_conv_time ON inbox_messages(source, conv_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_inbox_received ON inbox_messages(source, received_at ASC);
+CREATE INDEX IF NOT EXISTS idx_settled_messages_at ON settled_messages(settled_at ASC);
 "#;
 
 const TODO_COLS: &str = "id, source, msg_key, msg_id, cid, conv_type, conv_title, sender_id, sender_name, \
@@ -388,30 +412,171 @@ fn read_schema_version(conn: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
-fn is_legacy_v1_db(path: &Path) -> Result<bool> {
+enum DbSchemaCheck {
+    Current,
+    EmptyOrNew,
+    LegacyV1,
+}
+
+fn check_db_schema(path: &Path) -> Result<DbSchemaCheck> {
     if !path.exists() {
-        return Ok(false);
+        return Ok(DbSchemaCheck::EmptyOrNew);
     }
     let meta = fs::metadata(path)?;
     if meta.len() == 0 {
-        return Ok(false);
+        return Ok(DbSchemaCheck::EmptyOrNew);
     }
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
-    let has_any_legacy_table = table_exists(&conn, "todos")?
+    let has_any_table = table_exists(&conn, "todos")?
         || table_exists(&conn, "rules")?
         || table_exists(&conn, "projects")?
-        || table_exists(&conn, "settings")?;
-    if !has_any_legacy_table {
-        return Ok(false);
+        || table_exists(&conn, "settings")?
+        || table_exists(&conn, "meta")?;
+    if !has_any_table {
+        return Ok(DbSchemaCheck::EmptyOrNew);
     }
-    let is_legacy = read_schema_version(&conn)?.as_deref() != Some(SCHEMA_VERSION);
-    if is_legacy {
-        // 将旧 v1 WAL 帧合入主库后再关闭连接并重命名，避免备份遗漏最近写入
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    if let Some(raw) = read_schema_version(&conn)? {
+        let trimmed = raw.trim();
+        let parsed = trimmed.parse::<u32>().map_err(|_| {
+            CoreError::msg(format!(
+                "无法识别数据库 schema_version=\"{trimmed}\"，为防止误清空数据已拒绝打开"
+            ))
+        })?;
+        if parsed > SCHEMA_VERSION_NUM {
+            return Err(CoreError::msg(format!(
+                "数据库版本（v{parsed}）高于当前程序支持的 v{SCHEMA_VERSION_NUM}，请升级应用后再打开，已拒绝降级覆写"
+            )));
+        }
+        if parsed == SCHEMA_VERSION_NUM {
+            return Ok(DbSchemaCheck::Current);
+        }
+    }
+    // 确认为旧版 v1（无 schema_version 或版本 < 2）：先强制校验 WAL checkpoint 完整落盘再关闭
+    let (busy, log, checkpointed): (i64, i64, i64) = conn.query_row(
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if busy != 0 || checkpointed != log {
+        return Err(CoreError::msg(format!(
+            "旧版数据库仍有并发连接占用（WAL checkpoint 未完成：busy={busy}, log={log}, checkpointed={checkpointed}），请关闭其他实例后重试"
+        )));
     }
     drop(conn);
-    Ok(is_legacy)
+    Ok(DbSchemaCheck::LegacyV1)
+}
+
+fn set_private_db_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(0o600);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let target = append_file_suffix(path, suffix);
+            if target.exists() {
+                let _ = fs::set_permissions(&target, mode.clone());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn acquire_migration_lock(path: &Path) -> Result<fs::File> {
+    let lock_path = append_file_suffix(path, ".migrate.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)?;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            f
+        }
+        #[cfg(not(unix))]
+        {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?
+        }
+    };
+    file.lock()
+        .map_err(|e| CoreError::msg(format!("获取数据库初始化文件锁失败：{e}")))?;
+    Ok(file)
+}
+
+fn index_exists(conn: &Connection, index_name: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1",
+            params![index_name],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn ensure_v2_extensions(conn: &Connection) -> Result<()> {
+    let needs_settled = !table_exists(conn, "settled_messages")?;
+    let needs_todos_idx = !index_exists(conn, "idx_todos_updated")?;
+    let needs_bindings_uniq = !index_exists(conn, "idx_bindings_unique_target")?;
+    let needs_runs_uniq = !index_exists(conn, "idx_detection_runs_todo_seq")?;
+    if !needs_settled && !needs_todos_idx && !needs_bindings_uniq && !needs_runs_uniq {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if needs_settled {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settled_messages (
+               source     TEXT NOT NULL,
+               conv_id    TEXT NOT NULL,
+               msg_id     TEXT NOT NULL,
+               settled_at INTEGER NOT NULL,
+               PRIMARY KEY (source, conv_id, msg_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_settled_messages_at ON settled_messages(settled_at ASC);",
+        )?;
+    }
+    if needs_todos_idx {
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_todos_updated ON todos(updated_at DESC);")?;
+    }
+    if needs_bindings_uniq {
+        // 先收敛历史可能存在的重复 (source, kind, target_id) 行（保留最新 updated_at），再建唯一索引
+        tx.execute_batch(
+            "DELETE FROM bindings WHERE rowid NOT IN (
+               SELECT keep_rowid FROM (
+                 SELECT rowid AS keep_rowid,
+                        ROW_NUMBER() OVER (PARTITION BY source, kind, target_id ORDER BY updated_at DESC, rowid DESC) AS rn
+                 FROM bindings
+               ) WHERE rn = 1
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_unique_target ON bindings(source, kind, target_id);",
+        )?;
+    }
+    if needs_runs_uniq {
+        tx.execute_batch(
+            "DELETE FROM detection_runs WHERE rowid NOT IN (
+               SELECT MAX(rowid) FROM detection_runs GROUP BY todo_id, run_seq
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_detection_runs_todo_seq ON detection_runs(todo_id, run_seq);",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn append_file_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
@@ -550,6 +715,31 @@ pub struct InboxMessageRecord {
     pub received_at: i64,
 }
 
+/// 原子新建任务时一起落库的合批后续消息。
+#[derive(Debug, Clone)]
+pub struct ExtraTaskMessage<'a> {
+    pub msg_ref: &'a MsgRef,
+    pub sender_id: &'a str,
+    pub sender_name: &'a str,
+    pub is_mine: bool,
+    pub content: &'a str,
+    pub reply_body: &'a str,
+    pub msg_time: i64,
+    pub auto_merged: bool,
+    pub images: &'a [String],
+}
+
+/// 原子创建任务参数（单事务校验占有、建任务、设初始状态、回补前文并写入合批全部消息）。
+pub struct CreateTodoAtomicParams<'a> {
+    pub todo: &'a NewTodo,
+    pub initial_status: &'a str,
+    pub first_msg_content: &'a str,
+    pub first_msg_reply_body: &'a str,
+    pub first_msg_images: &'a [String],
+    pub preceding: &'a [PrecedingMessage],
+    pub extra_messages: &'a [ExtraTaskMessage<'a>],
+}
+
 pub struct AppStore {
     conn: Connection,
     clock: Arc<dyn Clock>,
@@ -561,36 +751,39 @@ impl AppStore {
     }
 
     pub fn open_with_clock(path: &Path, clock: Arc<dyn Clock>) -> Result<Self> {
-        if is_legacy_v1_db(path)? {
-            backup_legacy_db(path, clock.now_ms())?;
+        let _mig_lock = acquire_migration_lock(path)?;
+        match check_db_schema(path)? {
+            DbSchemaCheck::LegacyV1 => {
+                backup_legacy_db(path, clock.now_ms())?;
+            }
+            DbSchemaCheck::Current | DbSchemaCheck::EmptyOrNew => {}
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
+        )?;
         let already_v2 = read_schema_version(&conn)?.as_deref() == Some(SCHEMA_VERSION);
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         }
         if !already_v2 {
-            // 将建表 DDL 与写入 schema_version 置于同一写事务，避免并发打开观察到中间态
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            let init_res = (|| -> Result<()> {
-                conn.execute_batch(SCHEMA_V2)?;
-                conn.execute(
-                    "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![SCHEMA_VERSION],
-                )?;
-                Ok(())
-            })();
-            match init_res {
-                Ok(()) => conn.execute_batch("COMMIT;")?,
-                Err(err) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(err);
-                }
-            }
+            // 将建表 DDL 与写入 schema_version 置于同一 BEGIN IMMEDIATE 写事务，避免并发打开观察到中间态
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            tx.execute_batch(SCHEMA_V2)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
+            tx.commit()?;
+        } else {
+            ensure_v2_extensions(&conn)?;
         }
+        set_private_db_permissions(path);
         Ok(Self { conn, clock })
     }
 
@@ -600,7 +793,9 @@ impl AppStore {
             return Self::open_with_clock(path, clock);
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
+        )?;
         if read_schema_version(&conn)?.as_deref() != Some(SCHEMA_VERSION) {
             drop(conn);
             return Self::open_with_clock(path, clock);
@@ -624,8 +819,19 @@ impl AppStore {
         Ok(Self { conn, clock })
     }
 
-    pub fn conn(&self) -> &Connection {
-        &self.conn
+    /// 统一 RAII `BEGIN IMMEDIATE` 写事务助手：提前持有写锁，配合 `busy_timeout` 杜绝 `DEFERRED` 升级锁抛
+    /// `SQLITE_BUSY_SNAPSHOT`，并在任何早退或提交失败时自动回滚防止连接永久锁死在未提交事务中。
+    fn begin_immediate(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+    }
+
+    /// 启动恢复：把上次异常退出时停留在 `detecting` 状态的任务重新放回 `pending` 队列。
+    pub fn reset_stale_detecting_todos(&self) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE todos SET status = 'pending', status_version = status_version + 1 WHERE status = 'detecting'",
+            [],
+        )?;
+        Ok(changed)
     }
 
     fn now(&self) -> i64 {
@@ -641,7 +847,11 @@ impl AppStore {
             })
             .optional()?;
         let settings = match raw {
-            Some(text) => serde_json::from_str::<Settings>(&text).unwrap_or_default(),
+            Some(text) => serde_json::from_str::<Settings>(&text).map_err(|e| {
+                CoreError::msg(format!(
+                    "应用设置 JSON 已损坏，为防止静默回退覆盖配置已拒绝加载：{e}"
+                ))
+            })?,
             None => Settings::default(),
         };
         Ok(settings.sanitized())
@@ -669,7 +879,11 @@ impl AppStore {
             )
             .optional()?;
         let model = match raw {
-            Some(text) => serde_json::from_str::<ModelSettings>(&text).unwrap_or_default(),
+            Some(text) => serde_json::from_str::<ModelSettings>(&text).map_err(|e| {
+                CoreError::msg(format!(
+                    "模型配置 JSON 已损坏，为防止静默回退到第三方默认端点泄露密钥已拒绝加载：{e}"
+                ))
+            })?,
             None => ModelSettings::default(),
         };
         Ok(model.sanitized())
@@ -707,14 +921,46 @@ impl AppStore {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ settled_messages (持久化去重)
+    pub fn is_settled_message(&self, msg_ref: &MsgRef) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM settled_messages WHERE source = ?1 AND conv_id = ?2 AND msg_id = ?3",
+                params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn mark_settled_message(&self, msg_ref: &MsgRef) -> Result<()> {
+        let now = self.now();
+        self.conn.execute(
+            "INSERT INTO settled_messages (source, conv_id, msg_id, settled_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(source, conv_id, msg_id) DO UPDATE SET settled_at = excluded.settled_at",
+            params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_settled_messages(&self, older_than_ms: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM settled_messages WHERE settled_at < ?1",
+            params![older_than_ms],
+        )?)
+    }
+
     // ------------------------------------------------------------------ projects
     pub fn list_projects(&self) -> Result<Vec<Project>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, aliases_json, path, notes, created_at, updated_at \
              FROM projects ORDER BY updated_at DESC",
         )?;
-        let rows = stmt.query_map([], row_to_project)?;
-        Ok(rows.flatten().collect())
+        let rows = stmt
+            .query_map([], row_to_project)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
@@ -788,9 +1034,94 @@ impl AppStore {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        let _ = self.delete_project_and_revoke_todos(id)?;
         Ok(())
+    }
+
+    /// 在单个 `BEGIN IMMEDIATE` 事务中删除项目并同步撤销所有非终态任务对该项目目录的读权限，
+    /// 返回需要通知取消正在运行 AI 分析的任务 ID 列表。
+    pub fn delete_project_and_revoke_todos(&self, id: &str) -> Result<Vec<String>> {
+        let tx = self.begin_immediate()?;
+        let deleted_path: Option<String> = tx
+            .query_row(
+                "SELECT path FROM projects WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+
+        // 查询剩余项目路径映射，以便多项目任务回退到剩余有效项目的目录
+        let remaining_paths: HashMap<String, String> = {
+            let mut stmt = tx.prepare("SELECT id, path FROM projects")?;
+            let pairs = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            pairs.into_iter().collect()
+        };
+
+        let affected_todos: Vec<(String, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, status, project_ids_json, project_path FROM todos \
+                 WHERE status NOT IN ('done', 'voided', 'ignored')",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let now = self.now();
+        let mut to_cancel = Vec::new();
+        for (todo_id, status, pids_json, proj_path) in affected_todos {
+            let mut pids: Vec<String> = serde_json::from_str(&pids_json).unwrap_or_default();
+            let had_id = pids.iter().any(|p| p == id);
+            let had_path = deleted_path
+                .as_deref()
+                .is_some_and(|dp| !dp.is_empty() && proj_path == dp);
+            if !had_id && !had_path {
+                continue;
+            }
+            pids.retain(|p| p != id && remaining_paths.contains_key(p));
+            let next_pids_json = serde_json::to_string(&pids)?;
+            let next_path = pids
+                .first()
+                .and_then(|pid| remaining_paths.get(pid))
+                .cloned()
+                .unwrap_or_default();
+            let should_stop = pids.is_empty() && matches!(status.as_str(), "pending" | "detecting");
+            if should_stop || status == "detecting" {
+                to_cancel.push(todo_id.clone());
+            }
+            if pids.is_empty() {
+                let next_status = if should_stop { "stopped" } else { status.as_str() };
+                tx.execute(
+                    "UPDATE todos SET project_ids_json = '[]', project_path = '', routing_mode = 'unassigned', \
+                     status = ?2, updated_at = ?3, status_version = status_version + 1 WHERE id = ?1",
+                    params![todo_id, next_status, now],
+                )?;
+            } else {
+                // 若任务正在 detecting 且仍有剩余有效项目，将状态重置为 pending 并递增 status_version：
+                // 旧分析被取消后因版本不匹配不会覆写状态，Worker 会立即用剩余有效项目重新分析，杜绝永久卡死在 detecting。
+                let next_status = if status == "detecting" {
+                    "pending"
+                } else {
+                    status.as_str()
+                };
+                tx.execute(
+                    "UPDATE todos SET project_ids_json = ?2, project_path = ?3, status = ?4, updated_at = ?5, \
+                     status_version = status_version + 1 WHERE id = ?1",
+                    params![todo_id, next_pids_json, next_path, next_status, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_cancel)
     }
 
     // ------------------------------------------------------------------ bindings (M:N, scoped by source)
@@ -798,12 +1129,14 @@ impl AppStore {
         let mut stmt = self
             .conn
             .prepare("SELECT project_id, source FROM binding_projects WHERE binding_id = ?1")?;
-        let rows = stmt.query_map(params![binding_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
+        let rows = stmt
+            .query_map(params![binding_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut ids = Vec::new();
         let mut auto_ids = Vec::new();
-        for (pid, source) in rows.flatten() {
+        for (pid, source) in rows {
             if source == "auto" {
                 auto_ids.push(pid.clone());
             }
@@ -833,8 +1166,7 @@ impl AppStore {
                     updated_at: row.get(8)?,
                 })
             })?
-            .flatten()
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
 
         if raw.is_empty() {
@@ -845,7 +1177,7 @@ impl AppStore {
             .conn
             .prepare("SELECT binding_id, project_id, source FROM binding_projects")?;
         let mut by_binding: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
-        for row in bp_stmt
+        let bp_rows = bp_stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -853,8 +1185,8 @@ impl AppStore {
                     r.get::<_, String>(2)?,
                 ))
             })?
-            .flatten()
-        {
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in bp_rows {
             let entry = by_binding.entry(row.0).or_default();
             if row.2 == "auto" {
                 entry.1.push(row.1.clone());
@@ -930,7 +1262,7 @@ impl AppStore {
             _ => None,
         };
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         let id = if let Some(old) = existing {
             let source = explicit_source.unwrap_or(old.source.as_str());
             tx.execute(
@@ -949,33 +1281,56 @@ impl AppStore {
             old.id
         } else {
             let source = explicit_source.unwrap_or(DEFAULT_DINGTALK_SOURCE_ID);
-            let id = Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO bindings (id, source, kind, target_id, target_name, hint, enabled, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    id,
-                    source,
-                    kind,
-                    target_id,
-                    input.target_name.trim(),
-                    hint,
-                    if input.enabled { 1 } else { 0 },
-                    now,
-                    now
-                ],
-            )?;
-            id
+            // 若同 (source, kind, target_id) 已存在记录，执行平滑更新而非唯一约束报错
+            let duplicate_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM bindings WHERE source = ?1 AND kind = ?2 AND target_id = ?3 LIMIT 1",
+                    params![source, kind, target_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(dup_id) = duplicate_id {
+                tx.execute(
+                    "UPDATE bindings SET target_name=?2, hint=?3, enabled=?4, updated_at=?5 WHERE id=?1",
+                    params![
+                        dup_id,
+                        input.target_name.trim(),
+                        hint,
+                        if input.enabled { 1 } else { 0 },
+                        now
+                    ],
+                )?;
+                dup_id
+            } else {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO bindings (id, source, kind, target_id, target_name, hint, enabled, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        source,
+                        kind,
+                        target_id,
+                        input.target_name.trim(),
+                        hint,
+                        if input.enabled { 1 } else { 0 },
+                        now,
+                        now
+                    ],
+                )?;
+                id
+            }
         };
 
         let existing_sources: HashMap<String, String> = {
             let mut stmt = tx
                 .prepare("SELECT project_id, source FROM binding_projects WHERE binding_id = ?1")?;
-            stmt.query_map(params![id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .flatten()
-            .collect()
+            let pairs = stmt
+                .query_map(params![id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            pairs.into_iter().collect()
         };
         tx.execute(
             "DELETE FROM binding_projects WHERE binding_id = ?1",
@@ -1009,7 +1364,7 @@ impl AppStore {
             .ok_or_else(|| CoreError::msg("保存关联失败"))
     }
 
-    /// 将兜底 / 改派命中的项目自动沉淀到对应数据源的群聊或联系人关联中（source = auto）。
+    /// 将兜底 / 改派命中的项目自动沉淀到对应数据源的群聊或联系人关联中（source = auto，单事务原子提交）。
     pub fn add_auto_binding_projects(
         &self,
         source: &str,
@@ -1019,14 +1374,14 @@ impl AppStore {
         match_target_ids: &[String],
         project_ids: &[String],
     ) -> Result<Option<Binding>> {
+        let tx = self.begin_immediate()?;
         let mut wanted: Vec<String> = Vec::new();
         for pid in project_ids {
             let pid = pid.trim();
             if pid.is_empty() || wanted.iter().any(|x| x == pid) {
                 continue;
             }
-            let exists = self
-                .conn
+            let exists = tx
                 .query_row("SELECT 1 FROM projects WHERE id = ?1", params![pid], |_| {
                     Ok(())
                 })
@@ -1041,20 +1396,22 @@ impl AppStore {
         }
 
         let existing: Option<(String, String, bool)> = {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT id, target_id, target_name, enabled FROM bindings \
                  WHERE source = ?1 AND kind = ?2 ORDER BY updated_at DESC",
             )?;
-            let rows = stmt.query_map(params![source, kind], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)? != 0,
-                ))
-            })?;
+            let rows = stmt
+                .query_map(params![source, kind], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut found = None;
-            for row in rows.flatten() {
+            for row in rows {
                 let matches = row.1 == target_id || match_target_ids.iter().any(|m| m == &row.1);
                 if matches {
                     found = Some((row.0, row.2, row.3));
@@ -1072,7 +1429,7 @@ impl AppStore {
                 }
                 let mut added = false;
                 for pid in &wanted {
-                    let changed = self.conn.execute(
+                    let changed = tx.execute(
                         "INSERT OR IGNORE INTO binding_projects (binding_id, project_id, source) \
                          VALUES (?1, ?2, 'auto')",
                         params![id, pid],
@@ -1082,7 +1439,7 @@ impl AppStore {
                     }
                 }
                 if added || existing_name.trim().is_empty() {
-                    self.conn.execute(
+                    tx.execute(
                         "UPDATE bindings SET target_name = CASE WHEN TRIM(target_name) = '' THEN ?2 ELSE target_name END, \
                          updated_at = ?3 WHERE id = ?1",
                         params![id, target_name.trim(), now],
@@ -1097,13 +1454,13 @@ impl AppStore {
                 } else {
                     target_name.trim()
                 };
-                self.conn.execute(
+                tx.execute(
                     "INSERT INTO bindings (id, source, kind, target_id, target_name, hint, enabled, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, '', 1, ?6, ?6)",
                     params![id, source, kind, target_id, name, now],
                 )?;
                 for pid in &wanted {
-                    self.conn.execute(
+                    tx.execute(
                         "INSERT OR IGNORE INTO binding_projects (binding_id, project_id, source) \
                          VALUES (?1, ?2, 'auto')",
                         params![id, pid],
@@ -1112,6 +1469,7 @@ impl AppStore {
                 id
             }
         };
+        tx.commit()?;
         self.get_binding(&binding_id)
     }
 
@@ -1141,7 +1499,7 @@ impl AppStore {
         list: &[ConversationInfo],
     ) -> Result<()> {
         let now = self.now();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         tx.execute("DELETE FROM conversations WHERE source = ?1", params![source])?;
         {
             let mut stmt = tx.prepare(
@@ -1170,18 +1528,20 @@ impl AppStore {
             "SELECT source, cid, type, title, other_uid, member_count, last_modify \
              FROM conversations ORDER BY last_modify DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ConversationInfo {
-                source: row.get(0)?,
-                cid: row.get(1)?,
-                conv_type: row.get(2)?,
-                title: row.get(3)?,
-                other_uid: row.get(4)?,
-                member_count: row.get(5)?,
-                last_modify: row.get(6)?,
-            })
-        })?;
-        Ok(rows.flatten().collect())
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ConversationInfo {
+                    source: row.get(0)?,
+                    cid: row.get(1)?,
+                    conv_type: row.get(2)?,
+                    title: row.get(3)?,
+                    other_uid: row.get(4)?,
+                    member_count: row.get(5)?,
+                    last_modify: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     // ------------------------------------------------------------------ task messages
@@ -1191,8 +1551,10 @@ impl AppStore {
              content, reply_body, msg_time, auto_merged, images_json \
              FROM task_messages WHERE task_id = ?1 ORDER BY msg_time ASC",
         )?;
-        let rows = stmt.query_map(params![task_id], row_to_task_message)?;
-        Ok(rows.flatten().collect())
+        let rows = stmt
+            .query_map(params![task_id], row_to_task_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn has_msg_ref(&self, msg_ref: &MsgRef) -> Result<bool> {
@@ -1232,6 +1594,21 @@ impl AppStore {
             .optional()?)
     }
 
+    /// 触发消息的 `MsgRef` 对应的待办 `(id, status)`（用于前文回补时跳过 `ignored`/`voided` 终态任务）。
+    pub fn todo_id_and_status_by_msg_ref(
+        &self,
+        msg_ref: &MsgRef,
+    ) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, status FROM todos WHERE source = ?1 AND cid = ?2 AND msg_id = ?3",
+                params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn has_self_message_before(&self, task_id: &str, before_ms: i64) -> Result<bool> {
         let found: Option<i64> = self
             .conn
@@ -1249,10 +1626,14 @@ impl AppStore {
         task_id: &str,
         messages: &[PrecedingMessage],
     ) -> Result<usize> {
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.begin_immediate()?;
         let mut inserted = 0usize;
         for m in messages {
             let images_json = serde_json::to_string(&m.images)?;
-            let changed = self.conn.execute(
+            let changed = tx.execute(
                 "INSERT OR IGNORE INTO task_messages \
                  (id, task_id, source, cid, msg_id, msg_key, sender_id, sender_name, is_mine, content, reply_body, msg_time, auto_merged, images_json) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, 0, ?12)",
@@ -1273,6 +1654,7 @@ impl AppStore {
             )?;
             inserted += changed;
         }
+        tx.commit()?;
         Ok(inserted)
     }
 
@@ -1290,9 +1672,10 @@ impl AppStore {
         auto_merged: bool,
         images: &[String],
     ) -> Result<bool> {
+        let tx = self.begin_immediate()?;
         let id = Uuid::new_v4().to_string();
         let images_json = serde_json::to_string(images)?;
-        let inserted = self.conn.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO task_messages \
              (id, task_id, source, cid, msg_id, msg_key, sender_id, sender_name, is_mine, content, reply_body, msg_time, auto_merged, images_json) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -1315,13 +1698,13 @@ impl AppStore {
         )?;
         if inserted > 0 {
             let now = self.now();
-            self.conn.execute(
-                "UPDATE todos SET updated_at = ?2 WHERE id = ?1",
+            tx.execute(
+                "UPDATE todos SET updated_at = CASE WHEN status IN ('done', 'voided', 'ignored') THEN updated_at ELSE ?2 END WHERE id = ?1",
                 params![task_id, now],
             )?;
-            return Ok(true);
         }
-        Ok(false)
+        tx.commit()?;
+        Ok(inserted > 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1393,21 +1776,49 @@ impl AppStore {
         requeue: bool,
         images: &[String],
     ) -> Result<Todo> {
-        let inserted = self.insert_task_message_with_images(
-            task_id,
-            msg_ref,
-            sender_id,
-            sender_name,
-            is_mine,
-            content,
-            reply_body,
-            msg_time,
-            auto_merged,
-            images,
+        let tx = self.begin_immediate()?;
+        let id = Uuid::new_v4().to_string();
+        let images_json = serde_json::to_string(images)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO task_messages \
+             (id, task_id, source, cid, msg_id, msg_key, sender_id, sender_name, is_mine, content, reply_body, msg_time, auto_merged, images_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                id,
+                task_id,
+                msg_ref.source,
+                msg_ref.conv_id,
+                msg_ref.msg_id,
+                msg_ref.display_key(),
+                sender_id,
+                sender_name,
+                if is_mine { 1 } else { 0 },
+                content,
+                reply_body,
+                msg_time,
+                if auto_merged { 1 } else { 0 },
+                images_json
+            ],
         )?;
-        if inserted && requeue {
-            self.requeue_todo_for_followup(task_id)?;
+        if inserted > 0 {
+            let now = self.now();
+            tx.execute(
+                "UPDATE todos SET updated_at = CASE WHEN status IN ('done', 'voided', 'ignored') THEN updated_at ELSE ?2 END WHERE id = ?1",
+                params![task_id, now],
+            )?;
+            if requeue {
+                tx.execute(
+                    "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
+                     status_version = status_version + 1 \
+                     WHERE id = ?1 \
+                       AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
+                       AND (trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
+                            OR trim(COALESCE(project_path, '')) != '')",
+                    params![task_id, now],
+                )?;
+            }
         }
+        tx.commit()?;
         self.require_todo(task_id)
     }
 
@@ -1504,44 +1915,37 @@ impl AppStore {
         self.sync_message_images_with_sizes(msg_ref, images, &sizes, false)
     }
 
-    /// 单事务批量应用已在锁外完成磁盘 `stat_image_paths` 预检的图片补齐/升级（锁内零磁盘 I/O）。
+    /// 单事务批量应用已在锁外完成磁盘 `stat_image_paths` 预检的图片补齐/升级（RAII `BEGIN IMMEDIATE`，锁内零磁盘 I/O）。
     pub fn sync_message_images_batch(
         &self,
         updates: &[(MsgRef, Vec<String>)],
         sizes: &HashMap<String, u64>,
         allow_requeue_on_initial: bool,
-    ) -> Result<usize> {
+    ) -> Result<ImageSyncBatchResult> {
         if updates.is_empty() {
-            return Ok(0);
+            return Ok(ImageSyncBatchResult::default());
         }
-        self.conn.execute_batch("SAVEPOINT sync_msg_images")?;
-        let res = (|| -> Result<usize> {
-            let mut changed = 0usize;
-            for (msg_ref, images) in updates {
-                if self.sync_message_images_with_sizes(
-                    msg_ref,
-                    images,
-                    sizes,
-                    allow_requeue_on_initial,
-                )? {
-                    changed += 1;
+        let tx = self.begin_immediate()?;
+        let mut res = ImageSyncBatchResult::default();
+        for (msg_ref, images) in updates {
+            let (changed, requeued_detecting_id) = self.sync_message_images_in_conn(
+                &tx,
+                msg_ref,
+                images,
+                sizes,
+                allow_requeue_on_initial,
+            )?;
+            if changed {
+                res.changed += 1;
+            }
+            if let Some(tid) = requeued_detecting_id {
+                if !res.requeued_detecting_todo_ids.contains(&tid) {
+                    res.requeued_detecting_todo_ids.push(tid);
                 }
             }
-            Ok(changed)
-        })();
-        match res {
-            Ok(changed) => {
-                self.conn
-                    .execute_batch("RELEASE SAVEPOINT sync_msg_images")?;
-                Ok(changed)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch(
-                    "ROLLBACK TO SAVEPOINT sync_msg_images; RELEASE SAVEPOINT sync_msg_images",
-                );
-                Err(err)
-            }
         }
+        tx.commit()?;
+        Ok(res)
     }
 
     fn sync_message_images_with_sizes(
@@ -1551,26 +1955,45 @@ impl AppStore {
         sizes: &HashMap<String, u64>,
         allow_requeue_on_initial: bool,
     ) -> Result<bool> {
-        let cleaned: Vec<String> = images
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let tx = self.begin_immediate()?;
+        let (changed, _) = self.sync_message_images_in_conn(
+            &tx,
+            msg_ref,
+            images,
+            sizes,
+            allow_requeue_on_initial,
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn sync_message_images_in_conn(
+        &self,
+        conn: &Connection,
+        msg_ref: &MsgRef,
+        images: &[String],
+        sizes: &HashMap<String, u64>,
+        allow_requeue_on_initial: bool,
+    ) -> Result<(bool, Option<String>)> {
+        let mut cleaned: Vec<String> = Vec::new();
+        for s in images {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !cleaned.iter().any(|x| x == trimmed) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
         if cleaned.is_empty() || image_slice_quality_with_sizes(&cleaned, sizes).0 == 0 {
-            return Ok(false);
+            return Ok((false, None));
         }
 
-        let direct_todo: Option<(String, String)> = self
-            .conn
+        let direct_todo: Option<(String, String)> = conn
             .query_row(
                 "SELECT id, images_json FROM todos WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 LIMIT 1",
                 params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let task_msg: Option<(String, String, String)> = self
-            .conn
+        let task_msg: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT id, task_id, images_json FROM task_messages WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 LIMIT 1",
                 params![msg_ref.source, msg_ref.conv_id, msg_ref.msg_id],
@@ -1579,7 +2002,7 @@ impl AppStore {
             .optional()?;
 
         if direct_todo.is_none() && task_msg.is_none() {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         let mut any_changed = false;
@@ -1588,13 +2011,13 @@ impl AppStore {
         let mut msg_upgraded = false;
 
         if let Some((tm_id, _, tm_images_json)) = &task_msg {
-            let old_tm: Vec<String> = serde_json::from_str(tm_images_json).unwrap_or_default();
+            let old_tm: Vec<String> = parse_clean_images_json(tm_images_json);
             if should_upgrade_images_with_sizes(&old_tm, &cleaned, sizes) {
                 if old_tm.is_empty() {
                     initial_backfill = true;
                 }
                 let next_json = serde_json::to_string(&cleaned)?;
-                let changed = self.conn.execute(
+                let changed = conn.execute(
                     "UPDATE task_messages SET images_json = ?2 WHERE id = ?1",
                     params![tm_id, next_json],
                 )?;
@@ -1615,20 +2038,18 @@ impl AppStore {
                     merge_replaced_images(&old_todo, &old_msg_images, &cleaned)
                 } else if !cleaned.iter().all(|p| old_todo.iter().any(|o| o == p)) {
                     // 兜底修复：task_messages 已是新路径，但历史 todos.images_json 仍滞留在旧路径。
-                    // 通过排除同任务兄弟消息占用的路径，精准替换本条消息遗留的旧路径，避免新旧两张图并存。
+                    // 向上传播 SQLite 错误而非吞错，防止查询失败时误把兄弟消息图片视作陈旧路径清空。
                     let mut sibling_paths: HashSet<String> = HashSet::new();
-                    if let Ok(mut stmt) = self.conn.prepare(
+                    let mut stmt = conn.prepare(
                         "SELECT images_json FROM task_messages \
                          WHERE task_id = ?1 AND id != ?2 AND images_json != '[]'",
-                    ) {
-                        if let Ok(rows) =
-                            stmt.query_map(params![todo_id, tm_id], |r| r.get::<_, String>(0))
-                        {
-                            for raw in rows.flatten() {
-                                for p in parse_clean_images_json(&raw) {
-                                    sibling_paths.insert(p);
-                                }
-                            }
+                    )?;
+                    let sibling_rows = stmt
+                        .query_map(params![todo_id, tm_id], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for raw in sibling_rows {
+                        for p in parse_clean_images_json(&raw) {
+                            sibling_paths.insert(p);
                         }
                     }
                     let stale_for_this_msg: Vec<String> = old_todo
@@ -1648,7 +2069,7 @@ impl AppStore {
                     initial_backfill = true;
                 }
                 let next_json = serde_json::to_string(&candidate_todo)?;
-                let changed = self.conn.execute(
+                let changed = conn.execute(
                     "UPDATE todos SET images_json = ?2 WHERE id = ?1",
                     params![todo_id, next_json],
                 )?;
@@ -1657,11 +2078,8 @@ impl AppStore {
                 }
             }
         } else if msg_upgraded && !old_msg_images.is_empty() {
-            // 合批触发消息中非首条消息发生模糊图 -> 高清图升级时，同步替换父 todo.images_json 中的旧路径
-            // （后续追问消息的图片仅归属对应 task_messages 行，原样保留不混入触发批次 todos.images_json）。
             if let Some((_, parent_task_id, _)) = &task_msg {
-                if let Some(parent_json) = self
-                    .conn
+                if let Some(parent_json) = conn
                     .query_row(
                         "SELECT images_json FROM todos WHERE id = ?1",
                         params![parent_task_id],
@@ -1669,17 +2087,16 @@ impl AppStore {
                     )
                     .optional()?
                 {
-                    let old_parent: Vec<String> =
-                        serde_json::from_str(&parent_json).unwrap_or_default();
+                    let old_parent: Vec<String> = parse_clean_images_json(&parent_json);
                     if old_parent.iter().any(|p| old_msg_images.contains(p)) {
                         let next_parent =
                             merge_replaced_images(&old_parent, &old_msg_images, &cleaned);
                         if should_upgrade_images_with_sizes(&old_parent, &next_parent, sizes) {
                             let next_json = serde_json::to_string(&next_parent)?;
-                            let _ = self.conn.execute(
+                            conn.execute(
                                 "UPDATE todos SET images_json = ?2 WHERE id = ?1",
                                 params![parent_task_id, next_json],
-                            );
+                            )?;
                         }
                     }
                 }
@@ -1687,31 +2104,46 @@ impl AppStore {
         }
 
         if !any_changed {
-            return Ok(false);
+            return Ok((false, None));
         }
 
-        // 仅当任务原本 0 张图首次补齐图片且允许重入队时，才触发重新分析；
+        // 仅当任务原本 0 张图首次补齐图片且允许重入队时，才触发重新分析（严格校验项目有效）；
         // 模糊预览图升级为高清缓存图时静默刷新路径，绝不额外消耗 Token。
+        let mut requeued_detecting_id = None;
         if initial_backfill && allow_requeue_on_initial {
             let target_task_id = direct_todo
                 .as_ref()
                 .map(|(id, _)| id.as_str())
                 .or_else(|| task_msg.as_ref().map(|(_, tid, _)| tid.as_str()));
             if let Some(task_id) = target_task_id {
+                let was_detecting = conn
+                    .query_row(
+                        "SELECT status FROM todos WHERE id = ?1",
+                        params![task_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .as_deref()
+                    == Some("detecting");
                 let now = self.now();
-                let _ = self.conn.execute(
+                let requeued = conn.execute(
                     "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
                      status_version = status_version + 1 \
-                     WHERE id = ?1 AND status IN ('reviewing', 'failed')",
+                     WHERE id = ?1 AND status IN ('reviewing', 'failed', 'detecting') \
+                       AND (trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
+                            OR trim(COALESCE(project_path, '')) != '')",
                     params![task_id, now],
-                );
+                )?;
+                if requeued > 0 && was_detecting {
+                    requeued_detecting_id = Some(task_id.to_string());
+                }
             }
         }
-        Ok(true)
+        Ok((true, requeued_detecting_id))
     }
 
     /// 列出近期非忽略任务中含有图片（或文本含 `[图片]`）的消息引用及其图片存储状态，
-    /// 供轮询快照时按单条消息自身路径跳过未变更消息，并在锁外预检本地高清缓存后静默升级。
+    /// 批量拉取 task_messages 与 todos 路径消除 N+1 逐条查询。
     pub fn list_recent_image_candidates(
         &self,
         source_id: &str,
@@ -1721,33 +2153,99 @@ impl AppStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let lim = limit.min(i64::MAX as usize) as i64;
         let mut stmt = self.conn.prepare(
-            "SELECT cid, msg_id FROM ( \
-                 SELECT m.cid AS cid, m.msg_id AS msg_id, MAX(m.msg_time) AS t \
+            "SELECT cid, msg_id, tm_task_id, tm_images, todo_images, parent_images FROM ( \
+                 SELECT m.cid AS cid, m.msg_id AS msg_id, m.task_id AS tm_task_id, \
+                        m.images_json AS tm_images, NULL AS todo_images, td.images_json AS parent_images, \
+                        m.msg_time AS t \
                  FROM task_messages m \
                  JOIN todos td ON td.id = m.task_id \
                  WHERE m.source = ?1 AND td.status != 'ignored' AND m.msg_time >= ?2 \
                    AND (m.images_json != '[]' OR m.content LIKE '%[图片]%') \
-                 GROUP BY m.cid, m.msg_id \
-                 UNION \
-                 SELECT td.cid AS cid, td.msg_id AS msg_id, MAX(td.msg_time) AS t \
+                 UNION ALL \
+                 SELECT td.cid AS cid, td.msg_id AS msg_id, NULL AS tm_task_id, \
+                        NULL AS tm_images, td.images_json AS todo_images, td.images_json AS parent_images, \
+                        td.msg_time AS t \
                  FROM todos td \
                  WHERE td.source = ?1 AND td.status != 'ignored' AND td.msg_time >= ?2 \
                    AND (td.images_json != '[]' OR td.content LIKE '%[图片]%') \
-                 GROUP BY td.cid, td.msg_id \
              ) ORDER BY t DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![source_id, since_ms, limit as i64], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = Vec::new();
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        for (cid, msg_id) in rows.flatten() {
-            if !cid.is_empty() && !msg_id.is_empty() && seen.insert((cid.clone(), msg_id.clone())) {
-                let msg_ref = MsgRef::new(source_id, cid, msg_id);
-                let state = self.stored_image_state_for_ref(&msg_ref)?;
-                out.push((msg_ref, state));
+        let raw_rows = stmt
+            .query_map(params![source_id, since_ms, lim.saturating_mul(2)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut order: Vec<(String, String)> = Vec::new();
+        let mut tm_by_key: HashMap<(String, String), (String, Vec<String>)> = HashMap::new();
+        let mut todo_by_key: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut parent_by_key: HashMap<(String, String), Vec<String>> = HashMap::new();
+
+        for (cid, msg_id, tm_tid, tm_json, todo_json, parent_json) in raw_rows {
+            if cid.is_empty() || msg_id.is_empty() {
+                continue;
             }
+            let key = (cid, msg_id);
+            if !tm_by_key.contains_key(&key)
+                && !todo_by_key.contains_key(&key)
+                && order.len() < limit
+            {
+                order.push(key.clone());
+            }
+            if let (Some(tid), Some(raw)) = (tm_tid, tm_json) {
+                tm_by_key
+                    .entry(key.clone())
+                    .or_insert_with(|| (tid, parse_clean_images_json(&raw)));
+            }
+            if let Some(raw) = todo_json {
+                todo_by_key
+                    .entry(key.clone())
+                    .or_insert_with(|| parse_clean_images_json(&raw));
+            }
+            if let Some(raw) = parent_json {
+                parent_by_key
+                    .entry(key)
+                    .or_insert_with(|| parse_clean_images_json(&raw));
+            }
+        }
+
+        let mut out = Vec::with_capacity(order.len());
+        for (cid, msg_id) in order {
+            let key = (cid.clone(), msg_id.clone());
+            let mut state = StoredImageState::default();
+            let mut push_all = |paths: &[String]| {
+                for p in paths {
+                    if !state.all_paths.iter().any(|x| x == p) {
+                        state.all_paths.push(p.clone());
+                    }
+                }
+            };
+            let direct_todo_imgs = todo_by_key.get(&key);
+            if let Some(todo_imgs) = direct_todo_imgs {
+                push_all(todo_imgs);
+            }
+            if let Some((_, tm_imgs)) = tm_by_key.get(&key) {
+                push_all(tm_imgs);
+                if let Some(todo_imgs) = direct_todo_imgs {
+                    state.todo_out_of_sync = !tm_imgs.is_empty()
+                        && !tm_imgs.iter().all(|p| todo_imgs.iter().any(|o| o == p));
+                } else if let Some(parent_imgs) = parent_by_key.get(&key) {
+                    push_all(parent_imgs);
+                }
+                state.msg_images = tm_imgs.clone();
+            } else if let Some(todo_imgs) = direct_todo_imgs {
+                state.msg_images = todo_imgs.clone();
+            }
+            out.push((MsgRef::new(source_id, cid, msg_id), state));
         }
         Ok(out)
     }
@@ -1802,21 +2300,52 @@ impl AppStore {
         first_msg_reply_body: &str,
         first_msg_images: &[String],
     ) -> Result<Option<Todo>> {
+        self.create_todo_atomic(&CreateTodoAtomicParams {
+            todo,
+            initial_status: "pending",
+            first_msg_content,
+            first_msg_reply_body,
+            first_msg_images,
+            preceding: &[],
+            extra_messages: &[],
+        })
+    }
+
+    /// 原子创建任务：在单个 `BEGIN IMMEDIATE` 事务中检查 `todos`/`task_messages` 是否已占用首条消息、
+    /// 以目标初始状态落库 `todos`、写入首条消息、回补前文并写入合批剩余消息，所有错误完整传播，
+    /// 彻底杜绝重复跨任务占有、伪造 `init-*` 消息及中途失败留下的误跑 `pending` 脏任务。
+    pub fn create_todo_atomic(&self, p: &CreateTodoAtomicParams<'_>) -> Result<Option<Todo>> {
+        let tx = self.begin_immediate()?;
+        let todo = p.todo;
+        let already_claimed: bool = tx
+            .query_row(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM todos WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 \
+                   UNION ALL \
+                   SELECT 1 FROM task_messages WHERE source = ?1 AND cid = ?2 AND msg_id = ?3 \
+                 )",
+                params![todo.source, todo.cid, todo.msg_id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )?;
+        if already_claimed {
+            return Ok(None);
+        }
+
         let id = Uuid::new_v4().to_string();
         let project_ids_json = serde_json::to_string(&todo.project_ids)?;
         let images_json = serde_json::to_string(&todo.images)?;
-        let first_images_json = serde_json::to_string(first_msg_images)?;
+        let first_images_json = serde_json::to_string(p.first_msg_images)?;
         let usage_json = todo
             .usage
             .as_ref()
             .filter(|u| u.is_positive())
             .and_then(|u| serde_json::to_string(u).ok());
-        let changed = self.conn.execute(
+        let changed = tx.execute(
             "INSERT OR IGNORE INTO todos (id, source, msg_key, msg_id, cid, conv_type, conv_title, sender_id, sender_name, \
                  project_path, content, msg_time, trigger, status, created_at, updated_at, custom_prompt, \
                  title, intent, project_ids_json, routing_mode, routing_reason, context_summary, images_json, \
                  usage_json, usage_model) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', ?14, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 id,
                 todo.source,
@@ -1831,6 +2360,7 @@ impl AppStore {
                 todo.content,
                 todo.msg_time,
                 todo.trigger,
+                p.initial_status,
                 todo.created_at,
                 todo.custom_prompt,
                 todo.title,
@@ -1847,8 +2377,9 @@ impl AppStore {
         if changed == 0 {
             return Ok(None);
         }
-        let _ = self.conn.execute(
-            "INSERT OR IGNORE INTO task_messages \
+
+        tx.execute(
+            "INSERT INTO task_messages \
              (id, task_id, source, cid, msg_id, msg_key, sender_id, sender_name, is_mine, content, reply_body, msg_time, auto_merged, images_json) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, 0, ?12)",
             params![
@@ -1860,12 +2391,62 @@ impl AppStore {
                 todo.msg_key,
                 todo.sender_id,
                 todo.sender_name,
-                first_msg_content,
-                first_msg_reply_body,
+                p.first_msg_content,
+                p.first_msg_reply_body,
                 todo.msg_time,
                 first_images_json
             ],
-        );
+        )?;
+
+        for m in p.preceding {
+            let m_imgs = serde_json::to_string(&m.images)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO task_messages \
+                 (id, task_id, source, cid, msg_id, msg_key, sender_id, sender_name, is_mine, content, reply_body, msg_time, auto_merged, images_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, 0, ?12)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    id,
+                    m.msg_ref.source,
+                    m.msg_ref.conv_id,
+                    m.msg_ref.msg_id,
+                    m.msg_ref.display_key(),
+                    m.sender_id,
+                    m.sender_name,
+                    m.content,
+                    m.reply_body,
+                    m.msg_time,
+                    m_imgs
+                ],
+            )?;
+        }
+
+        for extra in p.extra_messages {
+            let e_imgs = serde_json::to_string(extra.images)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO task_messages \
+                 (id, task_id, source, cid, msg_id, msg_key, sender_id, sender_name, is_mine, content, reply_body, msg_time, auto_merged, images_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    id,
+                    extra.msg_ref.source,
+                    extra.msg_ref.conv_id,
+                    extra.msg_ref.msg_id,
+                    extra.msg_ref.display_key(),
+                    extra.sender_id,
+                    extra.sender_name,
+                    if extra.is_mine { 1 } else { 0 },
+                    extra.content,
+                    extra.reply_body,
+                    extra.msg_time,
+                    if extra.auto_merged { 1 } else { 0 },
+                    e_imgs
+                ],
+            )?;
+        }
+
+        tx.commit()?;
         self.get_todo(&id)
     }
 
@@ -1910,10 +2491,10 @@ impl AppStore {
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let iter = chunk.iter().map(|todo| todo.id.as_str());
-            for msg in stmt
+            let msgs = stmt
                 .query_map(rusqlite::params_from_iter(iter), row_to_task_message)?
-                .flatten()
-            {
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for msg in msgs {
                 by_task.entry(msg.task_id.clone()).or_default().push(msg);
             }
         }
@@ -1970,7 +2551,9 @@ impl AppStore {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos ORDER BY updated_at DESC LIMIT 500"
         ))?;
-        let raw: Vec<Todo> = stmt.query_map([], row_to_todo)?.flatten().collect();
+        let raw: Vec<Todo> = stmt
+            .query_map([], row_to_todo)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         self.hydrate_todos(raw)
     }
@@ -1979,9 +2562,11 @@ impl AppStore {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos \
              WHERE status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
-             ORDER BY updated_at DESC LIMIT 40"
+             ORDER BY updated_at DESC LIMIT 500"
         ))?;
-        let raw: Vec<Todo> = stmt.query_map([], row_to_todo)?.flatten().collect();
+        let raw: Vec<Todo> = stmt
+            .query_map([], row_to_todo)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         self.hydrate_todos(raw)
     }
@@ -1990,9 +2575,44 @@ impl AppStore {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos \
              WHERE source = ?1 AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
-             ORDER BY updated_at DESC LIMIT 40"
+             ORDER BY updated_at DESC LIMIT 500"
         ))?;
-        let raw: Vec<Todo> = stmt.query_map(params![source], row_to_todo)?.flatten().collect();
+        let raw: Vec<Todo> = stmt
+            .query_map(params![source], row_to_todo)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        self.hydrate_todos(raw)
+    }
+
+    /// 列出指定数据源下处于 `pending` / `detecting` 状态的全部活跃任务（撤回联动专用，避免被大量 reviewing/stopped 挤出上限）。
+    pub fn list_active_todos_for_source(&self, source: &str) -> Result<Vec<Todo>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TODO_COLS} FROM todos \
+             WHERE source = ?1 AND status IN ('pending', 'detecting') \
+             ORDER BY updated_at DESC"
+        ))?;
+        let raw: Vec<Todo> = stmt
+            .query_map(params![source], row_to_todo)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        self.hydrate_todos(raw)
+    }
+
+    pub fn list_unfinished_todos_in_conv(
+        &self,
+        source: &str,
+        cid: &str,
+        limit: usize,
+    ) -> Result<Vec<Todo>> {
+        let lim = limit.min(i64::MAX as usize) as i64;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TODO_COLS} FROM todos \
+             WHERE source = ?1 AND cid = ?2 AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
+             ORDER BY updated_at DESC LIMIT ?3"
+        ))?;
+        let raw: Vec<Todo> = stmt
+            .query_map(params![source, cid, lim], row_to_todo)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         self.hydrate_todos(raw)
     }
@@ -2023,15 +2643,15 @@ impl AppStore {
         since_ms: i64,
         limit: usize,
     ) -> Result<Vec<Todo>> {
+        let lim = limit.min(i64::MAX as usize) as i64;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos \
              WHERE source = ?1 AND cid = ?2 AND status IN ('done', 'voided') AND updated_at >= ?3 \
              ORDER BY updated_at DESC LIMIT ?4"
         ))?;
         let raw: Vec<Todo> = stmt
-            .query_map(params![source, cid, since_ms, limit as i64], row_to_todo)?
-            .flatten()
-            .collect();
+            .query_map(params![source, cid, since_ms, lim], row_to_todo)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         self.hydrate_todos(raw)
     }
@@ -2071,29 +2691,28 @@ impl AppStore {
     }
 
     pub fn take_next_pending(&self) -> Result<Option<Todo>> {
-        let next: Option<Todo> = self
-            .conn
+        let tx = self.begin_immediate()?;
+        let next_id: Option<String> = tx
             .query_row(
-                &format!(
-                    "SELECT {TODO_COLS} FROM todos WHERE status = 'pending' ORDER BY updated_at ASC LIMIT 1"
-                ),
+                "SELECT id FROM todos WHERE status = 'pending' ORDER BY updated_at ASC LIMIT 1",
                 [],
-                row_to_todo,
+                |row| row.get(0),
             )
             .optional()?;
-        let Some(todo) = next else {
+        let Some(todo_id) = next_id else {
             return Ok(None);
         };
         let now = self.now();
-        let changed = self.conn.execute(
+        let changed = tx.execute(
             "UPDATE todos SET status = 'detecting', error = NULL, updated_at = ?2, \
              status_version = status_version + 1 WHERE id = ?1 AND status = 'pending'",
-            params![todo.id, now],
+            params![todo_id, now],
         )?;
+        tx.commit()?;
         if changed == 0 {
             return Ok(None);
         }
-        self.get_todo(&todo.id)
+        self.get_todo(&todo_id)
     }
 
     pub fn todo_status_version(&self, id: &str) -> Result<i64> {
@@ -2148,7 +2767,7 @@ impl AppStore {
     pub fn void_todo(&self, id: &str) -> Result<Todo> {
         let now = self.now();
         self.conn.execute(
-            "UPDATE todos SET status = 'voided', updated_at = ?2, \
+            "UPDATE todos SET status = 'voided', completed_at = NULL, error = NULL, updated_at = ?2, \
              status_version = status_version + 1 WHERE id = ?1",
             params![id, now],
         )?;
@@ -2159,13 +2778,14 @@ impl AppStore {
         let now = self.now();
         if let Some(r) = reason {
             self.conn.execute(
-                "UPDATE todos SET status = 'ignored', intent = 'chitchat', routing_reason = ?2, updated_at = ?3, \
+                "UPDATE todos SET status = 'ignored', intent = 'chitchat', routing_reason = ?2, \
+                 completed_at = NULL, error = NULL, updated_at = ?3, \
                  status_version = status_version + 1 WHERE id = ?1",
                 params![id, r, now],
             )?;
         } else {
             self.conn.execute(
-                "UPDATE todos SET status = 'ignored', updated_at = ?2, \
+                "UPDATE todos SET status = 'ignored', completed_at = NULL, error = NULL, updated_at = ?2, \
                  status_version = status_version + 1 WHERE id = ?1",
                 params![id, now],
             )?;
@@ -2206,17 +2826,23 @@ impl AppStore {
     }
 
     pub fn recheck_todo(&self, id: &str) -> Result<Todo> {
-        let existing = self.require_todo(id)?;
-        let has_project =
-            !existing.project_ids.is_empty() || !existing.project_path.trim().is_empty();
-        let next_status = if has_project { "pending" } else { "stopped" };
         let now = self.now();
-        self.conn.execute(
-            "UPDATE todos SET status = ?3, error = NULL, report_md = NULL, reply_draft = NULL, \
-             sql_snippet = NULL, tool_trace_json = '[]', dsh_duration_ms = NULL, copied_at = NULL, \
-             completed_at = NULL, updated_at = ?2, status_version = status_version + 1 WHERE id = ?1",
-            params![id, now, next_status],
+        let changed = self.conn.execute(
+            "UPDATE todos SET \
+               status = CASE \
+                 WHEN trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
+                   OR trim(COALESCE(project_path, '')) != '' THEN 'pending' \
+                 ELSE 'stopped' \
+               END, \
+               intent = CASE WHEN intent = 'chitchat' THEN 'general' ELSE intent END, \
+               error = NULL, report_md = NULL, reply_draft = NULL, \
+               sql_snippet = NULL, tool_trace_json = '[]', dsh_duration_ms = NULL, copied_at = NULL, \
+               completed_at = NULL, updated_at = ?2, status_version = status_version + 1 WHERE id = ?1",
+            params![id, now],
         )?;
+        if changed == 0 {
+            return Err(CoreError::msg("任务不存在"));
+        }
         self.require_todo(id)
     }
 
@@ -2381,7 +3007,8 @@ impl AppStore {
     pub fn fail_detection(&self, id: &str, error: &str) -> Result<Todo> {
         let now = self.now();
         self.conn.execute(
-            "UPDATE todos SET status = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+            "UPDATE todos SET status = 'failed', error = ?2, updated_at = ?3, \
+             status_version = status_version + 1 WHERE id = ?1",
             params![id, error, now],
         )?;
         self.require_todo(id)
@@ -2407,7 +3034,7 @@ impl AppStore {
         if !delta.is_positive() {
             return Ok(false);
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         let existing: Option<(Option<String>, String)> = tx
             .query_row(
                 "SELECT usage_json, usage_model FROM todos WHERE id = ?1",
@@ -2459,7 +3086,7 @@ impl AppStore {
     }
 
     pub fn delete_todo(&self, id: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         tx.execute("DELETE FROM detection_runs WHERE todo_id = ?1", params![id])?;
         tx.execute("DELETE FROM todos WHERE id = ?1", params![id])?;
         tx.commit()?;
@@ -2473,13 +3100,26 @@ impl AppStore {
     }
 
     // ------------------------------------------------------------------ 诊断审计日志与导出查询
+    fn dedup_ids(ids: &[String]) -> Vec<&str> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let s = id.as_str();
+            if seen.insert(s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
     pub fn list_todos_for_cids_since(&self, cids: &[String], since_ms: i64) -> Result<Vec<Todo>> {
-        if cids.is_empty() {
+        let unique = Self::dedup_ids(cids);
+        if unique.is_empty() {
             return Ok(Vec::new());
         }
         const CHUNK: usize = 400;
         let mut raw: Vec<Todo> = Vec::new();
-        for chunk in cids.chunks(CHUNK) {
+        for chunk in unique.chunks(CHUNK) {
             let placeholders = (0..chunk.len())
                 .map(|i| format!("?{}", i + 2))
                 .collect::<Vec<_>>()
@@ -2495,7 +3135,10 @@ impl AppStore {
             for cid in chunk {
                 bind_vals.push(cid);
             }
-            raw.extend(stmt.query_map(bind_vals.as_slice(), row_to_todo)?.flatten());
+            let batch = stmt
+                .query_map(bind_vals.as_slice(), row_to_todo)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            raw.extend(batch);
         }
         raw.sort_by(|a, b| a.msg_time.cmp(&b.msg_time).then(a.created_at.cmp(&b.created_at)));
         self.hydrate_todos(raw)
@@ -2507,12 +3150,13 @@ impl AppStore {
         cids: &[String],
         since_ms: i64,
     ) -> Result<Vec<Todo>> {
-        if cids.is_empty() {
+        let unique = Self::dedup_ids(cids);
+        if unique.is_empty() {
             return Ok(Vec::new());
         }
         const CHUNK: usize = 400;
         let mut raw: Vec<Todo> = Vec::new();
-        for chunk in cids.chunks(CHUNK) {
+        for chunk in unique.chunks(CHUNK) {
             let placeholders = (0..chunk.len())
                 .map(|i| format!("?{}", i + 3))
                 .collect::<Vec<_>>()
@@ -2529,7 +3173,10 @@ impl AppStore {
             for cid in chunk {
                 bind_vals.push(cid);
             }
-            raw.extend(stmt.query_map(bind_vals.as_slice(), row_to_todo)?.flatten());
+            let batch = stmt
+                .query_map(bind_vals.as_slice(), row_to_todo)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            raw.extend(batch);
         }
         raw.sort_by(|a, b| a.msg_time.cmp(&b.msg_time).then(a.created_at.cmp(&b.created_at)));
         self.hydrate_todos(raw)
@@ -2540,14 +3187,16 @@ impl AppStore {
             "SELECT source, cid, COUNT(*) FROM todos WHERE msg_time >= ?1 OR updated_at >= ?1 GROUP BY source, cid",
         )?;
         let mut map = HashMap::new();
-        let rows = stmt.query_map(params![since_ms], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-        for (source, cid, cnt) in rows.flatten() {
+        let rows = stmt
+            .query_map(params![since_ms], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (source, cid, cnt) in rows {
             map.insert((source, cid), cnt);
         }
         Ok(map)
@@ -2619,7 +3268,7 @@ impl AppStore {
             .as_ref()
             .filter(|u| u.is_positive())
             .and_then(|u| serde_json::to_string(u).ok());
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         let todo_exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM todos WHERE id = ?1)",
@@ -2675,12 +3324,13 @@ impl AppStore {
         since_ms: i64,
         until_ms: i64,
     ) -> Result<Vec<TriageLogEntry>> {
-        if cids.is_empty() {
+        let unique = Self::dedup_ids(cids);
+        if unique.is_empty() {
             return Ok(Vec::new());
         }
         const CHUNK: usize = 400;
         let mut rows: Vec<TriageLogEntry> = Vec::new();
-        for chunk in cids.chunks(CHUNK) {
+        for chunk in unique.chunks(CHUNK) {
             let placeholders = (0..chunk.len())
                 .map(|i| format!("?{}", i + 3))
                 .collect::<Vec<_>>()
@@ -2701,10 +3351,10 @@ impl AppStore {
             for cid in chunk {
                 bind_vals.push(cid);
             }
-            rows.extend(
-                stmt.query_map(bind_vals.as_slice(), row_to_triage_log)?
-                    .flatten(),
-            );
+            let batch = stmt
+                .query_map(bind_vals.as_slice(), row_to_triage_log)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(batch);
         }
         rows.sort_by(|a, b| {
             a.first_msg_time
@@ -2721,12 +3371,13 @@ impl AppStore {
         since_ms: i64,
         until_ms: i64,
     ) -> Result<Vec<TriageLogEntry>> {
-        if cids.is_empty() {
+        let unique = Self::dedup_ids(cids);
+        if unique.is_empty() {
             return Ok(Vec::new());
         }
         const CHUNK: usize = 400;
         let mut rows: Vec<TriageLogEntry> = Vec::new();
-        for chunk in cids.chunks(CHUNK) {
+        for chunk in unique.chunks(CHUNK) {
             let placeholders = (0..chunk.len())
                 .map(|i| format!("?{}", i + 4))
                 .collect::<Vec<_>>()
@@ -2748,10 +3399,10 @@ impl AppStore {
             for cid in chunk {
                 bind_vals.push(cid);
             }
-            rows.extend(
-                stmt.query_map(bind_vals.as_slice(), row_to_triage_log)?
-                    .flatten(),
-            );
+            let batch = stmt
+                .query_map(bind_vals.as_slice(), row_to_triage_log)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(batch);
         }
         rows.sort_by(|a, b| {
             a.first_msg_time
@@ -2771,8 +3422,7 @@ impl AppStore {
         )?;
         let rows = stmt
             .query_map(params![todo_id], row_to_triage_log)?
-            .flatten()
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -2784,14 +3434,16 @@ impl AppStore {
             "SELECT source, cid, COUNT(*) FROM triage_logs WHERE last_msg_time >= ?1 GROUP BY source, cid",
         )?;
         let mut map = HashMap::new();
-        let rows = stmt.query_map(params![since_ms], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-        for (source, cid, cnt) in rows.flatten() {
+        let rows = stmt
+            .query_map(params![since_ms], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (source, cid, cnt) in rows {
             map.insert((source, cid), cnt);
         }
         Ok(map)
@@ -2801,12 +3453,13 @@ impl AppStore {
         &self,
         todo_ids: &[String],
     ) -> Result<Vec<DetectionRunEntry>> {
-        if todo_ids.is_empty() {
+        let unique = Self::dedup_ids(todo_ids);
+        if unique.is_empty() {
             return Ok(Vec::new());
         }
         const CHUNK: usize = 400;
         let mut rows: Vec<DetectionRunEntry> = Vec::new();
-        for chunk in todo_ids.chunks(CHUNK) {
+        for chunk in unique.chunks(CHUNK) {
             let placeholders = (0..chunk.len())
                 .map(|i| format!("?{}", i + 1))
                 .collect::<Vec<_>>()
@@ -2820,30 +3473,34 @@ impl AppStore {
             let mut stmt = self.conn.prepare(&sql)?;
             let bind_vals: Vec<&dyn rusqlite::ToSql> =
                 chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-            rows.extend(
-                stmt.query_map(bind_vals.as_slice(), row_to_detection_run)?
-                    .flatten(),
-            );
+            let batch = stmt
+                .query_map(bind_vals.as_slice(), row_to_detection_run)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(batch);
         }
         rows.sort_by(|a, b| a.todo_id.cmp(&b.todo_id).then(a.run_seq.cmp(&b.run_seq)));
         Ok(rows)
     }
 
     pub fn prune_audit_logs(&self, older_than_ms: i64) -> Result<()> {
-        self.conn.execute(
+        let tx = self.begin_immediate()?;
+        tx.execute(
             "DELETE FROM triage_logs WHERE created_at < ?1",
             params![older_than_ms],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM detection_runs WHERE created_at < ?1",
             params![older_than_ms],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn clear_audit_logs(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM triage_logs", [])?;
-        self.conn.execute("DELETE FROM detection_runs", [])?;
+        let tx = self.begin_immediate()?;
+        tx.execute("DELETE FROM triage_logs", [])?;
+        tx.execute("DELETE FROM detection_runs", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2959,28 +3616,30 @@ impl AppStore {
              FROM inbox_messages WHERE source = ?1 \
              GROUP BY conv_id ORDER BY last_active DESC",
         )?;
-        let rows = stmt.query_map(params![source], |row| {
-            let conv_id: String = row.get(0)?;
-            let conv_type: String = row.get(1)?;
-            let title: String = row.get(2)?;
-            let peer_id: String = row.get(3)?;
-            let last_active: i64 = row.get(4)?;
-            Ok(ChatConversation {
-                source: source.to_string(),
-                conv_id: conv_id.clone(),
-                kind: ConvKind::from_str_lossy(&conv_type),
-                title: if title.trim().is_empty() {
-                    conv_id
-                } else {
-                    title
-                },
-                peer_id,
-                member_count: 0,
-                last_active,
-                is_bot: false,
-            })
-        })?;
-        Ok(rows.flatten().collect())
+        let rows = stmt
+            .query_map(params![source], |row| {
+                let conv_id: String = row.get(0)?;
+                let conv_type: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let peer_id: String = row.get(3)?;
+                let last_active: i64 = row.get(4)?;
+                Ok(ChatConversation {
+                    source: source.to_string(),
+                    conv_id: conv_id.clone(),
+                    kind: ConvKind::from_str_lossy(&conv_type),
+                    title: if title.trim().is_empty() {
+                        conv_id
+                    } else {
+                        title
+                    },
+                    peer_id,
+                    member_count: 0,
+                    last_active,
+                    is_bot: false,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn inbox_conversation(&self, source: &str, conv_id: &str) -> Result<Option<ChatConversation>> {
@@ -3021,7 +3680,7 @@ impl AppStore {
         cursor_ms: i64,
         limit: usize,
     ) -> Result<Vec<ChatMessage>> {
-        let lim = if limit == 0 { 1000 } else { limit } as i64;
+        let lim = (if limit == 0 { 1000 } else { limit }).min(i64::MAX as usize) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT source, conv_id, msg_id, sender_id, sender_name, sender_is_bot, created_at, \
                     text, reply_body, quote_json, images_json, mentions_json, is_mine, is_system, merge_bucket \
@@ -3029,8 +3688,10 @@ impl AppStore {
              WHERE source = ?1 AND created_at >= ?2 AND recalled = 0 \
              ORDER BY created_at ASC, msg_id ASC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![source, cursor_ms, lim], row_to_inbox_chat_message)?;
-        Ok(rows.flatten().collect())
+        let rows = stmt
+            .query_map(params![source, cursor_ms, lim], row_to_inbox_chat_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn inbox_history(
@@ -3042,6 +3703,7 @@ impl AppStore {
         limit: usize,
     ) -> Result<Vec<ChatMessage>> {
         let mut out: Vec<ChatMessage> = if limit > 0 {
+            let lim = limit.min(i64::MAX as usize) as i64;
             let mut stmt = self.conn.prepare(
                 "SELECT source, conv_id, msg_id, sender_id, sender_name, sender_is_bot, created_at, \
                         text, reply_body, quote_json, images_json, mentions_json, is_mine, is_system, merge_bucket \
@@ -3049,13 +3711,12 @@ impl AppStore {
                  WHERE source = ?1 AND conv_id = ?2 AND created_at >= ?3 AND created_at <= ?4 AND recalled = 0 \
                  ORDER BY created_at DESC, msg_id DESC LIMIT ?5",
             )?;
-            let mut v: Vec<ChatMessage> = stmt
+            let mut v = stmt
                 .query_map(
-                    params![source, conv_id, since_ms, until_ms, limit as i64],
+                    params![source, conv_id, since_ms, until_ms, lim],
                     row_to_inbox_chat_message,
                 )?
-                .flatten()
-                .collect();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             v.reverse();
             v
         } else {
@@ -3070,8 +3731,7 @@ impl AppStore {
                 params![source, conv_id, since_ms, until_ms],
                 row_to_inbox_chat_message,
             )?
-            .flatten()
-            .collect()
+            .collect::<rusqlite::Result<Vec<_>>>()?
         };
         out.sort_by(|a, b| {
             a.created_at
@@ -3079,6 +3739,39 @@ impl AppStore {
                 .then_with(|| a.msg_id().cmp(b.msg_id()))
         });
         Ok(out)
+    }
+
+    /// 查询指定会话在 `[before_or_at_ms - window_ms, before_or_at_ms]` 内的最近 `limit` 条非系统消息
+    /// （直接在 SQL 层过滤系统通知与空消息，避免连续系统通知把真实上下文挤空）。
+    pub fn inbox_recent_before(
+        &self,
+        source: &str,
+        conv_id: &str,
+        before_or_at_ms: i64,
+        window_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let since_ms = before_or_at_ms.saturating_sub(window_ms);
+        let lim = limit.min(i64::MAX as usize) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT source, conv_id, msg_id, sender_id, sender_name, sender_is_bot, created_at, \
+                    text, reply_body, quote_json, images_json, mentions_json, is_mine, is_system, merge_bucket \
+             FROM inbox_messages \
+             WHERE source = ?1 AND conv_id = ?2 AND created_at >= ?3 AND created_at <= ?4 \
+               AND recalled = 0 AND is_system = 0 AND (TRIM(text) != '' OR images_json != '[]') \
+             ORDER BY created_at DESC, msg_id DESC LIMIT ?5",
+        )?;
+        let mut rows = stmt
+            .query_map(
+                params![source, conv_id, since_ms, before_or_at_ms, lim],
+                row_to_inbox_chat_message,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
     }
 
     pub fn inbox_recalled(&self, source: &str, refs: &[MsgRef]) -> Result<HashSet<MsgRef>> {
@@ -3118,27 +3811,29 @@ impl AppStore {
              GROUP BY conv_id ORDER BY MAX(created_at) DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![source, since_ms], |row| {
-            let conv_id: String = row.get(0)?;
-            let conv_type: String = row.get(1)?;
-            let title: String = row.get(2)?;
-            let peer_id: String = row.get(3)?;
-            Ok(SourceConvActivity {
-                source: source.to_string(),
-                conv_id: conv_id.clone(),
-                kind: ConvKind::from_str_lossy(&conv_type),
-                title: if title.trim().is_empty() {
-                    conv_id
-                } else {
-                    title
-                },
-                peer_id,
-                message_count: row.get(4)?,
-                my_message_count: row.get(5)?,
-                last_message_at: row.get(6)?,
-            })
-        })?;
-        Ok(rows.flatten().collect())
+        let rows = stmt
+            .query_map(params![source, since_ms], |row| {
+                let conv_id: String = row.get(0)?;
+                let conv_type: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let peer_id: String = row.get(3)?;
+                Ok(SourceConvActivity {
+                    source: source.to_string(),
+                    conv_id: conv_id.clone(),
+                    kind: ConvKind::from_str_lossy(&conv_type),
+                    title: if title.trim().is_empty() {
+                        conv_id
+                    } else {
+                        title
+                    },
+                    peer_id,
+                    message_count: row.get(4)?,
+                    my_message_count: row.get(5)?,
+                    last_message_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn inbox_messages_for_convs_in_range(
@@ -4125,14 +4820,23 @@ mod tests {
         let mut stale_new = new_todo_base("cid_img", "11");
         stale_new.images = vec![blurry_s.clone()];
         let t2 = store
-            .insert_todo_with_first_message(&stale_new, "截图", "截图", &[hd_s.clone()])
+            .insert_todo_with_first_message(
+                &stale_new,
+                "截图",
+                "截图",
+                std::slice::from_ref(&hd_s),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(t2.images, vec![blurry_s.clone()]);
         assert_eq!(t2.messages[0].images, vec![hd_s.clone()]);
 
         let r2 = MsgRef::new(DEFAULT_DINGTALK_SOURCE_ID, "cid_img", "11");
-        assert!(store.upgrade_message_images_silent(&r2, &[hd_s.clone()]).unwrap());
+        assert!(
+            store
+                .upgrade_message_images_silent(&r2, std::slice::from_ref(&hd_s))
+                .unwrap()
+        );
         let repaired = store.get_todo(&t2.id).unwrap().unwrap();
         assert_eq!(repaired.images, vec![hd_s.clone()]);
         assert_eq!(repaired.messages[0].images, vec![hd_s.clone()]);
@@ -4147,7 +4851,12 @@ mod tests {
         let mut coalesced = new_todo_base("cid_img", "12");
         coalesced.images = vec![blurry_s.clone(), img2_s.clone()];
         let t3 = store
-            .insert_todo_with_first_message(&coalesced, "图1", "图1", &[hd_s.clone()])
+            .insert_todo_with_first_message(
+                &coalesced,
+                "图1",
+                "图1",
+                std::slice::from_ref(&hd_s),
+            )
             .unwrap()
             .unwrap();
         let r_m1 = MsgRef::new(DEFAULT_DINGTALK_SOURCE_ID, "cid_img", "12");
@@ -4164,7 +4873,7 @@ mod tests {
                 "图2",
                 t3.msg_time + 1000,
                 true,
-                &[img2_s.clone()],
+                std::slice::from_ref(&img2_s),
             )
             .unwrap();
         store
@@ -4194,7 +4903,11 @@ mod tests {
             "待补图的合批子消息 msg_images 不得混入父任务已有图片"
         );
 
-        assert!(store.upgrade_message_images_silent(&r_m1, &[hd_s.clone()]).unwrap());
+        assert!(
+            store
+                .upgrade_message_images_silent(&r_m1, std::slice::from_ref(&hd_s))
+                .unwrap()
+        );
         let fixed_t3 = store.get_todo(&t3.id).unwrap().unwrap();
         assert_eq!(
             fixed_t3.images,
@@ -4204,5 +4917,53 @@ mod tests {
         let st_m1_after = store.stored_image_state_for_ref(&r_m1).unwrap();
         assert_eq!(st_m1_after.msg_images, vec![hd_s]);
         assert!(!st_m1_after.todo_out_of_sync);
+    }
+
+    #[test]
+    fn future_schema_version_refuses_downgrade_and_corrupt_settings_fail_closed() {
+        // H11: 未来 v3 数据库绝不能被误判为 v1 备份清空
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("future.db");
+        {
+            let store = AppStore::open(&db_path).unwrap();
+            store.set_meta("schema_version", "3").unwrap();
+        }
+        let err = AppStore::open(&db_path)
+            .err()
+            .expect("v3 数据库必须拒绝打开而非当作 v1 备份清空");
+        assert!(err.to_string().contains("v3"));
+        let bak_count = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".v1.bak"))
+            .count();
+        assert_eq!(bak_count, 0, "拒绝打开 v3 库时不得将其重命名为 .v1.bak");
+
+        // H12: settings['model'] 或 settings['app'] JSON 损坏时必须 Fail-Closed 报错，绝不静默回落 DeepSeek
+        let (_dir2, store) = open_temp();
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('model', '{corrupt-json')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store.get_model_settings().is_err(),
+            "H12：损坏的模型配置 JSON 必须 Fail-Closed 报错而非静默回落 DeepSeek"
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app', '{corrupt-json')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store.get_settings().is_err(),
+            "H12：损坏的应用配置 JSON 必须 Fail-Closed 报错而非静默清空"
+        );
     }
 }

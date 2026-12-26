@@ -32,16 +32,22 @@ fn cleanup_snapshot(path: &Path) {
     }
 }
 
-fn finalize_snapshot(path: &Path, wal_frames: usize) -> Result<()> {
+fn finalize_snapshot(path: &Path, wal_stats: crypto::WalDecryptStats) -> Result<()> {
     let conn = Connection::open(path)?;
+    // SQLite 的 PRAGMA wal_checkpoint(TRUNCATE) 在成功截断 WAL 后会先清零 mxFrame/nBackfill 再返回值，
+    // 导致始终返回 (0, 0, 0)；改用 RESTART 可在保留 log/checkpointed 计数的前提下完成全部合入校验。
     let (busy, log, checkpointed): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        .query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .map_err(|e| CoreError::msg(format!("解密后的文件不是有效的数据库（密钥错误？）：{e}")))?;
-    if busy != 0 || checkpointed != log || (wal_frames > 0 && log <= 0) {
+    if busy != 0
+        || checkpointed != log
+        || (wal_stats.committed_frames > 0 && log != wal_stats.committed_frames as i64)
+    {
         return Err(CoreError::msg(format!(
-            "快照 WAL checkpoint 未完整合入（busy={busy}, log={log}, checkpointed={checkpointed}, wal_frames={wal_frames}）"
+            "快照 WAL checkpoint 未完整合入（busy={busy}, log={log}, checkpointed={checkpointed}, committed_frames={}, written_frames={}）",
+            wal_stats.committed_frames, wal_stats.written_frames
         )));
     }
     let _mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
@@ -83,26 +89,27 @@ pub fn build_snapshot(account_dir: &Path, uid: &str, out_dir: &Path) -> Result<S
     let mut last_err: Option<CoreError> = None;
 
     for attempt in 1..=3u64 {
-        let result = (|| -> Result<usize> {
+        let result = (|| -> Result<crypto::WalDecryptStats> {
             let sig_before = crypto::fingerprint_source(&src);
             crypto::decrypt_pages(&src, &out, &key)?;
             let wal_src = append_suffix(&src, "-wal");
-            let mut frames = 0usize;
+            let mut wal_stats = crypto::WalDecryptStats::default();
             if let Ok(meta) = fs::metadata(&wal_src) {
                 if meta.len() > 32 {
-                    frames = crypto::decrypt_wal(&wal_src, &append_suffix(&out, "-wal"), &key)?;
+                    wal_stats =
+                        crypto::decrypt_wal(&wal_src, &append_suffix(&out, "-wal"), &key)?;
                 }
             }
             let sig_after = crypto::fingerprint_source(&src);
             if sig_before != sig_after {
                 return Err(CoreError::msg("拷贝快照期间钉钉源文件发生并发变更，将重试"));
             }
-            finalize_snapshot(&out, frames)?;
-            Ok(frames)
+            finalize_snapshot(&out, wal_stats)?;
+            Ok(wal_stats)
         })();
 
         match result {
-            Ok(frames) => {
+            Ok(wal_stats) => {
                 // WAL 已 checkpoint 合并，清理空的边车文件
                 let _ = fs::remove_file(append_suffix(&out, "-wal"));
                 let _ = fs::remove_file(append_suffix(&out, "-shm"));
@@ -110,7 +117,7 @@ pub fn build_snapshot(account_dir: &Path, uid: &str, out_dir: &Path) -> Result<S
                 return Ok(SnapshotInfo {
                     path: out,
                     size,
-                    wal_frames: frames,
+                    wal_frames: wal_stats.committed_frames,
                     duration_ms: started.elapsed().as_millis(),
                 });
             }
@@ -1112,6 +1119,7 @@ impl Snapshot {
             let sql = format!(
                 "SELECT mid, cid, senderId, createdAt, contentType, content, atIds, attachments, creatorType \
                  FROM \"{table}\" WHERE cid = ?1 AND createdAt >= ?2 AND createdAt <= ?3 AND recallStatus = 0 \
+                   AND creatorType != 2 AND contentType NOT IN (102, 104, 1202) \
                  ORDER BY createdAt DESC, mid DESC LIMIT ?4"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -1328,12 +1336,12 @@ impl Snapshot {
 
     /// 针对指定 `(cid, mid, 单条消息自身已存路径)` 批量查询本地 `im_image_info` 缓存中的最新高清图片路径。
     /// 返回 `(最新图片映射, 是否存在缓存表已入库但磁盘文件尚未就绪的新路径)`：
-    /// 先用内存中的 `images_by_mid` 过滤，无缓存记录或全部缓存路径均已在现有路径中时直接跳过，零分表查询。
+    /// 先用内存中的 `images_by_mid` 过滤，无更高清候选且无真实未就绪文件时直接跳过，零分表查询。
     pub fn latest_images_for(
         &self,
         targets: &[(String, i64, Vec<String>)],
     ) -> (HashMap<(String, i64), Vec<String>>, bool) {
-        fn normalize_path(p: &str) -> String {
+        fn normalize_path_str(p: &str) -> String {
             let trimmed = p.trim();
             let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
             #[cfg(windows)]
@@ -1346,28 +1354,124 @@ impl Snapshot {
             }
         }
 
+        fn normalize_path(p: &str) -> String {
+            let trimmed = p.trim();
+            if let Ok(canon) = fs::canonicalize(trimmed) {
+                normalize_path_str(&canon.to_string_lossy())
+            } else {
+                normalize_path_str(trimmed)
+            }
+        }
+
+        /// 判断一个尚未落盘或仍为 0 字节的路径是否位于 `allowed_roots` 目录树内，
+        /// 避免将越界路径或非法路径误判为“等待落盘的未就绪图片”。
+        fn is_potentially_under_roots(path: &str, allowed_roots: &[PathBuf]) -> bool {
+            let trimmed = path.trim();
+            if trimmed.is_empty() || allowed_roots.is_empty() {
+                return false;
+            }
+            if let Ok(canon) = fs::canonicalize(trimmed) {
+                return allowed_roots.iter().any(|r| canon.starts_with(r));
+            }
+            let p = Path::new(trimmed);
+            let mut rel_components = Vec::new();
+            let mut cur = Some(p);
+            while let Some(node) = cur {
+                if node.exists() {
+                    let Ok(canon) = fs::canonicalize(node) else {
+                        return false;
+                    };
+                    if rel_components
+                        .iter()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return false;
+                    }
+                    return allowed_roots.iter().any(|r| canon.starts_with(r));
+                }
+                if let Some(comp) = node.components().next_back() {
+                    rel_components.push(comp);
+                }
+                cur = node.parent();
+            }
+            false
+        }
+
+        /// 判断缓存行对应的本地文件是否属于“库内已入表但磁盘尚未写完/未落盘”的未就绪状态。
+        fn is_row_file_unready(row: &CachedImage, allowed_roots: &[PathBuf]) -> bool {
+            let trimmed = row.local_path.trim();
+            if trimmed.is_empty() || !is_potentially_under_roots(trimmed, allowed_roots) {
+                return false;
+            }
+            match fs::metadata(trimmed) {
+                Ok(meta) => meta.is_file() && meta.len() == 0,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            }
+        }
+
+        fn row_expected_bytes(row: &CachedImage, file_len: Option<u64>) -> u64 {
+            let db_bytes = (row.size.max(0) as u64).saturating_mul(1024);
+            file_len.unwrap_or(0).max(db_bytes)
+        }
+
         let mut out: HashMap<(String, i64), Vec<String>> = HashMap::new();
         let mut has_unready_files = false;
         if targets.is_empty() || self.allowed_image_roots.is_empty() {
             return (out, has_unready_files);
         }
-        let mut existing_by_key: HashMap<(String, i64), HashSet<String>> = HashMap::new();
         let target_set: HashSet<(String, i64)> = targets
             .iter()
             .filter_map(|(cid, mid, existing)| {
                 let rows = self.images_by_mid.get(mid)?;
                 let known: HashSet<String> = existing.iter().map(|p| normalize_path(p)).collect();
-                if !known.is_empty() {
-                    let has_unseen_path = rows
-                        .iter()
-                        .any(|r| !known.contains(&normalize_path(&r.local_path)));
-                    if !has_unseen_path {
-                        return None;
+                if known.is_empty() {
+                    return Some((cid.clone(), *mid));
+                }
+                // 计算每个 media_key 在已存路径中已拥有的最大有效字节数，
+                // 避免 im_image_info 保留的旧缩略图行反复触发全表扫和误判 unready。
+                let mut best_known_by_key: HashMap<&str, u64> = HashMap::new();
+                for r in rows {
+                    if let Some((canon, file_len)) =
+                        is_allowed_image_path(&r.local_path, &self.allowed_image_roots)
+                    {
+                        let norm = normalize_path_str(&canon.to_string_lossy());
+                        if known.contains(&norm) {
+                            let bytes = row_expected_bytes(r, Some(file_len));
+                            best_known_by_key
+                                .entry(r.media_key.as_str())
+                                .and_modify(|cur| *cur = (*cur).max(bytes))
+                                .or_insert(bytes);
+                        }
                     }
                 }
-                let key = (cid.clone(), *mid);
-                existing_by_key.insert(key.clone(), known);
-                Some(key)
+                let has_candidate = rows.iter().any(|r| {
+                    if let Some((canon, file_len)) =
+                        is_allowed_image_path(&r.local_path, &self.allowed_image_roots)
+                    {
+                        let norm = normalize_path_str(&canon.to_string_lossy());
+                        if known.contains(&norm) {
+                            return false;
+                        }
+                        let cand_bytes = row_expected_bytes(r, Some(file_len));
+                        return match best_known_by_key.get(r.media_key.as_str()) {
+                            Some(&known_bytes) => cand_bytes > known_bytes,
+                            None => true,
+                        };
+                    }
+                    if !is_row_file_unready(r, &self.allowed_image_roots) {
+                        return false;
+                    }
+                    let expected = row_expected_bytes(r, None);
+                    match best_known_by_key.get(r.media_key.as_str()) {
+                        Some(&known_bytes) => expected > known_bytes,
+                        None => true,
+                    }
+                });
+                if has_candidate {
+                    Some((cid.clone(), *mid))
+                } else {
+                    None
+                }
             })
             .collect();
         if target_set.is_empty() {
@@ -1417,20 +1521,40 @@ impl Snapshot {
                                 .unwrap_or(Value::String(content_raw)),
                         )
                     };
+                    let content_str = content.to_string();
                     let images = select_image_paths(
                         cached_rows,
                         content_type,
                         &content,
                         &self.allowed_image_roots,
                     );
-                    let known = existing_by_key.get(&key);
-                    let found_new_ready = images.iter().any(|p| {
-                        known
-                            .map(|k| !k.contains(&normalize_path(p)))
-                            .unwrap_or(true)
+                    // 计算每个 media_key 当前已就绪的最大版本大小，仅对真实缺失或 0 字节且可能更优的匹配行标 unready
+                    let mut best_ready_by_key: HashMap<&str, u64> = HashMap::new();
+                    for r in cached_rows {
+                        if let Some((_, file_len)) =
+                            is_allowed_image_path(&r.local_path, &self.allowed_image_roots)
+                        {
+                            let bytes = row_expected_bytes(r, Some(file_len));
+                            best_ready_by_key
+                                .entry(r.media_key.as_str())
+                                .and_modify(|cur| *cur = (*cur).max(bytes))
+                                .or_insert(bytes);
+                        }
+                    }
+                    let msg_has_unready = cached_rows.iter().any(|r| {
+                        let key_matches = (!r.media_key.is_empty()
+                            && content_str.contains(&r.media_key))
+                            || content_type == 2;
+                        if !key_matches || !is_row_file_unready(r, &self.allowed_image_roots) {
+                            return false;
+                        }
+                        let expected = row_expected_bytes(r, None);
+                        match best_ready_by_key.get(r.media_key.as_str()) {
+                            Some(&ready_bytes) => expected > ready_bytes,
+                            None => true,
+                        }
                     });
-                    if !found_new_ready {
-                        // im_image_info 存在未见的新路径但尚未成功选出（可能是 DB 先入库、磁盘文件尚未落盘或仍为 0 字节）
+                    if msg_has_unready {
                         has_unready_files = true;
                     }
                     if !images.is_empty() {
@@ -1480,7 +1604,8 @@ impl Snapshot {
                     val_i64(&row.get_ref(2)?),
                 ))
             })?;
-            for (cid, sender_id, created_at) in rows.flatten() {
+            for row in rows {
+                let (cid, sender_id, created_at) = row?;
                 if !include_bots
                     && self
                         .users
@@ -1610,7 +1735,8 @@ impl Snapshot {
                         val_i64(&row.get_ref(8)?),
                     ))
                 })?;
-                for row in rows.flatten() {
+                for row in rows {
+                    let row = row?;
                     let parsed = self.parse_message(
                         row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
                     );

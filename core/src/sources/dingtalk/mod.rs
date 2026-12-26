@@ -8,7 +8,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{
+        Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -225,13 +228,44 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 计算允许读取消息图片的根目录（当前钉钉账号目录及其直接父级钉钉数据根目录），
-/// 防止消息 JSON 中的 `blurredPath` 指向任意本地敏感图片并被外传给云端模型。
+/// 计算允许读取消息图片的根目录：规范化当前钉钉账号目录，
+/// 仅在直接父目录属于钉钉数据根目录时追加已知图片/缓存子目录，绝不放开父目录本身，
+/// 防止自定义目录位于家目录/桌面或共享父目录时越界读取其他文件或同机其他账号缓存。
 pub fn allowed_image_roots_for(account_dir: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![account_dir.to_path_buf()];
-    if let Some(parent) = account_dir.parent() {
-        if parent.parent().is_some() {
-            roots.push(parent.to_path_buf());
+    let base = fs::canonicalize(account_dir).unwrap_or_else(|_| account_dir.to_path_buf());
+    let mut roots = vec![base.clone()];
+    if let Some(parent) = base.parent() {
+        let is_dingtalk_parent = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().contains("dingtalk"))
+            .unwrap_or(false);
+        if is_dingtalk_parent {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                for sub in [
+                    "ImageFiles",
+                    "Images",
+                    "Cache",
+                    "ImageCache",
+                    "FileFiles",
+                    "Media",
+                    "Thumb",
+                    "avatar",
+                ] {
+                    let candidate = canon_parent.join(sub);
+                    let Ok(sym) = fs::symlink_metadata(&candidate) else {
+                        continue;
+                    };
+                    if sym.file_type().is_symlink() || !sym.is_dir() {
+                        continue;
+                    }
+                    if let Ok(canon) = fs::canonicalize(&candidate) {
+                        if canon.starts_with(&canon_parent) && !roots.contains(&canon) {
+                            roots.push(canon);
+                        }
+                    }
+                }
+            }
         }
     }
     roots
@@ -495,6 +529,7 @@ pub struct DingTalkSource {
     id: String,
     snapshots_dir: PathBuf,
     config: RwLock<DingTalkConfig>,
+    config_gen: AtomicU64,
     resolved: Mutex<Option<ResolvedAccount>>,
 }
 
@@ -517,6 +552,7 @@ impl DingTalkSource {
             id: id.into(),
             snapshots_dir,
             config: RwLock::new(config),
+            config_gen: AtomicU64::new(0),
             resolved: Mutex::new(initial_resolved),
         })
     }
@@ -538,15 +574,12 @@ impl DingTalkSource {
     pub fn update_config(&self, dir: String, uid: String) {
         let next_dir = dir.trim().to_string();
         let next_uid = uid.trim().to_string();
-        let mut changed = false;
-        if let Ok(mut cfg) = self.config.write() {
-            if cfg.dir != next_dir || cfg.uid != next_uid {
-                cfg.dir = next_dir;
-                cfg.uid = next_uid;
-                changed = true;
-            }
-        }
+        let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+        let changed = cfg.dir != next_dir || cfg.uid != next_uid;
         if changed {
+            cfg.dir = next_dir;
+            cfg.uid = next_uid;
+            self.config_gen.fetch_add(1, Ordering::SeqCst);
             *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
     }
@@ -565,11 +598,10 @@ impl DingTalkSource {
     }
 
     pub fn resolve_account(&self) -> Result<ResolvedAccount> {
-        let cfg = self
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let (gen_before, cfg) = {
+            let cfg_guard = self.config.read().unwrap_or_else(|p| p.into_inner());
+            (self.config_gen.load(Ordering::SeqCst), cfg_guard.clone())
+        };
         let existing = self
             .resolved
             .lock()
@@ -630,7 +662,11 @@ impl DingTalkSource {
             version: version.to_string(),
             uid,
         };
-        *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = Some(resolved.clone());
+        // 在持有 config 读锁时再校验世代并写入 resolved，防止并发 update_config 后被旧解析结果覆盖
+        let _cfg_guard = self.config.read().unwrap_or_else(|p| p.into_inner());
+        if self.config_gen.load(Ordering::SeqCst) == gen_before {
+            *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = Some(resolved.clone());
+        }
         Ok(resolved)
     }
 

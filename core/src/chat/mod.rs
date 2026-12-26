@@ -5,8 +5,8 @@ pub mod model;
 pub mod source;
 
 pub use hub::{
-    SourceHub, cursor_meta_key, fingerprint_meta_key, resolved_meta_key, self_names_meta_key,
-    status_meta_key,
+    SourceHub, cursor_floor_meta_key, cursor_meta_key, fingerprint_meta_key, resolved_meta_key,
+    self_names_meta_key, status_meta_key,
 };
 pub use model::{
     ChatConversation, ChatMessage, ConvKind, DEFAULT_DINGTALK_SOURCE_ID, Mentions, MsgRef,

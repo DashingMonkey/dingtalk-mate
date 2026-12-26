@@ -4,6 +4,7 @@
 
 :root,
 :root[data-theme='light'] {
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --bg: #f4f6f7;
   --bg-subtle: #ebeff1;
   --surface: #ffffff;
@@ -22,6 +23,8 @@
   --warn: #b45309;
   --warn-soft: rgba(180, 83, 9, 0.11);
   --danger: #dc2626;
+  --danger-hover-bg: #dc2626;
+  --danger-hover-fg: #ffffff;
   --danger-soft: rgba(220, 38, 38, 0.1);
   --info: #0369a1;
   --info-soft: rgba(3, 105, 161, 0.1);
@@ -56,6 +59,8 @@
   --warn: #fbbf24;
   --warn-soft: rgba(251, 191, 36, 0.14);
   --danger: #f87171;
+  --danger-hover-bg: #dc2626;
+  --danger-hover-fg: #ffffff;
   --danger-soft: rgba(248, 113, 113, 0.14);
   --info: #38bdf8;
   --info-soft: rgba(56, 189, 248, 0.14);
@@ -414,8 +419,9 @@ textarea {
   background: var(--danger-soft);
 }
 .btn.danger:hover:not(:disabled) {
-  background: var(--danger);
-  color: #fff;
+  background: var(--danger-hover-bg);
+  border-color: var(--danger-hover-bg);
+  color: var(--danger-hover-fg);
 }
 .btn.ghost {
   border-color: transparent;
@@ -470,7 +476,7 @@ textarea {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .mono {
-  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-family: var(--mono);
 }
 
 /* Switch */

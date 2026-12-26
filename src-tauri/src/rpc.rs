@@ -12,6 +12,7 @@ use dingtalk_mate_core::{
         AuditExportInput, AuditTodoExportInput, BindingInput, ModelProbeInput, ModelSaveInput,
         ProjectInput, Settings,
     },
+    service::reject_unc_or_device_path,
     updates,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -102,37 +103,90 @@ async fn handle_pick_directory(app: &AppHandle, params: &Value) -> Result<Value,
         dialog = dialog.set_parent(&win);
     }
     if let Some(dir) = initial.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        let p = Path::new(&dir);
-        if p.is_dir() {
-            dialog = dialog.set_directory(p);
+        // 先拒绝 UNC / 设备路径，再放到阻塞池检查 is_dir()，避免在 Tokio 异步工作线程做阻塞 I/O 或外连 SMB
+        if reject_unc_or_device_path(&dir).is_ok() {
+            let dir_check = dir.clone();
+            let is_dir = tokio::task::spawn_blocking(move || Path::new(&dir_check).is_dir())
+                .await
+                .unwrap_or(false);
+            if is_dir {
+                dialog = dialog.set_directory(Path::new(&dir));
+            }
         }
     }
     let picked = dialog.pick_folder().await;
-    Ok(json!({ "path": picked.map(|h| h.path().to_string_lossy().to_string()) }))
+    if let Some(handle) = picked {
+        let chosen = handle.path().to_string_lossy().to_string();
+        reject_unc_or_device_path(&chosen).map_err(|e| e.to_string())?;
+        return Ok(json!({ "path": Some(chosen) }));
+    }
+    Ok(json!({ "path": Option::<String>::None }))
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    #[cfg(unix)]
+    // 拒绝覆盖符号链接目标，防止通过预置 symlink 越权覆写敏感文件
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("保存导出文件失败：{e}"))?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        return Err("安全限制：拒绝写入符号链接文件".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "导出目标路径无效".to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.md");
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
+
+    let write_res: Result<(), String> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时导出文件失败：{e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("设置导出文件权限失败：{e}"))?;
+            let actual_mode = file
+                .metadata()
+                .map_err(|e| format!("读取导出文件权限失败：{e}"))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if actual_mode != 0o600 {
+                return Err(format!("导出文件权限不符合安全要求（0o{actual_mode:o}）"));
+            }
+        }
         file.write_all(bytes)
             .map_err(|e| format!("保存导出文件失败：{e}"))?;
-        file.flush()
-            .map_err(|e| format!("保存导出文件失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷盘导出文件失败：{e}"))?;
         Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).map_err(|e| format!("保存导出文件失败：{e}"))
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("提交导出文件失败：{err}"));
     }
+    Ok(())
 }
 
 async fn handle_audit_export(
@@ -183,18 +237,30 @@ async fn handle_audit_export(
         return to_value(res);
     };
     let path: PathBuf = handle.path().to_path_buf();
+    let path_str = path.to_string_lossy().to_string();
+    reject_unc_or_device_path(&path_str).map_err(|e| e.to_string())?;
     let md_bytes = std::mem::take(&mut res.markdown).into_bytes();
+    let app_for_write = app.clone();
     let path_for_write = path.clone();
-    tokio::task::spawn_blocking(move || write_private_file(&path_for_write, &md_bytes))
-        .await
-        .map_err(|e| format!("内部任务失败：{e}"))??;
+    // 写盘与 record_export_dir（canonicalize + Mutex）均在阻塞池完成，不阻塞 Tokio 异步工作线程
+    let saved_dir = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        write_private_file(&path_for_write, &md_bytes)?;
+        let dir = path_for_write.parent().map(|parent| {
+            let recorded = app_for_write
+                .state::<AppState>()
+                .record_export_dir(parent.to_path_buf());
+            recorded
+                .unwrap_or_else(|| parent.to_path_buf())
+                .to_string_lossy()
+                .to_string()
+        });
+        Ok(dir)
+    })
+    .await
+    .map_err(|e| format!("内部任务失败：{e}"))??;
 
-    if let Some(parent) = path.parent() {
-        app.state::<AppState>()
-            .record_export_dir(parent.to_path_buf());
-        res.saved_dir = Some(parent.to_string_lossy().to_string());
-    }
-    res.saved_path = Some(path.to_string_lossy().to_string());
+    res.saved_dir = saved_dir;
+    res.saved_path = Some(path_str);
     to_value(res)
 }
 
@@ -242,9 +308,40 @@ unsafe extern "system" {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_shell_open(target: &str) -> Result<(), String> {
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_open(target: &str, is_dir: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
+
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    // S_OK (0) 或 S_FALSE (1) 需要对称调用 CoUninitialize；RPC_E_CHANGED_MODE 等失败则不调用
+    let _com = ComStaGuard(hr == 0 || hr == 1);
+
+    let verb = if is_dir { "explore" } else { "open" };
+    let op: Vec<u16> = std::ffi::OsStr::new(verb)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -271,10 +368,17 @@ fn windows_shell_open(target: &str) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 fn normalize_windows_local_path(path: &Path) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
-    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
-        return Err("安全限制：不支持打开远程 UNC 网络共享路径".to_string());
+    let upper = raw.to_ascii_uppercase();
+    if upper.starts_with(r"\\?\UNC\")
+        || upper.starts_with(r"\\.\")
+        || upper.starts_with(r"\\?\GLOBALROOT")
+        || upper.starts_with(r"\\?\VOLUME{")
+        || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
+    {
+        return Err("安全限制：不支持打开远程 UNC 网络共享或设备路径".to_string());
     }
     if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        reject_unc_or_device_path(stripped).map_err(|e| e.to_string())?;
         return Ok(PathBuf::from(stripped));
     }
     Ok(path.to_path_buf())
@@ -288,6 +392,8 @@ fn is_macos_bundle_dir(path: &Path) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "app"
+            | "appex"
+            | "appbundle"
             | "workflow"
             | "scptd"
             | "action"
@@ -299,6 +405,16 @@ fn is_macos_bundle_dir(path: &Path) -> bool {
             | "plugin"
             | "prefpane"
             | "xpc"
+            | "service"
+            | "qlgenerator"
+            | "saver"
+            | "wdgt"
+            | "mdimporter"
+            | "command"
+            | "tool"
+            | "driver"
+            | "dext"
+            | "systemextension"
     )
 }
 
@@ -311,13 +427,61 @@ fn spawn_and_reap(mut cmd: std::process::Command, label: &str) -> Result<(), Str
     Ok(())
 }
 
-fn is_allowed_open_dir(app: &AppHandle, service: &Service, canon: &Path) -> bool {
+fn normalize_path_for_compare(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        s
+    }
+}
+
+/// 在不触碰目标路径文件系统的前提下，先与白名单（已登记项目目录 + 本次导出目录）完成词法匹配，
+/// 杜绝预白名单 `exists()/is_dir()/canonicalize()` 触发 SMB 外连或泄露目录存在性预言机。
+fn resolve_whitelisted_open_dir(
+    app: &AppHandle,
+    service: &Service,
+    trimmed: &str,
+) -> Option<PathBuf> {
+    let req_norm = normalize_path_for_compare(trimmed);
+    let mut req_variants = vec![req_norm.clone()];
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(rest) = req_norm.strip_prefix("/private/") {
+            req_variants.push(format!("/{rest}"));
+        } else if req_norm.starts_with('/') {
+            req_variants.push(format!("/private{req_norm}"));
+        }
+    }
+
+    let matches_any = |candidate_str: &str| -> bool {
+        let cand_norm = normalize_path_for_compare(candidate_str);
+        req_variants.iter().any(|v| v == &cand_norm)
+    };
+
     if let Ok(projects) = service.list_projects() {
         for proj in projects {
-            if let Ok(p_canon) = Path::new(&proj.path).canonicalize()
-                && p_canon == canon
+            if reject_unc_or_device_path(&proj.path).is_err() {
+                continue;
+            }
+            let raw_hit = matches_any(&proj.path);
+            let canon_opt = Path::new(&proj.path).canonicalize().ok();
+            let canon_hit = canon_opt
+                .as_ref()
+                .is_some_and(|c| matches_any(&c.to_string_lossy()));
+            if (raw_hit || canon_hit)
+                && let Some(canon) = canon_opt
             {
-                return true;
+                return Some(canon);
             }
         }
     }
@@ -326,52 +490,53 @@ fn is_allowed_open_dir(app: &AppHandle, service: &Service, canon: &Path) -> bool
             .recent_export_dirs
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if dirs.iter().any(|d| d == canon) {
-            return true;
+        for d in dirs.iter() {
+            if matches_any(&d.to_string_lossy()) {
+                return Some(d.clone());
+            }
         }
     }
-    false
+    None
 }
 
 fn open_path(app: &AppHandle, service: &Service, path: &str) -> Result<(), String> {
+    const DENY_MSG: &str = "安全限制：仅允许打开已登记的项目目录或本次导出目录";
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err("安全限制：不支持打开远程 UNC 网络路径".to_string());
-    }
-    let p = Path::new(trimmed);
-    if !p.exists() {
-        return Err(format!("路径不存在：{trimmed}"));
-    }
-    if !p.is_dir() {
-        return Err(format!("只允许打开文件夹目录：{trimmed}"));
-    }
-    let canon = p.canonicalize().map_err(|e| format!("路径无效：{e}"))?;
-    if !canon.is_dir() {
-        return Err(format!("只允许打开文件夹目录：{trimmed}"));
-    }
-    if !is_allowed_open_dir(app, service, &canon) {
-        return Err("安全限制：仅允许打开已登记的项目目录或本次导出目录".to_string());
+    reject_unc_or_device_path(trimmed).map_err(|e| e.to_string())?;
+    let expected_canon =
+        resolve_whitelisted_open_dir(app, service, trimmed).ok_or_else(|| DENY_MSG.to_string())?;
+    let canon = Path::new(trimmed)
+        .canonicalize()
+        .map_err(|_| DENY_MSG.to_string())?;
+    reject_unc_or_device_path(&canon.to_string_lossy()).map_err(|e| e.to_string())?;
+    if canon != expected_canon || !canon.is_dir() {
+        return Err(DENY_MSG.to_string());
     }
     #[cfg(target_os = "macos")]
     {
         if is_macos_bundle_dir(&canon) {
             return Err("安全限制：不允许打开可执行应用包目录".to_string());
         }
-        let mut cmd = std::process::Command::new("open");
+        let mut cmd = std::process::Command::new("/usr/bin/open");
         cmd.args(["-a", "Finder", "--"]).arg(&canon);
         spawn_and_reap(cmd, "无法打开目录")
     }
     #[cfg(target_os = "windows")]
     {
         let target = normalize_windows_local_path(&canon)?;
-        windows_shell_open(&target.to_string_lossy())
+        windows_shell_open(&target.to_string_lossy(), true)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let mut cmd = std::process::Command::new("xdg-open");
+        let bin = if Path::new("/usr/bin/xdg-open").is_file() {
+            "/usr/bin/xdg-open"
+        } else {
+            "xdg-open"
+        };
+        let mut cmd = std::process::Command::new(bin);
         cmd.arg(&canon);
         spawn_and_reap(cmd, "无法打开目录")
     }
@@ -388,17 +553,22 @@ fn open_external_url(raw: &str) -> Result<(), String> {
     let href = parsed.as_str();
     #[cfg(target_os = "windows")]
     {
-        windows_shell_open(href)
+        windows_shell_open(href, false)
     }
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = std::process::Command::new("open");
+        let mut cmd = std::process::Command::new("/usr/bin/open");
         cmd.arg(href);
         spawn_and_reap(cmd, "无法打开外部链接")
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let mut cmd = std::process::Command::new("xdg-open");
+        let bin = if Path::new("/usr/bin/xdg-open").is_file() {
+            "/usr/bin/xdg-open"
+        } else {
+            "xdg-open"
+        };
+        let mut cmd = std::process::Command::new(bin);
         cmd.arg(href);
         spawn_and_reap(cmd, "无法打开外部链接")
     }
@@ -445,6 +615,7 @@ fn dispatch(
             .map_err(err)
         }
         "app.quit" => {
+            wakes.signal_shutdown();
             service.shutdown();
             app.exit(0);
             ok()

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FolderGit2, FolderOpen, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { rpc } from '../bridge';
 import { useApp } from '../state';
@@ -31,25 +31,31 @@ export function ProjectsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const modalSessionRef = useRef(0);
+
+  const modalBusy = saving || pickingFolder;
 
   useEffect(() => {
     if (!modalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        setModalOpen(false);
+        if (!modalBusy) setModalOpen(false);
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [modalOpen]);
+  }, [modalOpen, modalBusy]);
 
   const openNew = () => {
+    modalSessionRef.current += 1;
     setForm(EMPTY_FORM);
     setModalOpen(true);
   };
 
   const openEdit = (p: Project) => {
+    modalSessionRef.current += 1;
     setForm({
       id: p.id,
       name: p.name,
@@ -60,16 +66,28 @@ export function ProjectsPage() {
     setModalOpen(true);
   };
 
+  const tryCloseModal = () => {
+    if (modalBusy) return;
+    modalSessionRef.current += 1;
+    setModalOpen(false);
+  };
+
   const pickFolder = async () => {
+    if (pickingFolder) return;
+    const session = modalSessionRef.current;
+    setPickingFolder(true);
     try {
       const res = await rpc<PickDirectoryResult>('app.pickDirectory', {
         initial: form.path || undefined,
       });
+      if (session !== modalSessionRef.current) return;
       if (res.path) {
         setForm((prev) => ({ ...prev, path: res.path! }));
       }
     } catch (e) {
-      toast(String(e), 'error');
+      if (session === modalSessionRef.current) toast(String(e), 'error');
+    } finally {
+      setPickingFolder(false);
     }
   };
 
@@ -78,6 +96,7 @@ export function ProjectsPage() {
       toast('请填写项目名称与本地文件夹路径', 'error');
       return;
     }
+    const session = modalSessionRef.current;
     setSaving(true);
     try {
       const aliases = form.aliasesText
@@ -91,7 +110,7 @@ export function ProjectsPage() {
         path: form.path.trim(),
         notes: form.notes.trim(),
       });
-      setModalOpen(false);
+      if (session === modalSessionRef.current) setModalOpen(false);
     } catch (e) {
       toast(String(e), 'error');
     } finally {
@@ -130,13 +149,20 @@ export function ProjectsPage() {
                   <div className="asset-card-head">
                     <h3 className="asset-card-title">{p.name}</h3>
                     <div style={{ display: 'flex', gap: 4 }}>
-                      <button type="button" className="win-btn" title="编辑项目" onClick={() => openEdit(p)}>
+                      <button
+                        type="button"
+                        className="win-btn"
+                        title="编辑项目"
+                        aria-label={`编辑项目 ${p.name}`}
+                        onClick={() => openEdit(p)}
+                      >
                         <Pencil size={14} />
                       </button>
                       <button
                         type="button"
                         className="win-btn close"
                         title="删除项目"
+                        aria-label={`删除项目 ${p.name}`}
                         onClick={() => {
                           if (window.confirm(`确定要删除项目「${p.name}」吗？相关联规则中的该项目引用也将被移除。`)) {
                             void deleteProject(p.id);
@@ -181,7 +207,7 @@ export function ProjectsPage() {
       </div>
 
       {modalOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setModalOpen(false)}>
+        <div className="modal-backdrop" onMouseDown={tryCloseModal}>
           <div
             className="modal"
             role="dialog"
@@ -191,7 +217,13 @@ export function ProjectsPage() {
           >
             <div className="modal-head">
               <h3>{form.id ? '编辑项目资产' : '新增项目资产'}</h3>
-              <button type="button" className="win-btn" onClick={() => setModalOpen(false)}>
+              <button
+                type="button"
+                className="win-btn"
+                aria-label="关闭项目弹窗"
+                disabled={modalBusy}
+                onClick={tryCloseModal}
+              >
                 <X size={15} />
               </button>
             </div>
@@ -226,9 +258,9 @@ export function ProjectsPage() {
                     onChange={(e) => setForm({ ...form, path: e.target.value })}
                     placeholder="/Users/you/repos/oms-core"
                   />
-                  <button type="button" className="btn" onClick={() => void pickFolder()}>
+                  <button type="button" className="btn" disabled={pickingFolder} onClick={() => void pickFolder()}>
                     <FolderOpen size={14} />
-                    浏览
+                    {pickingFolder ? '选择中...' : '浏览'}
                   </button>
                 </div>
               </div>
@@ -246,10 +278,10 @@ export function ProjectsPage() {
             </ScrollArea>
 
             <div className="modal-foot">
-              <button type="button" className="btn" onClick={() => setModalOpen(false)}>
+              <button type="button" className="btn" disabled={modalBusy} onClick={tryCloseModal}>
                 取消
               </button>
-              <button type="button" className="btn primary" disabled={saving} onClick={() => void handleSave()}>
+              <button type="button" className="btn primary" disabled={modalBusy} onClick={() => void handleSave()}>
                 {saving ? '保存中...' : '保存项目'}
               </button>
             </div>

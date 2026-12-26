@@ -121,8 +121,8 @@
   color: var(--text);
 }
 .win-btn.close:hover {
-  background: var(--danger);
-  color: #fff;
+  background: var(--danger-hover-bg);
+  color: var(--danger-hover-fg);
 }
 
 /* Body */
@@ -579,12 +579,10 @@
   gap: 7px;
 }
 .proj-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 60;
+  position: fixed;
+  z-index: 1600;
   width: 360px;
-  max-width: min(420px, calc(100vw - 80px));
+  max-width: min(420px, calc(100vw - 16px));
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -643,23 +641,38 @@
 .proj-option {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 8px;
+  gap: 6px;
+  padding: 2px 4px;
   border-radius: 8px;
   border: 1px solid transparent;
-  cursor: pointer;
-  outline: none;
   transition:
     background 0.12s,
     border-color 0.12s;
 }
 .proj-option:hover,
-.proj-option:focus-visible {
+.proj-option:focus-within {
   background: var(--surface-hover);
 }
 .proj-option.checked {
   background: var(--accent-soft);
   border-color: var(--accent-border);
+}
+.proj-option-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.proj-option-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .proj-check {
   width: 15px;
@@ -1755,7 +1768,7 @@
   position: fixed;
   inset: auto;
   margin: 0;
-  z-index: 1000;
+  z-index: 2400;
   width: max-content;
   max-width: min(268px, calc(100vw - 16px));
   padding: 8px 10px;
@@ -2272,7 +2285,7 @@
   height: 32px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--surface);
+  background-color: var(--surface);
   color: var(--text);
   padding: 0 10px;
   font-size: 12.5px;
@@ -2281,6 +2294,9 @@
   transition:
     border-color 0.15s,
     box-shadow 0.15s;
+}
+.provider-form label > select {
+  padding-right: 30px;
 }
 .provider-form label > input:focus,
 .provider-form label > select:focus,
@@ -2670,7 +2686,7 @@
 }
 .context-menu {
   position: fixed;
-  z-index: 2500;
+  z-index: 1450;
   min-width: 184px;
   padding: 4px;
   display: flex;
@@ -2726,7 +2742,7 @@
   background: var(--border);
 }
 
-/* AI 分析中：状态胶囊 spinner + Apple Intelligence 三层虹彩溢光边框 + 文字微光扫描
+/* AI 分析中：单层 GPU 合成虹彩边框 + 合成层透明度呼吸（移除逐帧高斯模糊与主线程 background-position 重绘）
  * 注：旋转关键帧使用 -180deg -> 180deg，规避 Vite 8 / LightningCSS 将 rotate(0deg) 压缩为非法无单位 rotate(0) 导致的停帧
  */
 .status-pill.is-analyzing {
@@ -2752,42 +2768,24 @@
   isolation: isolate;
   border-color: transparent;
   background: transparent;
+  box-shadow: 0 0 12px -2px color-mix(in srgb, var(--accent) 26%, transparent);
 }
 .task-card.is-analyzing:hover {
   border-color: transparent;
-  box-shadow: none;
+  box-shadow: 0 0 16px -2px color-mix(in srgb, var(--accent) 36%, transparent);
 }
 .task-card.selected.is-analyzing,
 .task-card.selected.is-analyzing:hover {
   border-color: transparent;
-  box-shadow: 0 0 0 2.5px var(--accent-soft);
+  box-shadow:
+    0 0 0 2.5px var(--accent-soft),
+    0 0 14px -2px color-mix(in srgb, var(--accent) 32%, transparent);
 }
-.task-card.is-analyzing > :not(.task-card-glow):not(.task-card-glow-aura) {
+.task-card.is-analyzing > :not(.task-card-glow) {
   position: relative;
   z-index: 2;
 }
-/* 1. 外层柔焦光晕 */
-.task-card-glow-aura {
-  position: absolute;
-  inset: -1px;
-  border-radius: 12px;
-  overflow: hidden;
-  filter: blur(6px);
-  opacity: 0.28;
-  pointer-events: none;
-  z-index: 0;
-  transition: opacity 0.18s ease;
-}
-.task-card.is-analyzing:hover .task-card-glow-aura {
-  opacity: 0.34;
-}
-:root[data-theme='dark'] .task-card-glow-aura {
-  opacity: 0.5;
-}
-:root[data-theme='dark'] .task-card.is-analyzing:hover .task-card-glow-aura {
-  opacity: 0.58;
-}
-/* 2. 中层 1.75px 流动虹彩边框 */
+/* 单层 1.75px 流动虹彩边框（纯 GPU transform 合成，零 filter: blur 开销） */
 .task-card-glow {
   position: absolute;
   inset: -1px;
@@ -2823,35 +2821,12 @@
   z-index: 1;
   border-radius: 9.25px;
   background: var(--surface);
-  overflow: hidden;
   pointer-events: none;
 }
-/* 3. 内缘柔和溢光（无 mask-composite，零锯齿） */
-.task-card-glow-bleed {
-  position: absolute;
-  inset: 0;
-  border-radius: 9.25px;
-  overflow: hidden;
-  pointer-events: none;
-  z-index: 2;
-  filter: blur(9px);
-  opacity: 0.24;
-}
-:root[data-theme='dark'] .task-card-glow-bleed {
-  opacity: 0.34;
-}
-.task-card-glow-bleed-hole {
-  position: absolute;
-  inset: 3px;
-  border-radius: 7px;
-  background: var(--surface);
-  z-index: 1;
-}
-.task-card.multi-selected.is-analyzing .task-card-glow-inner,
-.task-card.multi-selected.is-analyzing .task-card-glow-bleed-hole {
+.task-card.multi-selected.is-analyzing .task-card-glow-inner {
   background: color-mix(in srgb, var(--accent) 12%, var(--surface));
 }
-/* 卡片内 AI 状态微光文字扫描（Vercel AI Elements / Shimmer 风格） */
+/* 卡片内 AI 状态微光文字（纯合成层 opacity 呼吸，避免 60~120FPS 主线程重绘） */
 .task-card-ai-shimmer {
   display: flex;
   align-items: center;
@@ -2868,23 +2843,23 @@
   border-radius: 50%;
   background: var(--accent);
   box-shadow: 0 0 8px var(--accent);
+  will-change: opacity, transform;
   animation: task-ai-dot-pulse 1.8s ease-in-out infinite;
 }
 .task-card-ai-text {
-  --ai-shimmer-peak: var(--text);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  background: linear-gradient(110deg, var(--text-3) 34%, var(--ai-shimmer-peak) 50%, var(--text-3) 66%);
-  background-size: 240% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: task-ai-shimmer 2.2s linear infinite;
+  color: var(--text-2);
+  will-change: opacity;
+  animation: task-ai-text-pulse 2s ease-in-out infinite;
 }
-:root[data-theme='dark'] .task-card-ai-text {
-  --ai-shimmer-peak: #ffffff;
+:root.page-hidden .task-card-glow-rotor,
+:root.page-hidden .task-card-ai-dot,
+:root.page-hidden .task-card-ai-text,
+:root.page-hidden .pill-spinner {
+  animation-play-state: paused !important;
 }
 @keyframes task-glow-rotate {
   from {
@@ -2894,12 +2869,13 @@
     transform: rotate(180deg);
   }
 }
-@keyframes task-ai-shimmer {
-  from {
-    background-position: 120% 0;
+@keyframes task-ai-text-pulse {
+  0%,
+  100% {
+    opacity: 0.56;
   }
-  to {
-    background-position: -120% 0;
+  50% {
+    opacity: 1;
   }
 }
 @keyframes task-ai-dot-pulse {
@@ -2917,12 +2893,13 @@
   .task-card-glow-rotor,
   .task-card-ai-dot,
   .task-card-ai-text,
-  .pill-spinner {
+  .pill-spinner,
+  .settings-modal,
+  .context-menu {
     animation: none;
   }
   .task-card-ai-text {
-    background: none;
-    color: var(--text-2);
+    opacity: 1;
   }
 }
 
@@ -3199,7 +3176,7 @@
 }
 .usage-pop {
   position: fixed;
-  z-index: 2200;
+  z-index: 1400;
   max-width: calc(100vw - 16px);
   background: var(--surface);
   border: 1px solid var(--border-strong);

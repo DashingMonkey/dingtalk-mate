@@ -182,26 +182,8 @@ impl SourceSession for PushInboxSession {
         window_ms: i64,
         limit: usize,
     ) -> Result<Vec<ChatMessage>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let since_ms = before_or_at_ms.saturating_sub(window_ms);
-        let rows = self.store.inbox_history(
-            &self.source_id,
-            conv_id,
-            since_ms,
-            before_or_at_ms,
-            limit.saturating_mul(2).max(16),
-        )?;
-        let mut filtered: Vec<ChatMessage> = rows
-            .into_iter()
-            .filter(|m| !m.is_system && (!m.text.trim().is_empty() || !m.images.is_empty()))
-            .collect();
-        if filtered.len() > limit {
-            let start = filtered.len() - limit;
-            filtered.drain(0..start);
-        }
-        Ok(filtered)
+        self.store
+            .inbox_recent_before(&self.source_id, conv_id, before_or_at_ms, window_ms, limit)
     }
 
     fn recalled(&self, refs: &[MsgRef]) -> Result<HashSet<MsgRef>> {

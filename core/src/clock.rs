@@ -37,9 +37,15 @@ impl VirtualClock {
     }
 
     pub fn advance_ms(&self, delta_ms: i64) -> i64 {
-        self.current_ms
-            .fetch_add(delta_ms, Ordering::SeqCst)
-            .saturating_add(delta_ms)
+        let mut next_val = 0i64;
+        let _ = self
+            .current_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                let next = cur.saturating_add(delta_ms);
+                next_val = next;
+                Some(next)
+            });
+        next_val
     }
 
     pub fn advance_secs(&self, secs: i64) -> i64 {
