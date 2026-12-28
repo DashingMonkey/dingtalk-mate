@@ -453,6 +453,8 @@ fn resolve_whitelisted_open_dir(
     trimmed: &str,
 ) -> Option<PathBuf> {
     let req_norm = normalize_path_for_compare(trimmed);
+    // `mut` 仅在 macOS 的 /private 前缀补全分支里会用到，其他平台会触发 unused_mut。
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut req_variants = vec![req_norm.clone()];
     #[cfg(target_os = "macos")]
     {
