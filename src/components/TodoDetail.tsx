@@ -34,6 +34,7 @@ import {
 import { useApp } from '../state';
 import { normalizeUsage } from '../usage';
 import type { AuditExportResult, Todo } from '../../shared/api';
+import { confirmDialog } from './ConfirmDialog';
 import { MarkdownText } from './MarkdownText';
 import { ProjectPicker } from './ProjectPicker';
 import { ScrollArea } from './ScrollArea';
@@ -256,23 +257,31 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     if (busyRef.current || exportingRef.current || confirmingDeleteRef.current) return;
     confirmingDeleteRef.current = true;
     setMoreMenuOpen(false);
-    window.requestAnimationFrame(() => {
-      window.setTimeout(() => {
-        confirmingDeleteRef.current = false;
+    const todoId = todo.id;
+    void (async () => {
+      try {
+        const confirmed = await confirmDialog({
+          title: '删除任务',
+          message: '确定要永久删除这条任务记录吗？此操作不可恢复。',
+          confirmLabel: '删除',
+          tone: 'danger',
+        });
         if (unmountedRef.current || busyRef.current || exportingRef.current) return;
-        if (!window.confirm('确定要永久删除这条任务记录吗？此操作不可恢复。')) {
+        if (!confirmed) {
           if (dirtyRef.current && !deletedRef.current) void flushRef.current();
           return;
         }
-        void runAction(async () => {
-          const ok = await deleteTodo(todo.id);
+        await runAction(async () => {
+          const ok = await deleteTodo(todoId);
           if (ok) {
             deletedRef.current = true;
             dirtyRef.current = false;
           }
         });
-      }, 0);
-    });
+      } finally {
+        confirmingDeleteRef.current = false;
+      }
+    })();
   };
 
   const handleStop = () =>

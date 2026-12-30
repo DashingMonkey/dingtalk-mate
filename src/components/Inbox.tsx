@@ -15,6 +15,7 @@ import { INTENT_META, formatDateTime, formatRelativeTime, isActiveStatus, source
 import { type DeskTab, useApp } from '../state';
 import { formatTokenCompact, formatUsageSummaryTitle, normalizeUsage } from '../usage';
 import type { TaskIntent, Todo } from '../../shared/api';
+import { confirmDialog } from './ConfirmDialog';
 import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
 import { StatusPill } from './StatusPill';
@@ -73,6 +74,7 @@ export function Inbox() {
   const [anchorId, setAnchorId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [acting, setActing] = useState(false);
+  const confirmingDeleteRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const listRootRef = useRef<HTMLDivElement>(null);
 
@@ -194,14 +196,26 @@ export function Inbox() {
   };
 
   const runBulkAction = async (ids: string[], action: 'complete' | 'void' | 'delete' | 'restore') => {
-    if (ids.length === 0 || acting) return;
+    if (ids.length === 0 || acting || confirmingDeleteRef.current) return;
     if (action === 'delete') {
       const prompt =
         ids.length > 1
           ? `确定要永久删除所选的 ${ids.length} 条任务记录吗？此操作不可恢复。`
           : '确定要永久删除这条任务记录吗？此操作不可恢复。';
       setCtxMenu(null);
-      if (!window.confirm(prompt)) return;
+      confirmingDeleteRef.current = true;
+      let confirmed = false;
+      try {
+        confirmed = await confirmDialog({
+          title: ids.length > 1 ? '批量删除任务' : '删除任务',
+          message: prompt,
+          confirmLabel: '删除',
+          tone: 'danger',
+        });
+      } finally {
+        confirmingDeleteRef.current = false;
+      }
+      if (!confirmed) return;
     }
     setActing(true);
     setCtxMenu(null);
@@ -247,7 +261,12 @@ export function Inbox() {
       onKeyDown={(event) => {
         const target = event.target as HTMLElement | null;
         if (target?.closest?.('input, textarea, select')) return;
-        if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+        if (
+          document.querySelector(
+            '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog[open]',
+          )
+        )
+          return;
         if (event.key === 'Escape') {
           if (ctxMenu) {
             setCtxMenu(null);

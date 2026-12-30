@@ -3,6 +3,7 @@ import { FolderGit2, FolderOpen, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { rpc } from '../bridge';
 import { useApp } from '../state';
 import type { PickDirectoryResult, Project } from '../../shared/api';
+import { confirmDialog } from './ConfirmDialog';
 import { ScrollArea } from './ScrollArea';
 
 interface FormState {
@@ -32,6 +33,8 @@ export function ProjectsPage() {
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [busyProjectIds, setBusyProjectIds] = useState<Set<string>>(() => new Set());
+  const confirmingDeleteRef = useRef<Set<string>>(new Set());
   const modalSessionRef = useRef(0);
 
   const modalBusy = saving || pickingFolder;
@@ -47,6 +50,33 @@ export function ProjectsPage() {
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [modalOpen, modalBusy]);
+
+  const handleDeleteProject = async (p: Project) => {
+    if (busyProjectIds.has(p.id) || confirmingDeleteRef.current.has(p.id)) return;
+    confirmingDeleteRef.current.add(p.id);
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog({
+        title: '删除项目',
+        message: `确定要删除项目「${p.name}」吗？相关联规则中的该项目引用也将被移除。`,
+        confirmLabel: '删除',
+        tone: 'danger',
+      });
+    } finally {
+      confirmingDeleteRef.current.delete(p.id);
+    }
+    if (!confirmed) return;
+    setBusyProjectIds((prev) => new Set(prev).add(p.id));
+    try {
+      await deleteProject(p.id);
+    } finally {
+      setBusyProjectIds((prev) => {
+        const next = new Set(prev);
+        next.delete(p.id);
+        return next;
+      });
+    }
+  };
 
   const openNew = () => {
     modalSessionRef.current += 1;
@@ -163,11 +193,8 @@ export function ProjectsPage() {
                         className="win-btn close"
                         title="删除项目"
                         aria-label={`删除项目 ${p.name}`}
-                        onClick={() => {
-                          if (window.confirm(`确定要删除项目「${p.name}」吗？相关联规则中的该项目引用也将被移除。`)) {
-                            void deleteProject(p.id);
-                          }
-                        }}
+                        disabled={busyProjectIds.has(p.id)}
+                        onClick={() => void handleDeleteProject(p)}
                       >
                         <Trash2 size={14} />
                       </button>

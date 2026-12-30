@@ -2,8 +2,11 @@ import './bridge';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { ensureInteractionTracker } from './motion';
 import './styles.css';
 import './app.css';
+
+ensureInteractionTracker();
 
 class Boundary extends React.Component<{ children: React.ReactNode }, { error: string }> {
   state = { error: '' };

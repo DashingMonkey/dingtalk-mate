@@ -3,9 +3,11 @@ import { ChevronDown, Link2, Pencil, Search, Trash2, User, Users, X } from 'luci
 import { useApp } from '../state';
 import type { Binding, BindingKind, BindingSaveInput, ConversationInfo } from '../../shared/api';
 import { ConversationPickerModal, conversationOptionKey, conversationSource } from './ConversationPickerModal';
+import { confirmDialog } from './ConfirmDialog';
 import { InfoTip } from './InfoTip';
 import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
+import { Select } from './Select';
 import { Toggle } from './Toggle';
 
 type KindFilter = 'all' | BindingKind;
@@ -126,6 +128,7 @@ export function BindingsPage() {
   const [form, setForm] = useState<BindingForm>(EMPTY_BINDING);
   const [saving, setSaving] = useState(false);
   const [busyBindingIds, setBusyBindingIds] = useState<Set<string>>(() => new Set());
+  const confirmingDeleteRef = useRef<Set<string>>(new Set());
   const modalSessionRef = useRef(0);
 
   // 「手动填写会话 ID」仅在找不到会话或手动兜底时展开
@@ -376,6 +379,33 @@ export function BindingsPage() {
     }
   };
 
+  const handleDeleteBinding = async (binding: Binding) => {
+    if (busyBindingIds.has(binding.id) || confirmingDeleteRef.current.has(binding.id)) return;
+    confirmingDeleteRef.current.add(binding.id);
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog({
+        title: '删除关联规则',
+        message: `确定要删除「${binding.targetName}」的关联规则吗？`,
+        confirmLabel: '删除',
+        tone: 'danger',
+      });
+    } finally {
+      confirmingDeleteRef.current.delete(binding.id);
+    }
+    if (!confirmed) return;
+    setBusyBindingIds((prev) => new Set(prev).add(binding.id));
+    try {
+      await deleteBinding(binding.id);
+    } finally {
+      setBusyBindingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(binding.id);
+        return next;
+      });
+    }
+  };
+
   const isBatchForm = !form.id && !showManual && form.targets.length > 1;
 
   const batchMergeCount = useMemo(() => {
@@ -569,11 +599,8 @@ export function BindingsPage() {
               className="win-btn close"
               title="删除关联"
               aria-label={`删除关联 ${b.targetName}`}
-              onClick={() => {
-                if (window.confirm(`确定要删除「${b.targetName}」的关联规则吗？`)) {
-                  void deleteBinding(b.id);
-                }
-              }}
+              disabled={busyBindingIds.has(b.id)}
+              onClick={() => void handleDeleteBinding(b)}
             >
               <Trash2 size={13} />
             </button>
@@ -801,12 +828,13 @@ export function BindingsPage() {
                   <div className="form-grid" style={{ marginTop: 6 }}>
                     <div className="form-field">
                       <label className="field-label">监听类型</label>
-                      <select
-                        className="select"
+                      <Select
+                        variant="block"
+                        ariaLabel="监听类型"
                         disabled={saving}
                         value={form.kind}
-                        onChange={(e) => {
-                          const nextKind = e.target.value as BindingKind;
+                        onChange={(v) => {
+                          const nextKind = v as BindingKind;
                           setForm((prev) => ({
                             ...prev,
                             targets: [],
@@ -814,10 +842,11 @@ export function BindingsPage() {
                             targetId: prev.kind === nextKind ? prev.targetId : '',
                           }));
                         }}
-                      >
-                        <option value="group">群聊（@我时触发）</option>
-                        <option value="direct">单聊联系人（发消息即触发）</option>
-                      </select>
+                        options={[
+                          { value: 'group', label: '群聊（@我时触发）' },
+                          { value: 'direct', label: '单聊联系人（发消息即触发）' },
+                        ]}
+                      />
                     </div>
                     <div className="form-field">
                       <label className="field-label">{form.kind === 'group' ? '钉钉群 cid *' : '联系人 uid *'}</label>

@@ -11,6 +11,7 @@ import {
 import { AuditExportModal } from './components/AuditExportModal';
 import { BindingPromptModal } from './components/BindingPromptModal';
 import { BindingsPage } from './components/BindingsPage';
+import { ConfirmDialogHost } from './components/ConfirmDialog';
 import { Inbox } from './components/Inbox';
 import { ProjectsPage } from './components/ProjectsPage';
 import { SettingsModal } from './components/SettingsModal';
@@ -154,6 +155,7 @@ export default function App() {
       <SettingsModal />
       <AuditExportModal />
       <BindingPromptModal />
+      <ConfirmDialogHost />
       <Toasts />
     </div>
   );
