@@ -2959,3 +2959,142 @@ fn snapshot_decrypts_encrypted_wal_frames_end_to_end() {
         msgs
     );
 }
+
+#[test]
+fn bootstrap_auto_detects_dingtalk_account_and_manual_refresh_syncs_conversations_while_paused() {
+    let root = tempfile::tempdir().unwrap();
+    let auto_uid = "12345678";
+    let account_dir = root.path().join("autodetect_v3");
+    fs::create_dir_all(account_dir.join("DBFiles")).unwrap();
+    fs::create_dir_all(root.path().join("log")).unwrap();
+    fs::write(
+        root.path().join("log").join("cef_debug.log"),
+        format!("[info] login ok real_uid={auto_uid} env=prod\n"),
+    )
+    .unwrap();
+    fs::write(
+        account_dir.join("user_config"),
+        base64::engine::general_purpose::STANDARD.encode(format!("{{\"salt\":\"{SALT}\"}}")),
+    )
+    .unwrap();
+
+    let plain_path = root.path().join("auto_plain.db");
+    let t0 = now_ms() - 60_000;
+    {
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tbconversation (
+              cid TEXT, type INTEGER, title TEXT, memberCount INTEGER, createAt INTEGER, lastModify INTEGER,
+              unreadCount INTEGER, top INTEGER, ownerId INTEGER, isNotification INTEGER, extension TEXT, status INTEGER
+            );
+            CREATE TABLE tbuser_profile_v2 (uid INTEGER, nick TEXT, realName TEXT, userType INTEGER);
+            CREATE TABLE tbuser_group_nick (cid TEXT, uid INTEGER, groupNick TEXT);
+            CREATE TABLE tbmsg_000 (
+              mid INTEGER, cid TEXT, senderId INTEGER, createdAt INTEGER, contentType INTEGER, content TEXT,
+              recallStatus INTEGER, atIds TEXT, attachments TEXT, creatorType INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbuser_profile_v2 VALUES (12345678, 'me', '我自己', 0), (20000001, 'zs', '张三', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tbconversation VALUES ('g_auto', 0, '自动识别测试群', 6, 0, ?1, 0, 0, 12345678, 0, '', 1)",
+            params![t0],
+        )
+        .unwrap();
+        // 写入一条可触发待办的真实 @我 消息，确保下方「暂停态不建待办」断言具备真实消息样本覆盖
+        conn.execute(
+            "INSERT INTO tbmsg_000 VALUES (9001, 'g_auto', 20000001, ?1, 1, '{\"text\":\"@我自己 下单接口报错帮忙查一下\"}', 0, '{\"12345678\":\"我自己\"}', '[]', 0)",
+            params![now_ms() - 30_000],
+        )
+        .unwrap();
+    }
+    let plain = fs::read(&plain_path).unwrap();
+    let key = crypto::derive_key_v3(auto_uid, SALT);
+    fs::write(account_dir.join("DBFiles").join("dingtalk.db"), encrypt_pages(&plain, &key))
+        .unwrap();
+
+    let data_dir = root.path().join("app-data");
+    let service = Service::new(&data_dir, "test").unwrap();
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: String::new(),
+            ..Settings::default()
+        })
+        .unwrap();
+
+    // 1) 未配置项目、未配置模型、未手动填 UID：bootstrap 应自动从日志识别 UID 并校验派生密钥，且持久化缓存
+    let boot0 = service.bootstrap().unwrap();
+    assert!(
+        boot0.source.configured,
+        "启动探测应自动识别本机钉钉账号并标记 configured=true"
+    );
+    assert_eq!(boot0.source.uid.as_deref(), Some(auto_uid));
+    assert!(boot0.conversations.is_empty());
+
+    // 2) 未配置项目和模型时：手动同步应拉取会话目录供会话关联选群，但保持暂停监听、不建任务、不推进游标
+    let st = service.refresh_source_manual().unwrap();
+    assert!(st.paused, "未配项目/模型时手动拉取会话目录后仍应保持暂停监听态");
+    assert_eq!(st.conversation_count, 1, "应同步出钉钉会话目录");
+
+    let boot1 = service.bootstrap().unwrap();
+    assert!(boot1.source.paused);
+    assert_eq!(boot1.conversations.len(), 1);
+    assert_eq!(boot1.conversations[0].title, "自动识别测试群");
+    assert!(
+        boot1.todos.is_empty(),
+        "即使库里已有 @我 提问，暂停监听态手动拉会话目录绝不得建待办"
+    );
+    assert!(boot1.cursor_ms.is_none(), "暂停监听态不得推进消息游标");
+
+    // 3) 切换为无效钉钉目录后：configured 应回落为 false，旧 dir/version/uid 清空，且手动同步报错
+    service
+        .save_settings(Settings {
+            dingtalk_dir: root.path().join("missing_dir_v3").to_string_lossy().to_string(),
+            uid: String::new(),
+            ..Settings::default()
+        })
+        .unwrap();
+    let boot_bad = service.bootstrap().unwrap();
+    assert!(!boot_bad.source.configured);
+    assert!(boot_bad.source.dir.is_none());
+    assert!(boot_bad.source.version.is_none());
+    assert!(boot_bad.source.uid.is_none());
+    assert!(service.refresh_source_manual().is_err());
+
+    // 4) 切回有效目录并配齐项目与模型，先将游标推进到最新（模拟无新消息）-> 从暂停恢复时 poll_source 必须返回 Ok(true) 以通知前端刷新
+    service
+        .save_settings(Settings {
+            dingtalk_dir: account_dir.to_string_lossy().to_string(),
+            uid: String::new(),
+            ..Settings::default()
+        })
+        .unwrap();
+    let repo_dir = root.path().join("repo-auto");
+    fs::create_dir_all(&repo_dir).unwrap();
+    service
+        .save_project(ProjectInput {
+            id: None,
+            name: "自动测试项目".into(),
+            aliases: vec![],
+            path: repo_dir.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    let mock_url = start_mock_llm_server();
+    configure_mock_model(&service, &mock_url);
+    let _ = service.reset_cursor().unwrap();
+    assert!(
+        service.poll_source(false).unwrap(),
+        "从暂停态恢复监听即使无新消息也应返回 Ok(true) 以推送前端刷新状态"
+    );
+    let resumed_st = service.source_status();
+    assert!(!resumed_st.paused);
+    assert!(resumed_st.ok);
+}

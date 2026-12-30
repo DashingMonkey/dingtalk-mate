@@ -20,7 +20,7 @@ import type {
 } from '../shared/api';
 import { rpc } from './bridge';
 import { evictTodoImages } from './components/TimelineImages';
-import { isActiveStatus } from './lib';
+import { isActiveStatus, isModelReady } from './lib';
 import { applyAppearance } from './theme';
 import { createToast, dropToast, pushToast, type Toast, type ToastOptions, type ToastTone } from './toast';
 
@@ -82,7 +82,7 @@ interface AppStore {
 
   load: () => Promise<void>;
   saveSettings: (patch: Partial<Settings>) => Promise<boolean>;
-  refreshSource: () => Promise<void>;
+  refreshSource: (options?: { silent?: boolean }) => Promise<'ok' | 'busy' | 'error'>;
   resetCursor: () => Promise<void>;
 
   saveProject: (input: ProjectSaveInput) => Promise<Project>;
@@ -155,6 +155,7 @@ const DEFAULT_MODEL: ModelInfo = {
 };
 
 let loadGen = 0;
+let latestLoadPromise: Promise<void> = Promise.resolve();
 const sliceVersions = {
   settings: 0,
   source: 0,
@@ -265,103 +266,114 @@ export const useApp = create<AppStore>((set, get) => ({
     const gen = ++loadGen;
     const startVersions = { ...sliceVersions };
     const startPatchSeq = todoPatchSeq;
-    try {
-      const data = await rpc<Bootstrap>('app.bootstrap');
-      if (gen !== loadGen) return;
+    const run = (async () => {
+      try {
+        const data = await rpc<Bootstrap>('app.bootstrap');
+        if (gen !== loadGen) {
+          // 若已被更新的并发 load() 取代，尾随等待其落盘后再返回，避免调用方读到尚未写入的旧 store 切片
+          await latestLoadPromise;
+          return;
+        }
 
-      // 分离 loadGen 与各切片修改版本号：即使在途 bootstrap 期间发生了设置/模型/游标/草稿写入，
-      // 也绝不整包丢弃 bootstrap（杜绝首次加载永久卡死在「加载中...」），而是按切片合并最新状态。
-      const settingsChanged = sliceVersions.settings !== startVersions.settings;
-      const sourceChanged = sliceVersions.source !== startVersions.source;
-      const modelChanged = sliceVersions.model !== startVersions.model;
+        // 分离 loadGen 与各切片修改版本号：即使在途 bootstrap 期间发生了设置/模型/游标/草稿写入，
+        // 也绝不整包丢弃 bootstrap（杜绝首次加载永久卡死在「加载中...」），而是按切片合并最新状态。
+        const settingsChanged = sliceVersions.settings !== startVersions.settings;
+        const sourceChanged = sliceVersions.source !== startVersions.source;
+        const modelChanged = sliceVersions.model !== startVersions.model;
 
-      if (!settingsChanged && pendingSettingsPatches.length === 0) {
-        committedSettings = data.settings;
-      }
-      const nextSettings =
-        settingsChanged || pendingSettingsPatches.length > 0
-          ? applySettingsPatches(committedSettings, pendingSettingsPatches)
-          : data.settings;
+        if (!settingsChanged && pendingSettingsPatches.length === 0) {
+          committedSettings = data.settings;
+        }
+        const nextSettings =
+          settingsChanged || pendingSettingsPatches.length > 0
+            ? applySettingsPatches(committedSettings, pendingSettingsPatches)
+            : data.settings;
 
-      // 合并在本次 load() 启动后才成功落库的局部草稿/复制补丁，防止陈旧 bootstrap 快照闪回刚保存的回复草稿
-      const mergedTodos = data.todos.map((t) => {
-        const patch = todoLocalPatches.get(t.id);
-        if (!patch) return t;
-        if (patch.epoch !== getTodoEpoch(t.id)) {
-          todoLocalPatches.delete(t.id);
-          return t;
-        }
-        let out = t;
-        let keepDraft = false;
-        let keepCopied = false;
-        if (
-          patch.draftSeq !== undefined &&
-          patch.draftSeq > startPatchSeq &&
-          patch.draftUpdatedAt !== undefined &&
-          t.updatedAt <= patch.draftUpdatedAt
-        ) {
-          out = {
-            ...out,
-            replyDraft: patch.replyDraft ?? null,
-            updatedAt: Math.max(out.updatedAt, patch.draftUpdatedAt),
-          };
-          keepDraft = true;
-        }
-        if (
-          patch.copiedSeq !== undefined &&
-          patch.copiedSeq > startPatchSeq &&
-          patch.copiedUpdatedAt !== undefined &&
-          (t.copiedAt == null || (patch.copiedAt != null && t.copiedAt < patch.copiedAt))
-        ) {
-          out = {
-            ...out,
-            copiedAt: patch.copiedAt ?? null,
-            updatedAt: Math.max(out.updatedAt, patch.copiedUpdatedAt),
-          };
-          keepCopied = true;
-        }
-        if (!keepDraft && !keepCopied) {
-          todoLocalPatches.delete(t.id);
-        }
-        return out;
-      });
-      if (todoLocalPatches.size > 0) {
-        const incomingIds = new Set(data.todos.map((t) => t.id));
-        for (const [tid, patch] of todoLocalPatches) {
-          const maxSeq = Math.max(patch.draftSeq ?? 0, patch.copiedSeq ?? 0);
-          if (!incomingIds.has(tid) && maxSeq <= startPatchSeq) {
-            todoLocalPatches.delete(tid);
+        // 合并在本次 load() 启动后才成功落库的局部草稿/复制补丁，防止陈旧 bootstrap 快照闪回刚保存的回复草稿
+        const mergedTodos = data.todos.map((t) => {
+          const patch = todoLocalPatches.get(t.id);
+          if (!patch) return t;
+          if (patch.epoch !== getTodoEpoch(t.id)) {
+            todoLocalPatches.delete(t.id);
+            return t;
+          }
+          let out = t;
+          let keepDraft = false;
+          let keepCopied = false;
+          if (
+            patch.draftSeq !== undefined &&
+            patch.draftSeq > startPatchSeq &&
+            patch.draftUpdatedAt !== undefined &&
+            t.updatedAt <= patch.draftUpdatedAt
+          ) {
+            out = {
+              ...out,
+              replyDraft: patch.replyDraft ?? null,
+              updatedAt: Math.max(out.updatedAt, patch.draftUpdatedAt),
+            };
+            keepDraft = true;
+          }
+          if (
+            patch.copiedSeq !== undefined &&
+            patch.copiedSeq > startPatchSeq &&
+            patch.copiedUpdatedAt !== undefined &&
+            (t.copiedAt == null || (patch.copiedAt != null && t.copiedAt < patch.copiedAt))
+          ) {
+            out = {
+              ...out,
+              copiedAt: patch.copiedAt ?? null,
+              updatedAt: Math.max(out.updatedAt, patch.copiedUpdatedAt),
+            };
+            keepCopied = true;
+          }
+          if (!keepDraft && !keepCopied) {
+            todoLocalPatches.delete(t.id);
+          }
+          return out;
+        });
+        if (todoLocalPatches.size > 0) {
+          const incomingIds = new Set(data.todos.map((t) => t.id));
+          for (const [tid, patch] of todoLocalPatches) {
+            const maxSeq = Math.max(patch.draftSeq ?? 0, patch.copiedSeq ?? 0);
+            if (!incomingIds.has(tid) && maxSeq <= startPatchSeq) {
+              todoLocalPatches.delete(tid);
+            }
           }
         }
-      }
 
-      applyAppearance(nextSettings.theme, nextSettings.accent);
-      const prevSelected = get().selectedId;
-      const exists = prevSelected && mergedTodos.some((t) => t.id === prevSelected);
-      const firstActive = mergedTodos.find((t) => isActiveStatus(t.status));
-      const fallbackId = exists ? prevSelected : (firstActive?.id ?? mergedTodos[0]?.id ?? null);
-      set((s) => ({
-        loaded: true,
-        loadError: null,
-        settings: nextSettings,
-        projects: data.projects,
-        bindings: data.bindings,
-        todos: mergedTodos,
-        conversations: data.conversations,
-        source: sourceChanged ? s.source : data.source,
-        model: modelChanged ? s.model : data.model,
-        appVersion: data.appVersion,
-        selectedId: fallbackId,
-      }));
-    } catch (e) {
-      if (gen !== loadGen) return;
-      const msg = String(e);
-      if (!get().loaded) {
-        set({ loadError: msg });
-      } else {
-        get().toast(`刷新工作台数据失败：${msg}`, 'error');
+        applyAppearance(nextSettings.theme, nextSettings.accent);
+        const prevSelected = get().selectedId;
+        const exists = prevSelected && mergedTodos.some((t) => t.id === prevSelected);
+        const firstActive = mergedTodos.find((t) => isActiveStatus(t.status));
+        const fallbackId = exists ? prevSelected : (firstActive?.id ?? mergedTodos[0]?.id ?? null);
+        set((s) => ({
+          loaded: true,
+          loadError: null,
+          settings: nextSettings,
+          projects: data.projects,
+          bindings: data.bindings,
+          todos: mergedTodos,
+          conversations: data.conversations,
+          source: sourceChanged ? s.source : data.source,
+          model: modelChanged ? s.model : data.model,
+          appVersion: data.appVersion,
+          selectedId: fallbackId,
+        }));
+      } catch (e) {
+        if (gen !== loadGen) {
+          await latestLoadPromise;
+          return;
+        }
+        const msg = String(e);
+        if (!get().loaded) {
+          set({ loadError: msg });
+        } else {
+          get().toast(`刷新工作台数据失败：${msg}`, 'error');
+        }
       }
-    }
+    })();
+    latestLoadPromise = run;
+    await run;
   },
 
   saveSettings: async (patch) => {
@@ -405,24 +417,40 @@ export const useApp = create<AppStore>((set, get) => ({
     return ok;
   },
 
-  refreshSource: async () => {
-    if (get().refreshingSource) return;
+  refreshSource: async (options) => {
+    if (get().refreshingSource) return 'busy';
     set({ refreshingSource: true });
     try {
       const source = await rpc<SourceStatus>('source.refresh');
       sliceVersions.source += 1;
       set({ source });
       await get().load();
-      if (source.paused) {
-        get().toast(source.pauseReason || '监听已暂停，请先添加项目并配置 AI 引擎', 'info');
-      } else if (source.ok) {
-        get().toast('已完成钉钉本地只读同步', 'success');
-      } else {
+      if (!source.paused && !source.ok) {
         get().toast(`同步失败：${source.error || '钉钉库未就绪'}`, 'error');
+        return 'error';
       }
+      if (!options?.silent) {
+        if (source.paused) {
+          const convCount = get().conversations.length || source.conversationCount;
+          if (convCount > 0) {
+            const { projects, model } = get();
+            const missing: string[] = [];
+            if (projects.length === 0) missing.push('添加项目');
+            if (!isModelReady(model)) missing.push('配置模型');
+            const suffix = missing.length > 0 ? `；${missing.join('并')}后将自动开始监听` : '';
+            get().toast(`已同步 ${convCount} 个钉钉会话，可直接配置会话关联${suffix}`, 'success');
+          } else {
+            get().toast(source.pauseReason || '监听已暂停，请先添加项目并配置 AI 引擎', 'info');
+          }
+        } else {
+          get().toast('已完成钉钉本地只读同步', 'success');
+        }
+      }
+      return 'ok';
     } catch (e) {
       await get().load();
       get().toast(`同步失败：${String(e)}`, 'error');
+      return 'error';
     } finally {
       set({ refreshingSource: false });
     }

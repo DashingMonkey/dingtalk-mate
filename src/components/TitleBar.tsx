@@ -1,6 +1,6 @@
 import { ChevronDown, Copy, Minus, RefreshCw, Settings2, Square, X } from 'lucide-react';
 import { isTauriRuntime, rpc, type DesktopPlatform } from '../bridge';
-import { isLoopbackBaseUrl, presetById } from '../lib';
+import { isModelReady, presetById } from '../lib';
 import { useApp } from '../state';
 import { BrandLogo } from './BrandLogo';
 
@@ -10,11 +10,15 @@ interface TitleBarProps {
 }
 
 export function TitleBar({ platform, maximized }: TitleBarProps) {
+  const loaded = useApp((s) => s.loaded);
+  const loadError = useApp((s) => s.loadError);
   const source = useApp((s) => s.source);
   const model = useApp((s) => s.model);
+  const projects = useApp((s) => s.projects);
   const settings = useApp((s) => s.settings);
   const refreshing = useApp((s) => s.refreshingSource);
   const refreshSource = useApp((s) => s.refreshSource);
+  const setPage = useApp((s) => s.setPage);
   const openSettings = useApp((s) => s.openSettings);
   const toast = useApp((s) => s.toast);
 
@@ -23,8 +27,65 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const isMac = platform === 'darwin';
   const showBrand = !isMac;
   const showWinControls = inTauri && !isMac;
-  const requiresKey = model.requiresKey ?? !isLoopbackBaseUrl(model.baseUrl);
-  const engineReady = Boolean(model.baseUrl.trim() && model.model.trim()) && (!requiresKey || model.hasKey);
+  const engineReady = isModelReady(model);
+  const sourceReady = source.configured || source.ok;
+  const hasProjects = projects.length > 0;
+
+  const pillAction = !loaded
+    ? {
+        tone: 'warn' as const,
+        label: loadError ? '初始化失败' : '正在加载...',
+        title: loadError || '正在加载工作台状态',
+        onClick: () => openSettings('source'),
+      }
+    : !sourceReady
+      ? {
+          tone: 'warn' as const,
+          label: '待配置：连接本机钉钉',
+          title: '前往设置指定或检查本机钉钉数据目录',
+          onClick: () => openSettings('source'),
+        }
+      : !hasProjects
+        ? {
+            tone: 'warn' as const,
+            label: '待配置：添加本地项目',
+            title: '前往项目资产库添加至少一个本地目录',
+            onClick: () => setPage('projects'),
+          }
+        : !engineReady
+          ? {
+              tone: 'warn' as const,
+              label: '待配置：配置 AI 模型',
+              title: '前往设置配置模型与 API Key',
+              onClick: () => openSettings('providers'),
+            }
+          : source.paused
+            ? {
+                tone: 'warn' as const,
+                label: '监听已暂停',
+                title: source.pauseReason || '监听已暂停',
+                onClick: () => openSettings('source'),
+              }
+            : source.ok
+              ? {
+                  tone: 'ok' as const,
+                  label: `SQLite 只读监听中 · ${source.conversationCount} 会话`,
+                  title: '查看钉钉本地 SQLite 只读监听状态',
+                  onClick: () => openSettings('source'),
+                }
+              : source.error
+                ? {
+                    tone: 'warn' as const,
+                    label: '钉钉库未就绪',
+                    title: source.error,
+                    onClick: () => openSettings('source'),
+                  }
+                : {
+                    tone: 'accent' as const,
+                    label: '正在连接钉钉…',
+                    title: '正在完成首次钉钉本地只读同步',
+                    onClick: () => openSettings('source'),
+                  };
 
   const engineLabel = `${preset.name} · ${model.model || '未选择模型'}`;
   const engineTitle = `${preset.name} · ${model.model || '未选择模型'}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;
@@ -66,18 +127,12 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
 
         <button
           type="button"
-          className={`live-pill ${source.paused ? 'warn' : source.ok ? 'ok' : 'warn'}`}
-          onClick={() => openSettings('source')}
-          title={source.paused ? source.pauseReason || '监听已暂停' : '查看钉钉本地 SQLite 只读监听状态'}
+          className={`live-pill ${pillAction.tone}`}
+          onClick={pillAction.onClick}
+          title={pillAction.title}
         >
           <span className="dot" />
-          <span>
-            {source.paused
-              ? '监听已暂停'
-              : source.ok
-                ? `SQLite 只读监听中 · ${source.conversationCount} 会话`
-                : '钉钉库未就绪'}
-          </span>
+          <span>{pillAction.label}</span>
         </button>
       </div>
 
@@ -87,7 +142,7 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
           className="btn sm"
           disabled={refreshing}
           onClick={() => void refreshSource()}
-          title="立即读取一次本地钉钉 SQLite 快照"
+          title="立即同步本地钉钉（未配置模型前也可先拉取会话列表）"
         >
           <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
           {refreshing ? '同步中' : '同步钉钉'}

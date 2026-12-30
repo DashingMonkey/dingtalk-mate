@@ -790,13 +790,14 @@ fn dispatch(
                 serde_json::from_value(params).map_err(|e| format!("设置参数错误：{e}"))?;
             let saved = service.save_settings(settings).map_err(err)?;
             wakes.wake_all();
+            worker::emit_changed(app);
             to_value(saved)
         }
         "source.refresh" => {
-            service.poll_source(true).map_err(err)?;
+            let status = service.refresh_source_manual().map_err(err)?;
             wakes.wake_detect();
             worker::emit_changed(app);
-            to_value(service.source_status())
+            to_value(status)
         }
         "source.resetCursor" => to_value(service.reset_cursor().map_err(err)?),
         "model.save" => {

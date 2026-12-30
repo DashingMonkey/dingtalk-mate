@@ -253,7 +253,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let wakes = state.wakes.clone();
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || svc.poll_source(true)).await;
+                        let _ =
+                            tokio::task::spawn_blocking(move || svc.refresh_source_manual()).await;
                         if let Some(st) = handle.try_state::<AppState>() {
                             st.tray_sync_running.store(false, Ordering::Release);
                         }

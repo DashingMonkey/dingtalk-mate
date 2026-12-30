@@ -861,6 +861,14 @@ export function SettingsModal() {
                     </strong>{' '}
                     · 版本 {source.version || '—'} · 会话 {source.conversationCount} · 消息 {source.messageCount} ·
                     上次同步 {formatRelativeTime(source.lastSyncAt)}
+                    {source.paused && !source.configured && (
+                      <>
+                        {' · '}
+                        <span style={{ color: 'var(--warn)' }}>
+                          {source.lastSyncError || '尚未识别到本机钉钉账号，请先登录钉钉或在下方指定数据目录 / UID'}
+                        </span>
+                      </>
+                    )}
                   </span>
                 </div>
 

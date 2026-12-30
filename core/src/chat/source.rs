@@ -183,6 +183,14 @@ pub trait ChatSource: Send + Sync {
     fn open_for_audit(&self) -> Result<Box<dyn SourceSession + '_>> {
         self.open()
     }
+    /// 仅拉取会话目录（群聊与联系人列表），不读取聊天消息正文、不推进游标。
+    /// 默认复用 `open()?.conversations()`；分库适配器可仅解密联系人与会话库。
+    fn list_conversations_only(&self) -> Result<(SourceMeta, Vec<ChatConversation>)> {
+        let (meta, _) = self.inspect_fingerprint()?;
+        let session = self.open()?;
+        let conversations = session.conversations()?;
+        Ok((meta, conversations))
+    }
     /// 返回已解析的允许读取图片根目录白名单（供分析阶段二次校验，Fail-Closed）。
     fn allowed_image_roots(&self) -> Vec<PathBuf> {
         Vec::new()

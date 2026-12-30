@@ -1987,6 +1987,11 @@
 .link-btn:hover {
   text-decoration: underline;
 }
+.link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  text-decoration: none;
+}
 .binding-target-summary {
   display: flex;
   align-items: center;
@@ -2139,6 +2144,143 @@
   margin: 0;
   font-size: 12.5px;
   max-width: 340px;
+}
+
+/* 极简轻图标行新手引导（无外框水印风格） */
+.onboarding-canvas {
+  background: var(--bg);
+}
+.onboarding-list {
+  width: 100%;
+  max-width: 268px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.onboarding-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+  color: color-mix(in srgb, var(--text) 72%, var(--text-3));
+  font-size: 13.5px;
+  transition:
+    background-color 0.14s ease,
+    color 0.14s ease,
+    opacity 0.14s ease;
+}
+.onboarding-row:hover,
+.onboarding-row:focus-visible {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.onboarding-row:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+}
+.onboarding-row.is-optional {
+  margin-top: 6px;
+  opacity: 0.82;
+}
+.onboarding-row.is-optional:hover,
+.onboarding-row.is-optional:focus-visible {
+  opacity: 1;
+}
+.onboarding-row.is-done {
+  color: var(--text-3);
+}
+.onboarding-row.is-done:hover,
+.onboarding-row.is-done:focus-visible {
+  color: var(--text-2);
+}
+.onboarding-icon {
+  flex-shrink: 0;
+  color: var(--text-3);
+  opacity: 0.78;
+}
+.onboarding-row.is-done .onboarding-icon {
+  color: color-mix(in srgb, var(--ok) 68%, var(--text-3));
+  opacity: 0.82;
+}
+.onboarding-label {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.onboarding-optional {
+  font-size: 11.5px;
+  color: var(--text-3);
+  opacity: 0.78;
+}
+.onboarding-tail {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+}
+.onboarding-check {
+  color: color-mix(in srgb, var(--ok) 74%, var(--text-3));
+}
+.onboarding-warn-icon {
+  color: color-mix(in srgb, var(--warn) 78%, var(--text-3));
+  flex-shrink: 0;
+}
+.onboarding-arrow {
+  color: var(--text-3);
+  opacity: 0;
+  transform: translateX(-2px);
+  transition:
+    opacity 0.14s ease,
+    transform 0.14s ease;
+}
+.onboarding-row:hover .onboarding-arrow,
+.onboarding-row:focus-visible .onboarding-arrow,
+.onboarding-status-btn:hover .onboarding-arrow,
+.onboarding-status-btn:focus-visible .onboarding-arrow {
+  opacity: 0.72;
+  transform: translateX(0);
+}
+.onboarding-ready {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--text-3);
+  user-select: none;
+}
+.onboarding-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  font-size: 13.5px;
+  color: var(--text-2);
+  transition:
+    background-color 0.14s ease,
+    color 0.14s ease;
+}
+.onboarding-status-btn:hover,
+.onboarding-status-btn:focus-visible {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.onboarding-status-btn:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
 }
 
 .error-box {

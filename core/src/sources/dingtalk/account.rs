@@ -174,8 +174,12 @@ fn log_dir_for(account_dir: &Path) -> Option<PathBuf> {
     account_dir.parent().map(|base| base.join("log"))
 }
 
-/// 从客户端日志中提取可能的真实 UID 候选，权重高的在前（最多 30 个）。
-pub fn uid_candidates(account_dir: &Path) -> Vec<String> {
+fn uid_candidates_with_limits(
+    account_dir: &Path,
+    max_cef: usize,
+    max_gaea: usize,
+    tail_bytes: u64,
+) -> Vec<String> {
     let Some(log_dir) = log_dir_for(account_dir) else {
         return Vec::new();
     };
@@ -202,12 +206,12 @@ pub fn uid_candidates(account_dir: &Path) -> Vec<String> {
     };
     sort_logs(&mut cef);
     sort_logs(&mut gaea);
-    cef.truncate(12);
-    gaea.truncate(3);
+    cef.truncate(max_cef);
+    gaea.truncate(max_gaea);
 
     let mut scores: BTreeMap<String, i64> = BTreeMap::new();
     for (_, _, name) in cef.into_iter().chain(gaea) {
-        let Some(text) = read_tail(&log_dir.join(name), 16 * 1024 * 1024) else {
+        let Some(text) = read_tail(&log_dir.join(name), tail_bytes) else {
             continue;
         };
         for (re, weight) in UID_PATTERNS.iter() {
@@ -221,6 +225,11 @@ pub fn uid_candidates(account_dir: &Path) -> Vec<String> {
     let mut list: Vec<(String, i64)> = scores.into_iter().collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     list.into_iter().take(30).map(|(k, _)| k).collect()
+}
+
+/// 从客户端日志中提取可能的真实 UID 候选，权重高的在前（最多 30 个）。
+pub fn uid_candidates(account_dir: &Path) -> Vec<String> {
+    uid_candidates_with_limits(account_dir, 12, 3, 16 * 1024 * 1024)
 }
 
 /// v2 目录名即 uid。
@@ -241,8 +250,11 @@ fn dir_uid(account_dir: &Path) -> Option<String> {
     }
 }
 
-/// 依次尝试：设置里的 uid → v2 目录名 → 日志候选，返回第一个能解密数据库的 uid。
-pub fn resolve_uid(account_dir: &Path, configured_uid: &str) -> Option<String> {
+fn resolve_uid_with_candidates(
+    account_dir: &Path,
+    configured_uid: &str,
+    log_candidates: Vec<String>,
+) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
     let configured = configured_uid.trim();
     if !configured.is_empty() {
@@ -253,7 +265,7 @@ pub fn resolve_uid(account_dir: &Path, configured_uid: &str) -> Option<String> {
             candidates.push(uid);
         }
     }
-    for c in uid_candidates(account_dir) {
+    for c in log_candidates {
         if !candidates.contains(&c) {
             candidates.push(c);
         }
@@ -261,6 +273,38 @@ pub fn resolve_uid(account_dir: &Path, configured_uid: &str) -> Option<String> {
     candidates
         .into_iter()
         .find(|uid| crypto::check_key(account_dir, uid))
+}
+
+/// 依次尝试：设置里的 uid → v2 目录名 → 全量日志候选，返回第一个能解密数据库的 uid。
+pub fn resolve_uid(account_dir: &Path, configured_uid: &str) -> Option<String> {
+    let logs = if !configured_uid.trim().is_empty()
+        && crypto::check_key(account_dir, configured_uid.trim())
+    {
+        Vec::new()
+    } else if let Some(uid) = dir_uid(account_dir)
+        && crypto::check_key(account_dir, &uid)
+    {
+        Vec::new()
+    } else {
+        uid_candidates(account_dir)
+    };
+    resolve_uid_with_candidates(account_dir, configured_uid, logs)
+}
+
+/// 轻量 UID 解析（供冷启动 `bootstrap` 探测）：优先检查配置 UID / v2 目录名，
+/// 仅在必要时扫描当前活跃的 `cef_debug.log` 与 `gaea.log` 末尾 1 MiB，避免大日志拖慢窗口首帧显示。
+pub fn resolve_uid_light(account_dir: &Path, configured_uid: &str) -> Option<String> {
+    let configured = configured_uid.trim();
+    if !configured.is_empty() && crypto::check_key(account_dir, configured) {
+        return Some(configured.to_string());
+    }
+    if let Some(uid) = dir_uid(account_dir)
+        && crypto::check_key(account_dir, &uid)
+    {
+        return Some(uid);
+    }
+    let logs = uid_candidates_with_limits(account_dir, 1, 1, 1024 * 1024);
+    resolve_uid_with_candidates(account_dir, configured_uid, logs)
 }
 
 #[cfg(test)]

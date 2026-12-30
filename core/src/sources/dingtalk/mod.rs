@@ -12,6 +12,7 @@ use std::{
         Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -525,6 +526,9 @@ impl SourceSession for DingTalkSession {
     }
 }
 
+const PROBE_POSITIVE_TTL: Duration = Duration::from_secs(30);
+const PROBE_NEGATIVE_TTL: Duration = Duration::from_secs(30);
+
 /// 钉钉本地 SQLite 只读数据源。
 pub struct DingTalkSource {
     id: String,
@@ -532,6 +536,8 @@ pub struct DingTalkSource {
     config: RwLock<DingTalkConfig>,
     config_gen: AtomicU64,
     resolved: Mutex<Option<ResolvedAccount>>,
+    probe_cache: Mutex<Option<(u64, Instant, Option<ResolvedAccount>)>>,
+    probe_lock: Mutex<()>,
 }
 
 impl DingTalkSource {
@@ -555,6 +561,8 @@ impl DingTalkSource {
             config: RwLock::new(config),
             config_gen: AtomicU64::new(0),
             resolved: Mutex::new(initial_resolved),
+            probe_cache: Mutex::new(None),
+            probe_lock: Mutex::new(()),
         })
     }
 
@@ -582,6 +590,7 @@ impl DingTalkSource {
             cfg.uid = next_uid;
             self.config_gen.fetch_add(1, Ordering::SeqCst);
             *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *self.probe_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
     }
 
@@ -592,6 +601,43 @@ impl DingTalkSource {
             .clone()
     }
 
+    /// 轻量探测本机钉钉账号与离线派生密钥是否已自动就绪：
+    /// - 命中同世代缓存且在 TTL（30s）内直接返回；
+    /// - 使用 `probe_lock` 单飞保护防止并发 bootstrap/status 风暴重复扫盘；
+    /// - 仅扫描活跃日志末尾 1 MiB + 验证数据库首页 16 字节，避免冷启动拖慢窗口显示。
+    pub fn inspect_account_light(&self) -> Option<ResolvedAccount> {
+        let check_cache = |current_gen: u64| -> Option<Option<ResolvedAccount>> {
+            let guard = self.probe_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let (cached_gen, probed_at, cached) = guard.as_ref()?;
+            if *cached_gen != current_gen {
+                return None;
+            }
+            match cached {
+                Some(acc) => {
+                    if probed_at.elapsed() < PROBE_POSITIVE_TTL
+                        && acc.dir.join("DBFiles").join("dingtalk.db").exists()
+                    {
+                        Some(Some(acc.clone()))
+                    } else {
+                        None
+                    }
+                }
+                None => (probed_at.elapsed() < PROBE_NEGATIVE_TTL).then_some(None),
+            }
+        };
+
+        let current_gen = self.config_gen.load(Ordering::SeqCst);
+        if let Some(hit) = check_cache(current_gen) {
+            return hit;
+        }
+        let _singleflight = self.probe_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let current_gen = self.config_gen.load(Ordering::SeqCst);
+        if let Some(hit) = check_cache(current_gen) {
+            return hit;
+        }
+        self.resolve_account_inner(true).ok()
+    }
+
     fn same_path(a: &Path, b: &Path) -> bool {
         a.to_string_lossy()
             .trim_end_matches(['/', '\\'])
@@ -599,6 +645,20 @@ impl DingTalkSource {
     }
 
     pub fn resolve_account(&self) -> Result<ResolvedAccount> {
+        self.resolve_account_inner(false)
+    }
+
+    fn store_probe_result(&self, gen_before: u64, value: Option<ResolvedAccount>) {
+        // 必须在持有 config 读锁时再校验世代并写入 resolved/probe_cache，防止并发 update_config 覆盖新配置
+        let _cfg_guard = self.config.read().unwrap_or_else(|p| p.into_inner());
+        if self.config_gen.load(Ordering::SeqCst) == gen_before {
+            *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = value.clone();
+            *self.probe_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((gen_before, Instant::now(), value));
+        }
+    }
+
+    fn resolve_account_inner(&self, light_log_scan: bool) -> Result<ResolvedAccount> {
         let (gen_before, cfg) = {
             let cfg_guard = self.config.read().unwrap_or_else(|p| p.into_inner());
             (self.config_gen.load(Ordering::SeqCst), cfg_guard.clone())
@@ -631,6 +691,7 @@ impl DingTalkSource {
             let db = existing.dir.join("DBFiles").join("dingtalk.db");
             if same_dir && uid_ok && db.exists() && crypto::check_key(&existing.dir, &existing.uid)
             {
+                self.store_probe_result(gen_before, Some(existing.clone()));
                 return Ok(existing.clone());
             }
         }
@@ -638,6 +699,7 @@ impl DingTalkSource {
         let dir = match configured_dir {
             Some(dir) => {
                 if !dir.join("DBFiles").join("dingtalk.db").exists() {
+                    self.store_probe_result(gen_before, None);
                     return Err(CoreError::msg(format!(
                         "指定的钉钉数据目录无效（缺少 DBFiles/dingtalk.db）：{}",
                         dir.display()
@@ -645,34 +707,44 @@ impl DingTalkSource {
                 }
                 dir
             }
-            None => discovered_dir.ok_or_else(|| {
-                CoreError::msg(
-                    "未找到本机钉钉账号目录（请先登录钉钉桌面端，或在设置中指定数据目录）",
-                )
-            })?,
+            None => match discovered_dir {
+                Some(dir) => dir,
+                None => {
+                    self.store_probe_result(gen_before, None);
+                    return Err(CoreError::msg(
+                        "未找到本机钉钉账号目录（请先登录钉钉桌面端，或在设置中指定数据目录）",
+                    ));
+                }
+            },
         };
 
-        let uid = account::resolve_uid(&dir, &cfg.uid).ok_or_else(|| {
-            CoreError::msg(
+        let uid_opt = if light_log_scan {
+            account::resolve_uid_light(&dir, &cfg.uid)
+        } else {
+            account::resolve_uid(&dir, &cfg.uid)
+        };
+        let Some(uid) = uid_opt else {
+            self.store_probe_result(gen_before, None);
+            return Err(CoreError::msg(
                 "无法解析钉钉账号 UID 或密钥不匹配（请确认本机钉钉已登录，或在设置中手动填写 UID）",
-            )
-        })?;
+            ));
+        };
         let version = if crypto::is_v2(&dir) { "v2" } else { "v3" };
         let resolved = ResolvedAccount {
             dir,
             version: version.to_string(),
             uid,
         };
-        // 在持有 config 读锁时再校验世代并写入 resolved，防止并发 update_config 后被旧解析结果覆盖
-        let _cfg_guard = self.config.read().unwrap_or_else(|p| p.into_inner());
-        if self.config_gen.load(Ordering::SeqCst) == gen_before {
-            *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = Some(resolved.clone());
-        }
+        self.store_probe_result(gen_before, Some(resolved.clone()));
         Ok(resolved)
     }
 
-    fn open_in_dir(&self, out_dir: &Path, clean_first: bool) -> Result<Box<dyn SourceSession + '_>> {
-        let resolved = self.resolve_account()?;
+    fn open_resolved_in_dir(
+        &self,
+        resolved: &ResolvedAccount,
+        out_dir: &Path,
+        clean_first: bool,
+    ) -> Result<DingTalkSession> {
         ensure_private_dir(out_dir)?;
         if clean_first {
             cleanup_snapshots_in_dir(out_dir, None);
@@ -683,12 +755,21 @@ impl DingTalkSource {
         let raw_roots = allowed_image_roots_for(&resolved.dir);
         let canon_roots = canonical_image_roots_for(&resolved.dir);
         let snapshot = Snapshot::open_with_image_roots(&info.path, my_uid, raw_roots)?;
-        Ok(Box::new(DingTalkSession {
+        Ok(DingTalkSession {
             source_id: self.id.clone(),
             snapshot,
             allowed_roots: canon_roots,
             _guard: guard,
-        }))
+        })
+    }
+
+    fn open_in_dir(&self, out_dir: &Path, clean_first: bool) -> Result<Box<dyn SourceSession + '_>> {
+        let resolved = self.resolve_account()?;
+        Ok(Box::new(self.open_resolved_in_dir(
+            &resolved,
+            out_dir,
+            clean_first,
+        )?))
     }
 }
 
@@ -737,6 +818,20 @@ impl ChatSource for DingTalkSource {
 
     fn open_for_audit(&self) -> Result<Box<dyn SourceSession + '_>> {
         self.open_in_dir(&self.snapshots_dir.join("audit"), false)
+    }
+
+    /// 复用单次 `resolve_account()` 与临时快照拉取会话目录，避免默认实现的二次解析与无用指纹计算。
+    fn list_conversations_only(&self) -> Result<(SourceMeta, Vec<ChatConversation>)> {
+        let resolved = self.resolve_account()?;
+        let session = self.open_resolved_in_dir(&resolved, &self.snapshots_dir, false)?;
+        let conversations = session.conversations()?;
+        let meta = SourceMeta {
+            configured: true,
+            dir: Some(resolved.dir.to_string_lossy().to_string()),
+            version: Some(resolved.version),
+            uid: Some(resolved.uid),
+        };
+        Ok((meta, conversations))
     }
 
     fn allowed_image_roots(&self) -> Vec<PathBuf> {

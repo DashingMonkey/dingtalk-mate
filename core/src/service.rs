@@ -456,11 +456,47 @@ impl Service {
             .unwrap_or_else(|| "消息".to_string())
     }
 
+    #[cfg(feature = "source-dingtalk")]
+    fn enrich_dingtalk_status(
+        &self,
+        st: &mut SourceStatus,
+        resolved: Option<&crate::sources::dingtalk::ResolvedAccount>,
+    ) {
+        if st.source_id != DEFAULT_DINGTALK_SOURCE_ID {
+            return;
+        }
+        if let Some(acc) = resolved {
+            st.configured = true;
+            st.dir = Some(acc.dir.to_string_lossy().to_string());
+            st.version = Some(acc.version.clone());
+            st.uid = Some(acc.uid.clone());
+        } else if !st.ok {
+            st.configured = false;
+            st.dir = None;
+            st.version = None;
+            st.uid = None;
+        }
+    }
+
     // ------------------------------------------------------------------ bootstrap / settings
     pub fn bootstrap(&self) -> Result<Bootstrap> {
-        // 先在锁外探测凭据库（涉及磁盘/DPAPI），避免持有 Service::inner 互斥锁阻塞并发 RPC
+        // 先在锁外探测凭据库与本机钉钉账号（仅轻量扫描活跃日志尾与首页 16 字节），避免持锁阻塞并发 RPC
         let has_key = self.vault.has(MODEL_API_KEY);
+        #[cfg(feature = "source-dingtalk")]
+        let dingtalk_account = self
+            .default_dingtalk
+            .as_ref()
+            .and_then(|dt| dt.inspect_account_light());
         let mut inner = self.lock();
+        #[cfg(feature = "source-dingtalk")]
+        if let Some(ref acc) = dingtalk_account {
+            if let Ok(json) = serde_json::to_string(acc) {
+                let key = resolved_meta_key(DEFAULT_DINGTALK_SOURCE_ID);
+                if inner.store.get_meta(&key).ok().flatten().as_deref() != Some(json.as_str()) {
+                    let _ = inner.store.set_meta(&key, &json);
+                }
+            }
+        }
         let settings = inner.store.get_settings()?;
         inner.settings = settings.clone();
         let projects = inner.store.list_projects()?;
@@ -478,6 +514,8 @@ impl Service {
                 .and_then(|s| s.parse::<i64>().ok());
             let st = inner.status_for(sid, src.platform());
             st.cursor_ms = cursor;
+            #[cfg(feature = "source-dingtalk")]
+            self.enrich_dingtalk_status(st, dingtalk_account.as_ref());
             sources.push(st.clone());
         }
 
@@ -881,6 +919,11 @@ impl Service {
 
     pub fn source_status(&self) -> SourceStatus {
         let (pid, pplat) = self.primary_source_identity();
+        #[cfg(feature = "source-dingtalk")]
+        let dingtalk_account = self
+            .default_dingtalk
+            .as_ref()
+            .and_then(|dt| dt.inspect_account_light());
         let mut inner = self.lock();
         let cursor = inner
             .store
@@ -890,11 +933,18 @@ impl Service {
             .and_then(|s| s.parse::<i64>().ok());
         let st = inner.status_for(&pid, &pplat);
         st.cursor_ms = cursor;
+        #[cfg(feature = "source-dingtalk")]
+        self.enrich_dingtalk_status(st, dingtalk_account.as_ref());
         st.clone()
     }
 
     pub fn all_source_statuses(&self) -> Vec<SourceStatus> {
         let registered = self.hub.all();
+        #[cfg(feature = "source-dingtalk")]
+        let dingtalk_account = self
+            .default_dingtalk
+            .as_ref()
+            .and_then(|dt| dt.inspect_account_light());
         let mut inner = self.lock();
         let mut out = Vec::with_capacity(registered.len());
         for src in &registered {
@@ -907,6 +957,8 @@ impl Service {
                 .and_then(|s| s.parse::<i64>().ok());
             let st = inner.status_for(sid, src.platform());
             st.cursor_ms = cursor;
+            #[cfg(feature = "source-dingtalk")]
+            self.enrich_dingtalk_status(st, dingtalk_account.as_ref());
             out.push(st.clone());
         }
         out
@@ -944,7 +996,7 @@ impl Service {
         if self.is_shutting_down() {
             return Ok(false);
         }
-        let _poll_guard = match self.poll_lock.try_lock() {
+        let poll_guard = match self.poll_lock.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -956,8 +1008,17 @@ impl Service {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
             }
         };
+        let (changed, _) = self.poll_source_locked(force, &poll_guard)?;
+        Ok(changed)
+    }
+
+    fn poll_source_locked(
+        &self,
+        force: bool,
+        _poll_guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<(bool, bool)> {
         if self.is_shutting_down() {
-            return Ok(false);
+            return Ok((false, false));
         }
 
         let sources = self.hub.all();
@@ -1025,7 +1086,7 @@ impl Service {
                         any_changed |= changed;
                     }
                 }
-                return Ok(any_changed);
+                return Ok((any_changed, true));
             }
 
             let mut resumed = HashSet::new();
@@ -1043,7 +1104,7 @@ impl Service {
         };
 
         if sources.is_empty() {
-            return Ok(false);
+            return Ok((!resumed_sources.is_empty(), false));
         }
 
         let settings = {
@@ -1054,7 +1115,7 @@ impl Service {
         };
         let (model_settings, api_key) = self.snapshot_model_config_and_key()?;
 
-        let mut any_changed = false;
+        let mut any_changed = !resumed_sources.is_empty();
         let mut succeeded_count = 0usize;
         let mut first_err: Option<CoreError> = None;
 
@@ -1107,7 +1168,128 @@ impl Service {
                 return Err(err);
             }
         }
-        Ok(any_changed)
+        Ok((any_changed, false))
+    }
+
+    /// 仅拉取各启用数据源的会话目录（群聊与联系人），不读取聊天消息正文、不推进游标、不建任务、不解除暂停监听态。
+    /// 供未配置模型或未添加项目时手动「同步钉钉」与「会话关联」提前选群使用。
+    pub fn sync_conversations_only(&self) -> Result<usize> {
+        if self.is_shutting_down() {
+            return Ok(0);
+        }
+        let poll_guard = self
+            .poll_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.sync_conversations_only_locked(&poll_guard)
+    }
+
+    fn sync_conversations_only_locked(
+        &self,
+        _poll_guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<usize> {
+        if self.is_shutting_down() {
+            return Ok(0);
+        }
+
+        let sources = self.hub.all();
+        if sources.is_empty() {
+            return Ok(0);
+        }
+        let settings = self.lock().store.get_settings()?;
+
+        let mut total = 0usize;
+        let mut succeeded_count = 0usize;
+        let mut first_err: Option<CoreError> = None;
+
+        for src in sources {
+            if self.is_shutting_down() {
+                break;
+            }
+            let explicitly_disabled = settings
+                .sources
+                .iter()
+                .find(|c| c.id == src.id())
+                .is_some_and(|c| !c.enabled);
+            if explicitly_disabled {
+                continue;
+            }
+            match src.list_conversations_only() {
+                Ok((meta, raw_convs)) => {
+                    #[cfg(feature = "source-dingtalk")]
+                    if let Some(ref dt) = self.default_dingtalk {
+                        if dt.id() == src.id() {
+                            if let Some(resolved) = dt.current_resolved() {
+                                if let Ok(json) = serde_json::to_string(&resolved) {
+                                    let _ = self
+                                        .lock()
+                                        .store
+                                        .set_meta(&resolved_meta_key(src.id()), &json);
+                                }
+                            }
+                        }
+                    }
+                    let conversations: Vec<ConversationInfo> = raw_convs
+                        .into_iter()
+                        .map(|c| c.to_conversation_info())
+                        .collect();
+                    let count = conversations.len();
+                    let now_ms = self.clock.now_ms();
+                    let mut inner = self.lock();
+                    inner
+                        .store
+                        .replace_conversations_for_source(src.id(), &conversations)?;
+                    let st = inner.status_for(src.id(), src.platform());
+                    st.configured = meta.configured;
+                    st.dir = meta.dir;
+                    st.version = meta.version;
+                    st.uid = meta.uid;
+                    st.conversation_count = count as i64;
+                    st.last_sync_at = Some(now_ms);
+                    st.last_sync_error = None;
+                    st.error = None;
+                    inner.save_source_status(src.id(), src.platform())?;
+                    total += count;
+                    succeeded_count += 1;
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let mut inner = self.lock();
+                    let st = inner.status_for(src.id(), src.platform());
+                    st.last_sync_error = Some(message);
+                    let _ = inner.save_source_status(src.id(), src.platform());
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if succeeded_count == 0 {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(total)
+    }
+
+    /// 显式手动同步（单次 `poll_lock` 临界区内判定并分发）：
+    /// 若已就绪则执行全量只读轮询；若因未配项目或未配模型处于暂停态，则仅拉取会话目录供会话关联选群。
+    pub fn refresh_source_manual(&self) -> Result<SourceStatus> {
+        if self.is_shutting_down() {
+            return Ok(self.source_status());
+        }
+        {
+            let poll_guard = self
+                .poll_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (_, is_paused) = self.poll_source_locked(true, &poll_guard)?;
+            if is_paused {
+                self.sync_conversations_only_locked(&poll_guard)?;
+            }
+        }
+        Ok(self.source_status())
     }
 
     fn poll_single_source(

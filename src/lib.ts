@@ -1,4 +1,4 @@
-import type { Accent, TaskIntent, ThinkingMode, Todo, TodoStatus, Trigger } from '../shared/api';
+import type { Accent, ModelInfo, TaskIntent, ThinkingMode, Todo, TodoStatus, Trigger } from '../shared/api';
 
 /** 与后端 model::is_loopback_base_url 同源：严格校验 http/https 协议并按 URL host 判定回环地址（localhost / 127.x / [::1]）。 */
 export function isLoopbackBaseUrl(raw?: string | null): boolean {
@@ -15,6 +15,12 @@ export function isLoopbackBaseUrl(raw?: string | null): boolean {
   } catch {
     return false;
   }
+}
+
+/** 判断模型配置是否就绪（API 地址、模型名非空，且非本机回环时已保存 API Key）。 */
+export function isModelReady(model: Pick<ModelInfo, 'baseUrl' | 'model' | 'hasKey' | 'requiresKey'>): boolean {
+  const requiresKey = model.requiresKey ?? !isLoopbackBaseUrl(model.baseUrl);
+  return Boolean(model.baseUrl.trim() && model.model.trim()) && (!requiresKey || model.hasKey);
 }
 
 /** 与后端 service::same_api_origin 同源：比较两个 API Base URL 是否属于同一来源（协议 + 主机 + 有效端口）。 */

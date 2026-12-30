@@ -1,17 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertCircle,
+  ArrowRight,
   Ban,
   Check,
   CheckCircle2,
+  Database,
+  FolderGit2,
   Inbox as InboxIcon,
+  Link2,
   MessageSquare,
+  RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import { INTENT_META, formatDateTime, formatRelativeTime, isActiveStatus, sourceLabel, taskMessageTime } from '../lib';
+import {
+  INTENT_META,
+  formatDateTime,
+  formatRelativeTime,
+  isActiveStatus,
+  isModelReady,
+  sourceLabel,
+  taskMessageTime,
+} from '../lib';
 import { type DeskTab, useApp } from '../state';
 import { formatTokenCompact, formatUsageSummaryTitle, normalizeUsage } from '../usage';
 import type { TaskIntent, Todo } from '../../shared/api';
@@ -57,6 +72,11 @@ interface ContextMenuState {
 export function Inbox() {
   const todos = useApp((s) => s.todos);
   const projects = useApp((s) => s.projects);
+  const bindings = useApp((s) => s.bindings);
+  const source = useApp((s) => s.source);
+  const model = useApp((s) => s.model);
+  const setPage = useApp((s) => s.setPage);
+  const openSettings = useApp((s) => s.openSettings);
   const deskTab = useApp((s) => s.deskTab);
   const setDeskTab = useApp((s) => s.setDeskTab);
   const intentFilter = useApp((s) => s.intentFilter);
@@ -254,6 +274,12 @@ export function Inbox() {
   const ctxIsRestorable = ctxTargetTodo
     ? ['done', 'voided', 'ignored'].includes(ctxTargetTodo.status)
     : deskTab !== 'active';
+
+  const engineReady = isModelReady(model);
+  const sourceReady = source.configured || source.ok;
+  const hasProjects = projects.length > 0;
+  const allRequiredReady = sourceReady && hasProjects && engineReady;
+  const sourceListening = source.ok && !source.paused;
 
   return (
     <div
@@ -516,6 +542,109 @@ export function Inbox() {
       {/* Right Detail Pane */}
       {selected ? (
         <TodoDetail key={selected.id} todo={selected} nowMs={nowMs} />
+      ) : !allRequiredReady ? (
+        <div className="empty-state onboarding-canvas">
+          <ul className="onboarding-list" aria-label="初始化步骤">
+            <li>
+              <button
+                type="button"
+                className={`onboarding-row${sourceReady ? ' is-done' : ''}`}
+                onClick={() => openSettings('source')}
+              >
+                <Database size={15} className="onboarding-icon" />
+                <span className="onboarding-label">连接本机钉钉</span>
+                <span className="onboarding-tail">
+                  {sourceReady ? (
+                    <Check size={15} className="onboarding-check" />
+                  ) : (
+                    <ArrowRight size={14} className="onboarding-arrow" />
+                  )}
+                </span>
+              </button>
+            </li>
+
+            <li>
+              <button
+                type="button"
+                className={`onboarding-row${hasProjects ? ' is-done' : ''}`}
+                onClick={() => setPage('projects')}
+              >
+                <FolderGit2 size={15} className="onboarding-icon" />
+                <span className="onboarding-label">添加本地项目</span>
+                <span className="onboarding-tail">
+                  {hasProjects ? (
+                    <Check size={15} className="onboarding-check" />
+                  ) : (
+                    <ArrowRight size={14} className="onboarding-arrow" />
+                  )}
+                </span>
+              </button>
+            </li>
+
+            <li>
+              <button
+                type="button"
+                className={`onboarding-row${engineReady ? ' is-done' : ''}`}
+                onClick={() => openSettings('providers')}
+              >
+                <Sparkles size={15} className="onboarding-icon" />
+                <span className="onboarding-label">配置 AI 模型</span>
+                <span className="onboarding-tail">
+                  {engineReady ? (
+                    <Check size={15} className="onboarding-check" />
+                  ) : (
+                    <ArrowRight size={14} className="onboarding-arrow" />
+                  )}
+                </span>
+              </button>
+            </li>
+
+            <li>
+              <button
+                type="button"
+                className={`onboarding-row is-optional${bindings.length > 0 ? ' is-done' : ''}`}
+                onClick={() => setPage('bindings')}
+              >
+                <Link2 size={15} className="onboarding-icon" />
+                <span className="onboarding-label">
+                  关联会话
+                  <span className="onboarding-optional">可选</span>
+                </span>
+                <span className="onboarding-tail">
+                  {bindings.length > 0 ? (
+                    <Check size={15} className="onboarding-check" />
+                  ) : (
+                    <ArrowRight size={14} className="onboarding-arrow" />
+                  )}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      ) : todos.length === 0 ? (
+        <div className="empty-state onboarding-canvas">
+          {sourceListening ? (
+            <div className="onboarding-ready">
+              <Check size={15} className="onboarding-check" />
+              <span>正在监听钉钉，等待新提问</span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="onboarding-status-btn"
+              onClick={() => openSettings('source')}
+              title={source.error || source.pauseReason || '查看钉钉数据源状态'}
+            >
+              {source.paused || source.error ? (
+                <AlertCircle size={15} className="onboarding-warn-icon" />
+              ) : (
+                <RefreshCw size={14} className="onboarding-icon spin" />
+              )}
+              <span>{source.paused ? '监听已暂停' : source.error ? '钉钉库未就绪' : '正在连接钉钉…'}</span>
+              <ArrowRight size={14} className="onboarding-arrow" />
+            </button>
+          )}
+        </div>
       ) : (
         <div className="empty-state">
           <InboxIcon size={34} />

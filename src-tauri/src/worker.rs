@@ -76,9 +76,20 @@ pub fn spawn(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
     });
 }
 
+#[derive(PartialEq, Eq)]
+struct SourceStatusSig {
+    configured: bool,
+    ok: bool,
+    paused: bool,
+    conversation_count: i64,
+    pause_reason: Option<String>,
+    error: Option<String>,
+}
+
 async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) {
     let mut first = true;
     let mut last_error: Option<String> = None;
+    let mut last_status_sig: Option<SourceStatusSig> = None;
     let mut shutdown_rx = wakes.subscribe_shutdown();
     loop {
         if wakes.is_shutting_down() || service.is_shutting_down() {
@@ -88,37 +99,51 @@ async fn ingest_loop(app: AppHandle, service: Arc<Service>, wakes: WorkerWakes) 
         // 把 poll 与 settings 读取放在同一 blocking 线程内，避免在 Tokio 异步协程中直接持 std::sync::Mutex + 读 SQLite
         let result = tokio::task::spawn_blocking(move || {
             let poll = svc.poll_source(false);
+            let status = svc.source_status();
+            let sig = SourceStatusSig {
+                configured: status.configured,
+                ok: status.ok,
+                paused: status.paused,
+                conversation_count: status.conversation_count,
+                pause_reason: status.pause_reason,
+                error: status.error,
+            };
             let interval = svc.current_settings().poll_interval_secs.clamp(3, 120);
-            (poll, interval)
+            (poll, sig, interval)
         })
         .await;
         if wakes.is_shutting_down() || service.is_shutting_down() {
             break;
         }
-        let interval = match &result {
-            Ok((Ok(true), secs)) => {
+        let interval = match result {
+            Ok((Ok(true), sig, secs)) => {
                 last_error = None;
+                last_status_sig = Some(sig);
                 emit_changed(&app);
                 // 有新待办或追问重入队时立即唤醒检测循环，不必干等 900ms 轮询间隔
                 wakes.wake_detect();
-                *secs
+                secs
             }
-            Ok((Ok(false), secs)) => {
-                if first || last_error.is_some() {
+            Ok((Ok(false), sig, secs)) => {
+                let status_changed = last_status_sig.as_ref() != Some(&sig);
+                last_status_sig = Some(sig);
+                if first || last_error.is_some() || status_changed {
                     last_error = None;
                     emit_changed(&app);
                 }
-                *secs
+                secs
             }
-            Ok((Err(err), secs)) => {
+            Ok((Err(err), sig, secs)) => {
                 let msg = err.to_string();
                 eprintln!("[dingtalkmate] 采集失败：{msg}");
-                // 持续相同报错只推送首次变化，避免每 5 秒触发一次全量 app.bootstrap 风暴
-                if last_error.as_deref() != Some(msg.as_str()) {
+                let status_changed = last_status_sig.as_ref() != Some(&sig);
+                last_status_sig = Some(sig);
+                // 持续相同报错且状态未变时只推送首次变化，避免每 5 秒触发一次全量 app.bootstrap 风暴
+                if last_error.as_deref() != Some(msg.as_str()) || status_changed {
                     last_error = Some(msg);
                     emit_changed(&app);
                 }
-                *secs
+                secs
             }
             Err(err) => {
                 eprintln!("[dingtalkmate] 采集任务异常：{err}");
