@@ -25,7 +25,7 @@ const now = Date.now();
 const state: Bootstrap = {
   settings: {
     theme: 'light',
-    accent: 'jade',
+    accent: 'blue',
     dingtalkDir: '/Users/dev/Library/Application Support/DingTalk/123456_v3',
     uid: '10001',
     pollIntervalSecs: 5,

@@ -1375,6 +1375,7 @@ fn settings_bidirectional_sync_and_inbox_prune_on_pause_or_audit_toggle() {
     });
     let legacy_settings: Settings = serde_json::from_value(legacy_json).unwrap();
     let saved4 = svc.save_settings(legacy_settings).unwrap();
+    assert_eq!(saved4.accent, "blue", "旧默认 accent=jade 应自动收敛到 blue");
     assert_eq!(saved4.sources.len(), 2, "省略 sources 不得抹除已有 wechat:work 配置");
     assert!(saved4.sources.iter().any(|s| s.id == "wechat:work"));
 

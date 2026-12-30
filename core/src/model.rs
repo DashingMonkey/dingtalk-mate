@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::chat::{DEFAULT_DINGTALK_SOURCE_ID, SourceConfig};
 
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
-pub const ACCENTS: [&str; 4] = ["jade", "amber", "slate", "rose"];
+pub const ACCENTS: [&str; 4] = ["blue", "amber", "slate", "rose"];
 pub const THINKING_MODES: [&str; 6] = ["default", "disabled", "enabled", "low", "medium", "high"];
 pub const INTENTS: [&str; 6] = ["bug", "field", "feasibility", "sql", "general", "chitchat"];
 
@@ -21,7 +21,7 @@ fn default_platform() -> String {
 pub struct Settings {
     /// system | light | dark
     pub theme: String,
-    /// jade | amber | slate | rose
+    /// blue | amber | slate | rose
     pub accent: String,
     /// 兼容旧前端顶层字段：空 = 自动发现钉钉账号目录（自动与 `sources[dingtalk:main]` 双向同步）
     #[serde(default)]
@@ -58,7 +58,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "system".into(),
-            accent: "jade".into(),
+            accent: "blue".into(),
             dingtalk_dir: String::new(),
             uid: String::new(),
             poll_interval_secs: 5,
@@ -79,7 +79,7 @@ impl Settings {
             self.theme = "system".into();
         }
         if !ACCENTS.contains(&self.accent.as_str()) {
-            self.accent = "jade".into();
+            self.accent = "blue".into();
         }
         self.poll_interval_secs = self.poll_interval_secs.clamp(3, 120);
         self.dingtalk_dir = self.dingtalk_dir.trim().to_string();

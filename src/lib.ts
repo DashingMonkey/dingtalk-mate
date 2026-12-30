@@ -170,7 +170,7 @@ export const ACCENT_THEMES: {
   swatch: string;
   secondary: string;
 }[] = [
-  { id: 'jade', name: '松石青', desc: '冷静克制的研发默认色', swatch: '#0d9488', secondary: '#14b8a6' },
+  { id: 'blue', name: '工程蓝', desc: '冷静克制的研发默认蓝', swatch: '#0969da', secondary: '#539ff9' },
   { id: 'amber', name: '琥珀金', desc: '温暖高亮的纸感工作台', swatch: '#d97706', secondary: '#f59e0b' },
   { id: 'slate', name: '石墨灰', desc: '极简高对比度终端风', swatch: '#334155', secondary: '#475569' },
   { id: 'rose', name: '绯红', desc: '醒目聚焦的高优警报风', swatch: '#e11d48', secondary: '#f43f5e' },

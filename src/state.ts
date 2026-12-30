@@ -114,7 +114,7 @@ interface AppStore {
 
 const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
-  accent: 'jade',
+  accent: 'blue',
   dingtalkDir: '',
   uid: '',
   pollIntervalSecs: 5,

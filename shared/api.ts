@@ -1,5 +1,5 @@
 export type ThemePref = 'system' | 'light' | 'dark';
-export type Accent = 'jade' | 'amber' | 'slate' | 'rose';
+export type Accent = 'blue' | 'amber' | 'slate' | 'rose';
 export type Page = 'desk' | 'projects' | 'bindings';
 export type SettingsTab = 'providers' | 'triage' | 'source' | 'appearance';
 export type BindingKind = 'group' | 'direct';

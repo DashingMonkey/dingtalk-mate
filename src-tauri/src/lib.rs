@@ -132,8 +132,8 @@ fn sync_windows_dwm(win: &WebviewWindow, dark: bool) {
 
     let Ok(hwnd) = win.hwnd() else { return };
     let corner: u32 = DWMWCP_ROUND;
-    // Win32 COLORREF (0x00BBGGRR)：对齐 styles.css 的 --border（亮 #dde3e8 / 暗 #273440）
-    let border_color: u32 = if dark { 0x0040_3427 } else { 0x00e8_e3dd };
+    // Win32 COLORREF (0x00BBGGRR)：对齐 styles.css 的 --border（亮 #dde3e8 / 暗 #34343a）
+    let border_color: u32 = if dark { 0x003a_3434 } else { 0x00e8_e3dd };
     unsafe {
         DwmSetWindowAttribute(
             hwnd.0,
@@ -171,7 +171,7 @@ pub fn sync_native_window_appearance(win: &WebviewWindow, theme_pref: &str, dark
         }
     }
     let bg = if dark {
-        Color(14, 19, 24, 255)
+        Color(24, 24, 26, 255)
     } else {
         Color(244, 246, 247, 255)
     };

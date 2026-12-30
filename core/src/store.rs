@@ -4058,10 +4058,28 @@ mod tests {
         let saved = store.save_settings(&s).unwrap();
         assert_eq!(saved.poll_interval_secs, 120);
         assert_eq!(saved.theme, "system");
-        assert_eq!(saved.accent, "jade");
+        assert_eq!(saved.accent, "blue");
         assert_eq!(saved.sources[0].option_str("dir"), "/tmp/dt");
         assert_eq!(saved.sources[0].option_str("uid"), "1000");
         assert_eq!(store.get_settings().unwrap(), saved);
+
+        // 旧版本默认 accent="jade" 直接从库中读取或保存时均应自动收敛到新默认 "blue" 且保留其余字段
+        let mut legacy = saved.clone();
+        legacy.accent = "jade".into();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![legacy_json],
+            )
+            .unwrap();
+        let loaded = store.get_settings().unwrap();
+        assert_eq!(loaded.accent, "blue");
+        assert_eq!(loaded.poll_interval_secs, saved.poll_interval_secs);
+        assert_eq!(loaded.dingtalk_dir, saved.dingtalk_dir);
+        assert_eq!(store.save_settings(&legacy).unwrap().accent, "blue");
     }
 
     #[test]

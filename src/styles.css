@@ -1,9 +1,10 @@
 /* DingTalkMate (钉钉搭子) v0.3 — First-Principles Developer Triage Desk Design System
- * 4 Non-Purple Themes: jade (松石青 default), amber (琥珀金), slate (石墨灰), rose (绯红)
+ * 4 Non-Purple Themes: blue (工程蓝 default), amber (琥珀金), slate (石墨灰), rose (绯红)
  */
 
 :root,
 :root[data-theme='light'] {
+  color-scheme: light;
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --bg: #f4f6f7;
   --bg-subtle: #ebeff1;
@@ -43,22 +44,23 @@
 }
 
 :root[data-theme='dark'] {
-  --bg: #0e1318;
-  --bg-subtle: #141b22;
-  --surface: #182028;
-  --surface-2: #1d2731;
-  --surface-hover: #23303c;
-  --border: #273440;
-  --border-strong: #374858;
-  --row-divider: rgba(237, 242, 246, 0.065);
-  --text: #edf2f6;
-  --text-2: #a3b3c2;
-  --text-3: #6e8091;
-  --code-bg: #0a0f14;
-  --code-text: #e6edf3;
+  color-scheme: dark;
+  --bg: #18181a;
+  --bg-subtle: #1d1d20;
+  --surface: #212124;
+  --surface-2: #28282c;
+  --surface-hover: #313136;
+  --border: #34343a;
+  --border-strong: #46464e;
+  --row-divider: rgba(242, 242, 245, 0.065);
+  --text: #f2f2f5;
+  --text-2: #a6a6b0;
+  --text-3: #8a8a94;
+  --code-bg: #131315;
+  --code-text: #e6e6eb;
 
-  --ok: #4ade80;
-  --ok-soft: rgba(74, 222, 128, 0.13);
+  --ok: #3fb950;
+  --ok-soft: rgba(63, 185, 80, 0.14);
   --warn: #fbbf24;
   --warn-soft: rgba(251, 191, 36, 0.14);
   --danger: #f87171;
@@ -68,32 +70,33 @@
   --info: #38bdf8;
   --info-soft: rgba(56, 189, 248, 0.14);
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.35);
-  --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.55);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.26);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.56);
 
-  --scrollbar-track-hover: rgba(237, 242, 246, 0.06);
-  --scrollbar-thumb: rgba(237, 242, 246, 0.24);
-  --scrollbar-thumb-hover: rgba(237, 242, 246, 0.38);
-  --scrollbar-thumb-active: rgba(237, 242, 246, 0.54);
+  --scrollbar-track-hover: rgba(242, 242, 245, 0.06);
+  --scrollbar-thumb: rgba(242, 242, 245, 0.24);
+  --scrollbar-thumb-hover: rgba(242, 242, 245, 0.38);
+  --scrollbar-thumb-active: rgba(242, 242, 245, 0.54);
   --scrollbar-shadow: rgba(0, 0, 0, 0.4);
 }
 
 /* ===== 4 Non-Purple Accent Themes ===== */
 :root,
-:root[data-accent='jade'] {
-  --accent: #0d9488;
-  --accent-hover: #0f766e;
-  --accent-soft: rgba(13, 148, 136, 0.11);
-  --accent-border: rgba(13, 148, 136, 0.32);
+:root[data-accent='blue'] {
+  --accent: #0969da;
+  --accent-hover: #0550ae;
+  --accent-soft: rgba(9, 105, 218, 0.1);
+  --accent-border: rgba(9, 105, 218, 0.32);
   --accent-fg: #ffffff;
 }
-:root[data-theme='dark'][data-accent='jade'] {
-  --accent: #14b8a6;
-  --accent-hover: #2dd4bf;
-  --accent-soft: rgba(20, 184, 166, 0.15);
-  --accent-border: rgba(45, 212, 191, 0.36);
-  --accent-fg: #052e2b;
+:root[data-theme='dark']:not([data-accent]),
+:root[data-theme='dark'][data-accent='blue'] {
+  --accent: #539ff9;
+  --accent-hover: #74b4ff;
+  --accent-soft: rgba(83, 159, 249, 0.15);
+  --accent-border: rgba(116, 180, 255, 0.38);
+  --accent-fg: #07152a;
 }
 
 :root[data-accent='amber'] {
@@ -119,11 +122,11 @@
   --accent-fg: #ffffff;
 }
 :root[data-theme='dark'][data-accent='slate'] {
-  --accent: #94a3b8;
-  --accent-hover: #cbd5e1;
-  --accent-soft: rgba(148, 163, 184, 0.15);
-  --accent-border: rgba(148, 163, 184, 0.34);
-  --accent-fg: #0f172a;
+  --accent: #d4d4dc;
+  --accent-hover: #e8e8f0;
+  --accent-soft: rgba(212, 212, 220, 0.14);
+  --accent-border: rgba(212, 212, 220, 0.34);
+  --accent-fg: #18181b;
 }
 
 :root[data-accent='rose'] {
@@ -473,7 +476,7 @@ textarea {
 }
 .btn.danger {
   color: var(--danger);
-  border-color: rgba(220, 38, 38, 0.25);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
   background: var(--danger-soft);
 }
 .btn.danger:hover:not(:disabled) {
@@ -521,6 +524,9 @@ textarea {
   background-size: 14px 14px;
   cursor: pointer;
 }
+:root[data-theme='dark'] .select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%238a8a94' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
 .textarea {
   padding: 8px 10px;
   resize: vertical;
@@ -566,6 +572,7 @@ textarea {
 }
 .switch.on .knob {
   transform: translateX(16px);
+  background: var(--accent-fg);
 }
 
 /* Segmented */
