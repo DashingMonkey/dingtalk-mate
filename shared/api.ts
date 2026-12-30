@@ -122,6 +122,8 @@ export interface ConversationInfo {
   cid: string;
   type: ConversationType;
   title: string;
+  /** 单聊时的对方原始昵称/花名（与姓名/备注不同时用于名称旁辅助展示和搜索） */
+  nickName?: string;
   otherUid: string;
   memberCount: number;
   lastModify: number;

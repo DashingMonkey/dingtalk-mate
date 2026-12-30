@@ -107,6 +107,7 @@ const state: Bootstrap = {
       cid: '10001:20002',
       type: 'single',
       title: '周明（数据开发）',
+      nickName: '明哥',
       otherUid: '20002',
       memberCount: 2,
       lastModify: now - 900_000,
@@ -119,6 +120,44 @@ const state: Bootstrap = {
       otherUid: '',
       memberCount: 15,
       lastModify: now - 2_400_000,
+    },
+    {
+      source: 'dingtalk:main',
+      cid: 'cid_east_wms',
+      type: 'group',
+      title: '【华东】星辰零售 WMS 现场答疑群',
+      otherUid: '',
+      memberCount: 38,
+      lastModify: now - 3_600_000 * 5,
+    },
+    {
+      source: 'dingtalk:main',
+      cid: 'cid_archive_2024',
+      type: 'group',
+      title: '2024 华东仓迁移归档群',
+      otherUid: '',
+      memberCount: 19,
+      lastModify: now - 86_400_000 * 120,
+    },
+    {
+      source: 'dingtalk:main',
+      cid: '10001:30001',
+      type: 'single',
+      title: '陈静（实施）',
+      nickName: 'Grace Chen',
+      otherUid: '30001',
+      memberCount: 2,
+      lastModify: now - 3_600_000 * 2,
+    },
+    {
+      source: 'dingtalk:main',
+      cid: '10001:30002',
+      type: 'single',
+      title: '林思琪（WMS产品）',
+      nickName: 'Siqi',
+      otherUid: '30002',
+      memberCount: 2,
+      lastModify: now - 86_400_000 * 4,
     },
   ],
   todos: [
@@ -373,6 +412,8 @@ ORDER BY total_received DESC;`,
   appVersion: '0.3.0-preview',
 };
 
+let mockBindingSeq = 0;
+
 function clone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v));
 }
@@ -505,21 +546,48 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         const idx = state.bindings.findIndex((x) => x.id === input.id);
         if (idx >= 0) {
           const old = state.bindings[idx];
+          const nextSource = input.source?.trim() || old.source || 'dingtalk:main';
+          const conflict = state.bindings.find(
+            (x) =>
+              x.id !== old.id &&
+              (x.source || 'dingtalk:main') === nextSource &&
+              x.kind === input.kind &&
+              x.targetId === input.targetId,
+          );
+          if (conflict) {
+            throw new Error(`会话「${conflict.targetName}」已存在关联规则，请直接编辑原规则或选择其他会话`);
+          }
           const autoProjectIds = (input.projectIds ?? []).filter((pid) => (old.autoProjectIds ?? []).includes(pid));
           state.bindings[idx] = {
             ...old,
             ...input,
             id: input.id,
-            source: input.source?.trim() || old.source || 'dingtalk:main',
+            source: nextSource,
             autoProjectIds,
             updatedAt: ts,
           };
           return clone(state.bindings[idx]) as T;
         }
       }
+      const nextSource = input.source?.trim() || 'dingtalk:main';
+      const dupIdx = state.bindings.findIndex(
+        (x) => (x.source || 'dingtalk:main') === nextSource && x.kind === input.kind && x.targetId === input.targetId,
+      );
+      if (dupIdx >= 0) {
+        const old = state.bindings[dupIdx];
+        state.bindings[dupIdx] = {
+          ...old,
+          targetName: input.targetName,
+          projectIds: input.projectIds ?? [],
+          hint: input.hint ?? '',
+          enabled: input.enabled ?? true,
+          updatedAt: ts,
+        };
+        return clone(state.bindings[dupIdx]) as T;
+      }
       const created: Binding = {
-        id: `bind_${ts}`,
-        source: input.source?.trim() || 'dingtalk:main',
+        id: `bind_${ts}_${++mockBindingSeq}`,
+        source: nextSource,
         kind: input.kind,
         targetId: input.targetId,
         targetName: input.targetName,

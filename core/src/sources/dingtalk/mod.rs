@@ -211,6 +211,7 @@ pub fn conv_to_chat_conversation(source_id: &str, c: &Conversation) -> ChatConve
         conv_id: c.cid.clone(),
         kind: ConvKind::from_str_lossy(&c.conv_type),
         title: c.title.clone(),
+        nick_name: c.nick_name.clone(),
         peer_id: c.other_uid.clone(),
         member_count: c.member_count,
         last_active: c.last_modify,

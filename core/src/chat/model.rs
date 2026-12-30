@@ -97,6 +97,9 @@ pub struct ChatConversation {
     pub conv_id: String,
     pub kind: ConvKind,
     pub title: String,
+    /// 单聊时的对方原始昵称/花名（与姓名/备注不同时用于名称旁辅助展示和搜索）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nick_name: String,
     /// 单聊时的对方用户 ID（群聊为空）。
     #[serde(default)]
     pub peer_id: String,
@@ -113,6 +116,7 @@ impl ChatConversation {
             cid: self.conv_id.clone(),
             conv_type: self.kind.as_str().to_string(),
             title: self.title.clone(),
+            nick_name: self.nick_name.clone(),
             other_uid: self.peer_id.clone(),
             member_count: self.member_count,
             last_modify: self.last_active,

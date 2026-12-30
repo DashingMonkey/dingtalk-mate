@@ -8,13 +8,16 @@
 export const OVERFLOW_EPSILON = 1;
 
 /** 滑块在常规高度轨道下的最小可抓取长度（px）。 */
-export const MIN_THUMB_SIZE = 24;
+export const MIN_THUMB_SIZE = 36;
+
+/** 长列表舒适模式下（如上千条会话选择器）的最小滑块高度（px）。 */
+export const COMFORTABLE_MIN_THUMB_SIZE = 44;
 
 /** 轨道距容器边缘的内缩距离（px），需与 `.xscroll-track` CSS 保持一致。 */
-export const TRACK_INSET = 2;
+export const TRACK_INSET = 3;
 
 /** 纵横双滚动条同时出现时为右下角预留的避让间距（px），需与 CSS 保持一致。 */
-export const TRACK_CORNER_GAP = 8;
+export const TRACK_CORNER_GAP = 10;
 
 export interface ScrollbarMetricsInput {
   viewportSize: number;
@@ -98,6 +101,17 @@ export function computeScrollFromDelta(startScroll: number, deltaPx: number, met
   }
   const scrollDelta = (deltaPx / metrics.maxThumbOffset) * metrics.maxScroll;
   return clamp(startScroll + scrollDelta, 0, metrics.maxScroll);
+}
+
+/**
+ * 根据点击轨道相对起点的像素偏移反推目标 `scrollTop` / `scrollLeft`（使滑块中心对齐点击处）。
+ */
+export function computeScrollFromTrackClick(clickOffsetPx: number, metrics: ScrollbarMetrics): number {
+  if (!metrics.needed || metrics.maxThumbOffset <= 0 || metrics.maxScroll <= 0) {
+    return 0;
+  }
+  const targetThumbOffset = clamp(clickOffsetPx - metrics.thumbSize / 2, 0, metrics.maxThumbOffset);
+  return clamp((targetThumbOffset / metrics.maxThumbOffset) * metrics.maxScroll, 0, metrics.maxScroll);
 }
 
 /**

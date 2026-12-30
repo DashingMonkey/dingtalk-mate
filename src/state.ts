@@ -28,6 +28,12 @@ export type { Toast, ToastTone } from './toast';
 
 export type DeskTab = 'active' | 'done' | 'voided' | 'ignored';
 
+export interface BatchSaveBindingsResult {
+  added: number;
+  updated: number;
+  failed: Array<{ targetId: string; targetName: string; error: string }>;
+}
+
 export interface BindingPrompt {
   todoId: string;
   targetName: string;
@@ -83,6 +89,7 @@ interface AppStore {
   deleteProject: (id: string) => Promise<void>;
 
   saveBinding: (input: BindingSaveInput) => Promise<Binding>;
+  saveBindingsBatch: (inputs: BindingSaveInput[]) => Promise<BatchSaveBindingsResult>;
   deleteBinding: (id: string) => Promise<void>;
   toggleBinding: (id: string, enabled: boolean) => Promise<void>;
 
@@ -454,6 +461,50 @@ export const useApp = create<AppStore>((set, get) => ({
     await get().load();
     get().toast(input.id ? '已更新会话关联' : '已保存会话关联', 'success');
     return saved;
+  },
+
+  saveBindingsBatch: async (inputs) => {
+    if (inputs.length === 0) {
+      return { added: 0, updated: 0, failed: [] };
+    }
+    let added = 0;
+    let updated = 0;
+    const failed: BatchSaveBindingsResult['failed'] = [];
+    try {
+      for (const input of inputs) {
+        try {
+          await rpc<Binding>('binding.save', input);
+          if (input.id) updated += 1;
+          else added += 1;
+        } catch (e) {
+          failed.push({
+            targetId: input.targetId,
+            targetName: input.targetName,
+            error: String(e),
+          });
+        }
+      }
+    } finally {
+      if (added + updated > 0) {
+        await get().load();
+      }
+    }
+
+    if (failed.length === 0) {
+      if (inputs.length === 1) {
+        get().toast(inputs[0].id ? '已更新会话关联' : '已保存会话关联', 'success');
+      } else {
+        const parts: string[] = [];
+        if (added > 0) parts.push(`新增 ${added} 条`);
+        if (updated > 0) parts.push(`合并更新 ${updated} 条`);
+        get().toast(`批量保存完成：${parts.join('，')}`, 'success');
+      }
+    } else if (added + updated > 0) {
+      get().toast(`已保存 ${added + updated} 条，${failed.length} 条失败：${failed[0].error}`, 'warning');
+    } else {
+      get().toast(`保存失败：${failed[0].error}`, 'error');
+    }
+    return { added, updated, failed };
   },
 
   deleteBinding: async (id) => {

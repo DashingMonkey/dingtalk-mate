@@ -160,6 +160,7 @@ pub struct Conversation {
     /// group | single
     pub conv_type: String,
     pub title: String,
+    pub nick_name: String,
     pub other_uid: String,
     pub member_count: i64,
     pub last_modify: i64,
@@ -848,6 +849,7 @@ impl Snapshot {
                     cid: cid.clone(),
                     conv_type: "group".into(),
                     title,
+                    nick_name: String::new(),
                     other_uid: String::new(),
                     member_count,
                     last_modify,
@@ -863,6 +865,10 @@ impl Snapshot {
                                 let name = user.display_name();
                                 if !name.is_empty() {
                                     conv.title = name;
+                                }
+                                let nick = user.nick.trim();
+                                if !nick.is_empty() && nick != conv.title {
+                                    conv.nick_name = nick.to_string();
                                 }
                                 conv.is_bot = user.is_bot();
                             }
@@ -983,6 +989,7 @@ impl Snapshot {
                 cid: c.cid.clone(),
                 conv_type: c.conv_type.clone(),
                 title: c.title.clone(),
+                nick_name: c.nick_name.clone(),
                 other_uid: c.other_uid.clone(),
                 member_count: c.member_count,
                 last_modify: c.last_modify,

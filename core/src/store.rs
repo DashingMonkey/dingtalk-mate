@@ -209,6 +209,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   cid          TEXT NOT NULL,
   type         TEXT NOT NULL,
   title        TEXT NOT NULL DEFAULT '',
+  nick_name    TEXT NOT NULL DEFAULT '',
   other_uid    TEXT NOT NULL DEFAULT '',
   member_count INTEGER NOT NULL DEFAULT 0,
   last_modify  INTEGER NOT NULL DEFAULT 0,
@@ -530,15 +531,39 @@ fn index_exists(conn: &Connection, index_name: &str) -> Result<bool> {
         .is_some())
 }
 
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE lower(name) = lower(?2) LIMIT 1",
+            params![table, column],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some())
+}
+
 fn ensure_v2_extensions(conn: &Connection) -> Result<()> {
     let needs_settled = !table_exists(conn, "settled_messages")?;
     let needs_todos_idx = !index_exists(conn, "idx_todos_updated")?;
     let needs_bindings_uniq = !index_exists(conn, "idx_bindings_unique_target")?;
     let needs_runs_uniq = !index_exists(conn, "idx_detection_runs_todo_seq")?;
-    if !needs_settled && !needs_todos_idx && !needs_bindings_uniq && !needs_runs_uniq {
+    let needs_conv_nick = !column_exists(conn, "conversations", "nick_name")?;
+    if !needs_settled
+        && !needs_todos_idx
+        && !needs_bindings_uniq
+        && !needs_runs_uniq
+        && !needs_conv_nick
+    {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if needs_conv_nick {
+        // 补齐 nick_name 列并清理历史数据源指纹，确保升级后的首次轮询能静默回填已有单聊昵称/花名
+        tx.execute_batch(
+            "ALTER TABLE conversations ADD COLUMN nick_name TEXT NOT NULL DEFAULT '';
+             DELETE FROM meta WHERE key LIKE 'source_fingerprint:%';",
+        )?;
+    }
     if needs_settled {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS settled_messages (
@@ -1265,6 +1290,21 @@ impl AppStore {
         let tx = self.begin_immediate()?;
         let id = if let Some(old) = existing {
             let source = explicit_source.unwrap_or(old.source.as_str());
+            let conflict: Option<String> = tx
+                .query_row(
+                    "SELECT target_name FROM bindings WHERE source = ?1 AND kind = ?2 AND target_id = ?3 AND id != ?4 LIMIT 1",
+                    params![source, kind, target_id, old.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(conflict_name) = conflict {
+                let label = conflict_name.trim();
+                return Err(CoreError::msg(if label.is_empty() {
+                    "目标会话已存在另一条关联规则，请直接编辑原规则或选择其他会话".to_string()
+                } else {
+                    format!("会话「{label}」已存在关联规则，请直接编辑原规则或选择其他会话")
+                }));
+            }
             tx.execute(
                 "UPDATE bindings SET source=?2, kind=?3, target_id=?4, target_name=?5, hint=?6, enabled=?7, updated_at=?8 WHERE id=?1",
                 params![
@@ -1503,8 +1543,8 @@ impl AppStore {
         tx.execute("DELETE FROM conversations WHERE source = ?1", params![source])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO conversations (source, cid, type, title, other_uid, member_count, last_modify, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO conversations (source, cid, type, title, nick_name, other_uid, member_count, last_modify, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for c in list {
                 stmt.execute(params![
@@ -1512,6 +1552,7 @@ impl AppStore {
                     c.cid,
                     c.conv_type,
                     c.title,
+                    c.nick_name,
                     c.other_uid,
                     c.member_count,
                     c.last_modify,
@@ -1525,7 +1566,7 @@ impl AppStore {
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT source, cid, type, title, other_uid, member_count, last_modify \
+            "SELECT source, cid, type, title, nick_name, other_uid, member_count, last_modify \
              FROM conversations ORDER BY last_modify DESC",
         )?;
         let rows = stmt
@@ -1535,9 +1576,10 @@ impl AppStore {
                     cid: row.get(1)?,
                     conv_type: row.get(2)?,
                     title: row.get(3)?,
-                    other_uid: row.get(4)?,
-                    member_count: row.get(5)?,
-                    last_modify: row.get(6)?,
+                    nick_name: row.get(4)?,
+                    other_uid: row.get(5)?,
+                    member_count: row.get(6)?,
+                    last_modify: row.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3632,6 +3674,7 @@ impl AppStore {
                     } else {
                         title
                     },
+                    nick_name: String::new(),
                     peer_id,
                     member_count: 0,
                     last_active,
@@ -3663,6 +3706,7 @@ impl AppStore {
                         } else {
                             title
                         },
+                        nick_name: String::new(),
                         peer_id,
                         member_count: 0,
                         last_active,
@@ -4965,5 +5009,140 @@ mod tests {
             store.get_settings().is_err(),
             "H12：损坏的应用配置 JSON 必须 Fail-Closed 报错而非静默清空"
         );
+    }
+
+    #[test]
+    fn v2_extension_adds_nick_name_column_clears_fingerprint_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_no_nick.db");
+        {
+            let store = AppStore::open(&db_path).unwrap();
+            store
+                .set_meta("source_fingerprint:dingtalk:main", "fp_old")
+                .unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE conversations;
+                     CREATE TABLE conversations (
+                       source       TEXT NOT NULL DEFAULT 'dingtalk:main',
+                       cid          TEXT NOT NULL,
+                       type         TEXT NOT NULL,
+                       title        TEXT NOT NULL DEFAULT '',
+                       other_uid    TEXT NOT NULL DEFAULT '',
+                       member_count INTEGER NOT NULL DEFAULT 0,
+                       last_modify  INTEGER NOT NULL DEFAULT 0,
+                       updated_at   INTEGER NOT NULL,
+                       PRIMARY KEY (source, cid)
+                     );
+                     INSERT INTO conversations (source, cid, type, title, other_uid, member_count, last_modify, updated_at)
+                     VALUES ('dingtalk:main', '10001:20002', 'single', '老联系人', '20002', 2, 1000, 1000);",
+                )
+                .unwrap();
+        }
+
+        let store = AppStore::open(&db_path).unwrap();
+        assert_eq!(
+            store.get_meta("source_fingerprint:dingtalk:main").unwrap(),
+            None
+        );
+        let before = store.list_conversations().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].cid, "10001:20002");
+        assert_eq!(before[0].nick_name, "");
+
+        store
+            .replace_conversations_for_source(
+                "dingtalk:main",
+                &[
+                    ConversationInfo {
+                        source: "dingtalk:main".into(),
+                        cid: "10001:20003".into(),
+                        conv_type: "single".into(),
+                        title: "陈明远".into(),
+                        nick_name: "明远".into(),
+                        other_uid: "20003".into(),
+                        member_count: 2,
+                        last_modify: 2000,
+                    },
+                    ConversationInfo {
+                        source: "dingtalk:main".into(),
+                        cid: "cid_impl_north".into(),
+                        conv_type: "group".into(),
+                        title: "华东交付群".into(),
+                        nick_name: String::new(),
+                        other_uid: String::new(),
+                        member_count: 42,
+                        last_modify: 3000,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let after = store.list_conversations().unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].cid, "cid_impl_north");
+        assert_eq!(after[0].nick_name, "");
+        assert_eq!(after[1].cid, "10001:20003");
+        assert_eq!(after[1].nick_name, "明远");
+
+        let parsed: ConversationInfo = serde_json::from_str(
+            r#"{"cid":"10001:20002","type":"single","title":"张三","otherUid":"20002","memberCount":2,"lastModify":123}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.nick_name, "");
+    }
+
+    #[test]
+    fn save_binding_update_conflict_returns_friendly_error() {
+        let (_dir, store) = open_temp();
+        let p = store
+            .save_project(&crate::model::ProjectInput {
+                id: None,
+                name: "WMS".into(),
+                aliases: vec![],
+                path: "/tmp/wms".into(),
+                notes: String::new(),
+            })
+            .unwrap();
+        let b1 = store
+            .save_binding(&BindingInput {
+                id: None,
+                source: Some("dingtalk:main".into()),
+                kind: "group".into(),
+                target_id: "cid_a".into(),
+                target_name: "群A".into(),
+                project_ids: vec![p.id.clone()],
+                hint: String::new(),
+                enabled: true,
+            })
+            .unwrap();
+        let _b2 = store
+            .save_binding(&BindingInput {
+                id: None,
+                source: Some("dingtalk:main".into()),
+                kind: "group".into(),
+                target_id: "cid_b".into(),
+                target_name: "群B".into(),
+                project_ids: vec![p.id.clone()],
+                hint: String::new(),
+                enabled: true,
+            })
+            .unwrap();
+
+        let err = store
+            .save_binding(&BindingInput {
+                id: Some(b1.id),
+                source: Some("dingtalk:main".into()),
+                kind: "group".into(),
+                target_id: "cid_b".into(),
+                target_name: "群B".into(),
+                project_ids: vec![p.id],
+                hint: String::new(),
+                enabled: true,
+            })
+            .expect_err("编辑冲突必须返回友好中文错误而非原始 UNIQUE 报错");
+        let msg = err.to_string();
+        assert!(msg.contains("群B") && msg.contains("已存在关联规则"), "msg={msg}");
     }
 }

@@ -954,6 +954,7 @@ mod tests {
             conv_id: "g1".into(),
             kind: ConvKind::Group,
             title: "研发群".into(),
+            nick_name: String::new(),
             peer_id: String::new(),
             member_count: 10,
             last_active: 1000,

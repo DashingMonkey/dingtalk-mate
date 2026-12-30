@@ -419,6 +419,8 @@ pub struct ConversationInfo {
     #[serde(rename = "type")]
     pub conv_type: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nick_name: String,
     pub other_uid: String,
     pub member_count: i64,
     pub last_modify: i64,

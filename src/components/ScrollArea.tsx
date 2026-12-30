@@ -11,8 +11,11 @@ import {
   type UIEvent as ReactUIEvent,
 } from 'react';
 import {
+  COMFORTABLE_MIN_THUMB_SIZE,
+  MIN_THUMB_SIZE,
   OVERFLOW_EPSILON,
   computeScrollFromDelta,
+  computeScrollFromTrackClick,
   computeScrollbarMetrics,
   computeScrollShadows,
   computeTrackSize,
@@ -22,6 +25,7 @@ import {
 export type ScrollAreaAxis = 'y' | 'x' | 'both' | 'none';
 export type ScrollAreaLayout = 'auto' | 'fill' | 'grow';
 export type ScrollAreaVisibility = 'always' | 'subtle';
+export type ScrollAreaSize = 'default' | 'comfortable';
 export type ScrollAreaViewportTag = 'div' | 'ul' | 'pre' | 'section';
 
 export interface ScrollAreaProps {
@@ -53,10 +57,16 @@ export interface ScrollAreaProps {
   layout?: ScrollAreaLayout;
   /**
    * 静止态显隐策略（均为悬浮不占位，零布局抖动）：
-   * - `'always'`（默认）：极淡常驻 + 交互提亮，适合设置页、报告区、弹窗与下拉列表，避免假底效应；
+   * - `'always'`（默认）：常驻 + 交互提亮，适合设置页、报告区、弹窗与下拉列表，避免假底效应；
    * - `'subtle'`：更轻的静止透明度 + hover/滚动提亮，适合多栏并排的侧边栏与分栏列表。
    */
   visibility?: ScrollAreaVisibility;
+  /**
+   * 滚动条尺寸与抓取热区：
+   * - `'default'`（默认）：10px 热区、最小 36px 滑块；
+   * - `'comfortable'`：14px 宽热区、最小 44px 滑块，适合上千条会话等超长列表。
+   */
+  size?: ScrollAreaSize;
   /** 当 `scrollTop > 0` 时在顶边叠加一条克制的 3px 内阴影，提示上方有已卷出内容。 */
   topShadow?: boolean;
 }
@@ -92,6 +102,7 @@ export function ScrollArea({
   axis = 'y',
   layout = 'auto',
   visibility = 'always',
+  size = 'default',
   topShadow = false,
 }: ScrollAreaProps) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -151,6 +162,7 @@ export function ScrollArea({
     const scrollLeft = viewport.scrollLeft;
 
     const rawHasX = enableX && scrollWidth - clientWidth > OVERFLOW_EPSILON;
+    const minThumbSize = size === 'comfortable' ? COMFORTABLE_MIN_THUMB_SIZE : MIN_THUMB_SIZE;
 
     const vMetrics = enableY
       ? computeScrollbarMetrics({
@@ -158,6 +170,7 @@ export function ScrollArea({
           scrollSize: scrollHeight,
           scrollOffset: scrollTop,
           trackSize: computeTrackSize(clientHeight, rawHasX),
+          minThumbSize,
         })
       : { needed: false, thumbSize: 0, thumbOffset: 0, maxScroll: 0, maxThumbOffset: 0 };
 
@@ -167,6 +180,7 @@ export function ScrollArea({
           scrollSize: scrollWidth,
           scrollOffset: scrollLeft,
           trackSize: computeTrackSize(clientWidth, vMetrics.needed),
+          minThumbSize,
         })
       : { needed: false, thumbSize: 0, thumbOffset: 0, maxScroll: 0, maxThumbOffset: 0 };
 
@@ -232,7 +246,7 @@ export function ScrollArea({
       last.shadowTop = false;
       delete root.dataset.scrolledTop;
     }
-  }, [enableX, enableY, topShadow]);
+  }, [enableX, enableY, size, topShadow]);
 
   const scheduleSync = useCallback(() => {
     if (rafRef.current !== 0) return;
@@ -450,10 +464,38 @@ export function ScrollArea({
     [markScrolling, scheduleSync, syncNow],
   );
 
+  const handleTrackPointerDown = useCallback(
+    (direction: 'y' | 'x', event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0 || event.target !== event.currentTarget) return;
+      const viewport = innerViewportRef.current;
+      if (!viewport) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      syncNow();
+      const metrics = direction === 'y' ? metricsYRef.current : metricsXRef.current;
+      if (!metrics.needed || metrics.maxThumbOffset <= 0) return;
+
+      const rect = event.currentTarget.getBoundingClientRect();
+      const clickOffset = direction === 'y' ? event.clientY - rect.top : event.clientX - rect.left;
+      const nextScroll = computeScrollFromTrackClick(clickOffset, metrics);
+      if (direction === 'y') {
+        viewport.scrollTop = nextScroll;
+      } else {
+        viewport.scrollLeft = nextScroll;
+      }
+      markScrolling();
+      scheduleSync();
+    },
+    [markScrolling, scheduleSync, syncNow],
+  );
+
   const rootClasses = [
     'xscroll',
     layout === 'fill' ? 'is-fill' : layout === 'grow' ? 'is-grow' : '',
     visibility === 'subtle' ? 'is-subtle' : '',
+    size === 'comfortable' ? 'is-comfortable' : '',
     className,
   ]
     .filter(Boolean)
@@ -478,7 +520,12 @@ export function ScrollArea({
       {topShadow && <div className="xscroll-shadow-top" aria-hidden="true" />}
 
       {enableY && (
-        <div className="xscroll-track vertical" aria-hidden="true">
+        <div
+          className="xscroll-track vertical"
+          aria-hidden="true"
+          onPointerDown={(event) => handleTrackPointerDown('y', event)}
+          onClick={(event) => event.stopPropagation()}
+        >
           <div
             ref={vThumbRef}
             className="xscroll-thumb"
@@ -489,7 +536,12 @@ export function ScrollArea({
       )}
 
       {enableX && (
-        <div className="xscroll-track horizontal" aria-hidden="true">
+        <div
+          className="xscroll-track horizontal"
+          aria-hidden="true"
+          onPointerDown={(event) => handleTrackPointerDown('x', event)}
+          onClick={(event) => event.stopPropagation()}
+        >
           <div
             ref={hThumbRef}
             className="xscroll-thumb"
