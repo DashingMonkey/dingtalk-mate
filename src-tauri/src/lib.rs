@@ -29,6 +29,7 @@ pub struct AppState {
     pub tray_available: AtomicBool,
     pub tray_sync_running: AtomicBool,
     pub quitting: AtomicBool,
+    pub saving_markdown: AtomicBool,
     pub recent_export_dirs: Mutex<Vec<PathBuf>>,
     pub clipboard: Mutex<Option<arboard::Clipboard>>,
 }
@@ -316,6 +317,7 @@ pub fn run() {
                 tray_available: AtomicBool::new(tray_ok),
                 tray_sync_running: AtomicBool::new(false),
                 quitting: AtomicBool::new(false),
+                saving_markdown: AtomicBool::new(false),
                 recent_export_dirs: Mutex::new(Vec::new()),
                 clipboard: Mutex::new(None),
             });

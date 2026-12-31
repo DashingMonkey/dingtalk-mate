@@ -31,7 +31,7 @@ import {
   sourceLabel,
   triggerLabel,
 } from '../lib';
-import { useApp } from '../state';
+import { type DraftSaveOutcome, registerActiveDraftFlusher, saveDraftOutcome, useApp } from '../state';
 import { normalizeUsage } from '../usage';
 import type { AuditExportResult, Todo } from '../../shared/api';
 import { confirmDialog } from './ConfirmDialog';
@@ -48,13 +48,13 @@ const REPLY_AUTO_MAX_HEIGHT = 440;
 
 export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const copyText = useApp((s) => s.copyText);
-  const saveDraft = useApp((s) => s.saveDraft);
   const completeTodo = useApp((s) => s.completeTodo);
   const voidTodo = useApp((s) => s.voidTodo);
   const stopTodo = useApp((s) => s.stopTodo);
   const recheckTodo = useApp((s) => s.recheckTodo);
   const deleteTodo = useApp((s) => s.deleteTodo);
   const auditEnabled = useApp((s) => s.settings.auditEnabled);
+  const exportingTasks = useApp((s) => s.exportingTasks);
   const toast = useApp((s) => s.toast);
 
   const [draft, setDraft] = useState(todo.replyDraft ?? '');
@@ -92,6 +92,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const deletedRef = useRef(false);
   const draftRef = useRef(todo.replyDraft ?? '');
   const lastServerDraftRef = useRef(todo.replyDraft ?? '');
+  const inFlightFlushRef = useRef<{ value: string; promise: Promise<DraftSaveOutcome> } | null>(null);
   const todoIdRef = useRef(todo.id);
   todoIdRef.current = todo.id;
   const [autoFitTick, setAutoFitTick] = useState(0);
@@ -139,31 +140,46 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     }
   }, [todo.replyDraft]);
 
-  const flushDraft = async (): Promise<boolean> => {
-    if (!dirtyRef.current || deletedRef.current) return true;
+  const flushDraft = async (): Promise<DraftSaveOutcome> => {
+    if (!dirtyRef.current || deletedRef.current) return 'ok';
     const id = todoIdRef.current;
     if (!useApp.getState().todos.some((t) => t.id === id)) {
       dirtyRef.current = false;
-      return false;
+      return 'skipped';
     }
     const value = draftRef.current;
-    if (value === lastServerDraftRef.current) {
+    if (!inFlightFlushRef.current && value === lastServerDraftRef.current) {
       dirtyRef.current = false;
-      return true;
+      return 'ok';
     }
-    const ok = await saveDraft(id, value);
-    if (!ok) return false;
-    lastServerDraftRef.current = value;
-    if (draftRef.current === value) dirtyRef.current = false;
-    return true;
+    if (inFlightFlushRef.current && inFlightFlushRef.current.value === value) {
+      return inFlightFlushRef.current.promise;
+    }
+    const promise = (async (): Promise<DraftSaveOutcome> => {
+      const outcome = await saveDraftOutcome(id, value);
+      if (outcome !== 'ok') return outcome;
+      lastServerDraftRef.current = value;
+      if (draftRef.current === value) dirtyRef.current = false;
+      return 'ok';
+    })();
+    inFlightFlushRef.current = { value, promise };
+    try {
+      return await promise;
+    } finally {
+      if (inFlightFlushRef.current?.promise === promise) {
+        inFlightFlushRef.current = null;
+      }
+    }
   };
 
   const flushRef = useRef(flushDraft);
   flushRef.current = flushDraft;
   useEffect(() => {
     unmountedRef.current = false;
+    const unregister = registerActiveDraftFlusher(todoIdRef.current, () => flushRef.current());
     return () => {
       // 切换/关闭详情面板时兜底保存尚未失焦的草稿（若任务已删除则跳过）
+      unregister();
       unmountedRef.current = true;
       skipBlurCleanupRef.current?.();
       skipBlurCleanupRef.current = null;
@@ -201,7 +217,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   }, []);
 
   const runAction = async (fn: () => Promise<unknown>) => {
-    if (busyRef.current || exportingRef.current) return;
+    if (busyRef.current || exportingRef.current || useApp.getState().exportingTasks) return;
     busyRef.current = true;
     setBusy(true);
     try {
@@ -245,7 +261,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   }, []);
 
   const handleVoid = () => {
-    if (busyRef.current || exportingRef.current) return;
+    if (busyRef.current || exportingRef.current || useApp.getState().exportingTasks) return;
     setMoreMenuOpen(false);
     void runAction(async () => {
       const ok = await voidTodo(todo.id);
@@ -254,7 +270,8 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   };
 
   const handleDelete = () => {
-    if (busyRef.current || exportingRef.current || confirmingDeleteRef.current) return;
+    if (busyRef.current || exportingRef.current || useApp.getState().exportingTasks || confirmingDeleteRef.current)
+      return;
     confirmingDeleteRef.current = true;
     setMoreMenuOpen(false);
     const todoId = todo.id;
@@ -266,7 +283,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
           confirmLabel: '删除',
           tone: 'danger',
         });
-        if (unmountedRef.current || busyRef.current || exportingRef.current) return;
+        if (unmountedRef.current || busyRef.current || exportingRef.current || useApp.getState().exportingTasks) return;
         if (!confirmed) {
           if (dirtyRef.current && !deletedRef.current) void flushRef.current();
           return;
@@ -443,7 +460,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   }, [moreMenuOpen, closeMoreMenu]);
 
   const handleExportTodo = async (mode: 'save' | 'copy') => {
-    if (busyRef.current || exportingRef.current) return;
+    if (busyRef.current || exportingRef.current || useApp.getState().exportingTasks) return;
     exportingRef.current = mode;
     setExportingMode(mode);
     try {
@@ -500,7 +517,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     Boolean(usage) ||
     Boolean(todo.durationMs) ||
     (todo.status === 'done' && Boolean(todo.completedAt));
-  const actionDisabled = busy || Boolean(exportingMode);
+  const actionDisabled = busy || Boolean(exportingMode) || exportingTasks;
 
   return (
     <section

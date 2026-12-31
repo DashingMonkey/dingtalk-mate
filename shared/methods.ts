@@ -22,6 +22,7 @@ export const IPC_METHODS = [
   'todo.ignore',
   'todo.delete',
   'todo.saveDraft',
+  'todo.saveMarkdown',
   'todo.markCopied',
   'todo.readImage',
   'todo.bindingCandidates',

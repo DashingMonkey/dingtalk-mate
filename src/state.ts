@@ -15,15 +15,15 @@ import type {
   Settings,
   SettingsTab,
   SourceStatus,
-  TaskIntent,
   Todo,
 } from '../shared/api';
 import { rpc } from './bridge';
 import { evictTodoImages } from './components/TimelineImages';
-import { isActiveStatus, isModelReady } from './lib';
+import { type DateFilter, isActiveStatus, isModelReady } from './lib';
 import { applyAppearance } from './theme';
 import { createToast, dropToast, pushToast, type Toast, type ToastOptions, type ToastTone } from './toast';
 
+export type { DateFilter } from './lib';
 export type { Toast, ToastTone } from './toast';
 
 export type DeskTab = 'active' | 'done' | 'voided' | 'ignored';
@@ -46,7 +46,9 @@ interface AppStore {
   loadError: string | null;
   page: Page;
   deskTab: DeskTab;
-  intentFilter: TaskIntent | 'all';
+  dateFilter: DateFilter;
+  customDateStart: string;
+  customDateEnd: string;
   searchQuery: string;
   selectedId: string | null;
   settings: Settings;
@@ -60,18 +62,21 @@ interface AppStore {
   toasts: Toast[];
   bindingPrompt: BindingPrompt | null;
   refreshingSource: boolean;
+  exportingTasks: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   auditExportOpen: boolean;
 
   setPage: (page: Page) => void;
+  setExportingTasks: (exporting: boolean) => void;
   openSettings: (tab?: SettingsTab) => void;
   closeSettings: () => void;
   setSettingsTab: (tab: SettingsTab) => void;
   openAuditExport: () => void;
   closeAuditExport: () => void;
   setDeskTab: (tab: DeskTab) => void;
-  setIntentFilter: (intent: TaskIntent | 'all') => void;
+  setDateFilter: (filter: DateFilter) => void;
+  setCustomDateRange: (start: string, end: string) => void;
   setSearchQuery: (q: string) => void;
   selectTodo: (id: string | null) => void;
 
@@ -176,10 +181,99 @@ interface TodoLocalPatch {
   copiedUpdatedAt?: number;
 }
 
+export type DraftSaveOutcome = 'ok' | 'skipped' | 'failed';
+
 const todoEpochs = new Map<string, number>();
-const draftQueues = new Map<string, Promise<boolean>>();
+const draftQueues = new Map<string, Promise<DraftSaveOutcome>>();
 let todoPatchSeq = 0;
 const todoLocalPatches = new Map<string, TodoLocalPatch>();
+let activeDraftFlusher: { todoId: string; flush: () => Promise<DraftSaveOutcome> } | null = null;
+
+/** 由当前挂载的 TodoDetail 注册，供导出前显式刷盘尚未失焦或上次保存失败的脏草稿。 */
+export function registerActiveDraftFlusher(todoId: string, flush: () => Promise<DraftSaveOutcome>): () => void {
+  const entry = { todoId, flush };
+  activeDraftFlusher = entry;
+  return () => {
+    if (activeDraftFlusher === entry) {
+      activeDraftFlusher = null;
+    }
+  };
+}
+
+/** 串行保存单条任务回复草稿，并返回精确结果（ok / skipped / failed）。 */
+export async function saveDraftOutcome(id: string, reply: string): Promise<DraftSaveOutcome> {
+  const startEpoch = getTodoEpoch(id);
+  const prev = draftQueues.get(id) ?? Promise.resolve<DraftSaveOutcome>('ok');
+  const task: Promise<DraftSaveOutcome> = prev
+    .catch((): DraftSaveOutcome => 'ok')
+    .then(async (): Promise<DraftSaveOutcome> => {
+      // 若排队期间发生了完成/作废/重跑/删除等生命周期变更，直接放弃陈旧草稿写入
+      if (getTodoEpoch(id) !== startEpoch) return 'skipped';
+      if (!useApp.getState().todos.some((t) => t.id === id)) return 'skipped';
+      try {
+        const updated = await rpc<Todo>('todo.saveDraft', { id, reply });
+        if (getTodoEpoch(id) !== startEpoch) return 'skipped';
+        const seq = ++todoPatchSeq;
+        const prevPatch = todoLocalPatches.get(id);
+        todoLocalPatches.set(id, {
+          ...(prevPatch && prevPatch.epoch === startEpoch ? prevPatch : { epoch: startEpoch }),
+          draftSeq: seq,
+          replyDraft: updated.replyDraft,
+          draftUpdatedAt: updated.updatedAt,
+        });
+        // 仅局部补丁 replyDraft 与 updatedAt，避免用陈旧快照覆盖并发状态变化
+        useApp.setState((s) => ({
+          todos: s.todos.map((t) =>
+            t.id === id ? { ...t, replyDraft: updated.replyDraft, updatedAt: updated.updatedAt } : t,
+          ),
+        }));
+        return 'ok';
+      } catch (e) {
+        // 若任务在途被删除或发生生命周期变更，不再弹出误导性草稿报错
+        if (getTodoEpoch(id) !== startEpoch || !useApp.getState().todos.some((t) => t.id === id)) {
+          return 'skipped';
+        }
+        useApp.getState().toast(`保存草稿失败：${String(e)}`, 'error');
+        return 'failed';
+      }
+    });
+  draftQueues.set(id, task);
+  try {
+    return await task;
+  } finally {
+    if (draftQueues.get(id) === task) {
+      draftQueues.delete(id);
+    }
+  }
+}
+
+/** 刷盘当前编辑中的回复草稿并仅等待目标任务的在途草稿落库；若本轮目标任务中有草稿真正保存失败则返回 false。 */
+export async function flushPendingDrafts(targetIds?: string[]): Promise<boolean> {
+  const targetSet = targetIds ? new Set(targetIds) : null;
+  let allOk = true;
+  if (activeDraftFlusher && (!targetSet || targetSet.has(activeDraftFlusher.todoId))) {
+    const { flush } = activeDraftFlusher;
+    try {
+      const outcome = await flush();
+      if (outcome === 'failed') {
+        allOk = false;
+      }
+    } catch {
+      allOk = false;
+    }
+  }
+  while (draftQueues.size > 0) {
+    const snapshot = Array.from(draftQueues.entries()).filter(([id]) => !targetSet || targetSet.has(id));
+    if (snapshot.length === 0) break;
+    const results = await Promise.allSettled(snapshot.map(([, p]) => p));
+    results.forEach((r) => {
+      if (r.status === 'rejected' || r.value === 'failed') {
+        allOk = false;
+      }
+    });
+  }
+  return allOk;
+}
 
 function getTodoEpoch(id: string): number {
   return todoEpochs.get(id) ?? 0;
@@ -205,7 +299,9 @@ export const useApp = create<AppStore>((set, get) => ({
   loadError: null,
   page: 'desk',
   deskTab: 'active',
-  intentFilter: 'all',
+  dateFilter: 'all',
+  customDateStart: '',
+  customDateEnd: '',
   searchQuery: '',
   selectedId: null,
   settings: DEFAULT_SETTINGS,
@@ -219,18 +315,21 @@ export const useApp = create<AppStore>((set, get) => ({
   toasts: [],
   bindingPrompt: null,
   refreshingSource: false,
+  exportingTasks: false,
   settingsOpen: false,
   settingsTab: 'providers',
   auditExportOpen: false,
 
   setPage: (page) => set({ page }),
+  setExportingTasks: (exportingTasks) => set({ exportingTasks }),
   openSettings: (tab) => set((s) => ({ settingsOpen: true, settingsTab: tab ?? s.settingsTab })),
   closeSettings: () => set({ settingsOpen: false }),
   setSettingsTab: (settingsTab) => set({ settingsTab }),
   openAuditExport: () => set({ auditExportOpen: true }),
   closeAuditExport: () => set({ auditExportOpen: false }),
   setDeskTab: (deskTab) => set({ deskTab }),
-  setIntentFilter: (intentFilter) => set({ intentFilter }),
+  setDateFilter: (dateFilter) => set({ dateFilter }),
+  setCustomDateRange: (customDateStart, customDateEnd) => set({ customDateStart, customDateEnd }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   selectTodo: (selectedId) => set({ selectedId }),
 
@@ -758,51 +857,7 @@ export const useApp = create<AppStore>((set, get) => ({
     return false;
   },
 
-  saveDraft: async (id, reply) => {
-    const startEpoch = getTodoEpoch(id);
-    const prev = draftQueues.get(id) ?? Promise.resolve(true);
-    const task = prev
-      .catch(() => true)
-      .then(async () => {
-        // 若排队期间发生了完成/作废/重跑/删除等生命周期变更，直接放弃陈旧草稿写入
-        if (getTodoEpoch(id) !== startEpoch) return false;
-        if (!get().todos.some((t) => t.id === id)) return false;
-        try {
-          const updated = await rpc<Todo>('todo.saveDraft', { id, reply });
-          if (getTodoEpoch(id) !== startEpoch) return false;
-          const seq = ++todoPatchSeq;
-          const prevPatch = todoLocalPatches.get(id);
-          todoLocalPatches.set(id, {
-            ...(prevPatch && prevPatch.epoch === startEpoch ? prevPatch : { epoch: startEpoch }),
-            draftSeq: seq,
-            replyDraft: updated.replyDraft,
-            draftUpdatedAt: updated.updatedAt,
-          });
-          // 仅局部补丁 replyDraft 与 updatedAt，避免用陈旧快照覆盖并发状态变化
-          set((s) => ({
-            todos: s.todos.map((t) =>
-              t.id === id ? { ...t, replyDraft: updated.replyDraft, updatedAt: updated.updatedAt } : t,
-            ),
-          }));
-          return true;
-        } catch (e) {
-          // 若任务在途被删除或发生生命周期变更，不再弹出误导性草稿报错
-          if (getTodoEpoch(id) !== startEpoch || !get().todos.some((t) => t.id === id)) {
-            return false;
-          }
-          get().toast(`保存草稿失败：${String(e)}`, 'error');
-          return false;
-        }
-      });
-    draftQueues.set(id, task);
-    try {
-      return await task;
-    } finally {
-      if (draftQueues.get(id) === task) {
-        draftQueues.delete(id);
-      }
-    }
-  },
+  saveDraft: async (id, reply) => (await saveDraftOutcome(id, reply)) === 'ok',
 
   copyText: async (text, todoId, label = '答案') => {
     if (!text.trim()) return;

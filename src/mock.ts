@@ -14,6 +14,7 @@ import type {
   ProjectSaveInput,
   RemoteModelInfo,
   Settings,
+  TaskExportSaveResult,
   Todo,
   TodoImageData,
 } from '../shared/api';
@@ -742,6 +743,18 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         todo.updatedAt = Date.now();
       }
       return clone(todo) as T;
+    }
+    case 'todo.saveMarkdown': {
+      const markdown = String(p.markdown ?? '');
+      if (!markdown.trim()) {
+        throw new Error('导出内容不能为空');
+      }
+      const res: TaskExportSaveResult = {
+        savedPath: String(p.suggestedFilename ?? 'dingtalkmate-tasks.md'),
+        savedDir: null,
+        cancelled: false,
+      };
+      return res as T;
     }
     case 'todo.markCopied': {
       const todo = requireItem(

@@ -307,6 +307,157 @@ export function isRunningStatus(status: TodoStatus): boolean {
   return status === 'pending' || status === 'detecting';
 }
 
+export type DateFilter = 'all' | 'today' | 'yesterday' | '7d' | 'custom';
+
+export function startOfLocalDayMs(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+export function endOfLocalDayMs(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(23, 59, 59, 999);
+  return d.getTime();
+}
+
+export function formatLocalYMD(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function parseLocalYMDStart(ymd: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const day = Number(match[3]);
+  const d = new Date(y, m - 1, day, 0, 0, 0, 0);
+  if (d.getFullYear() !== y || d.getMonth() !== m - 1 || d.getDate() !== day) return null;
+  return d.getTime();
+}
+
+export function parseLocalYMDEnd(ymd: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const day = Number(match[3]);
+  const d = new Date(y, m - 1, day, 23, 59, 59, 999);
+  if (d.getFullYear() !== y || d.getMonth() !== m - 1 || d.getDate() !== day) return null;
+  return d.getTime();
+}
+
+/**
+ * 日期筛选与按天分组的时间口径：
+ * - 已完成列表优先按完成时间（completedAt），确保「昨天收到、今天完成」归入今天；
+ * - 其他列表按最新消息时间（taskMessageTime）。
+ */
+export function taskFilterTime(
+  todo: Pick<Todo, 'msgTime' | 'createdAt' | 'updatedAt' | 'completedAt' | 'status' | 'messages'>,
+  byCompleted: boolean,
+): number {
+  if (byCompleted && todo.completedAt && todo.completedAt > 0) {
+    return todo.completedAt;
+  }
+  return taskMessageTime(todo);
+}
+
+export function matchDateFilter(
+  ts: number,
+  filter: DateFilter,
+  customStart: string,
+  customEnd: string,
+  nowMs = Date.now(),
+): boolean {
+  if (filter === 'all') return true;
+  if (!Number.isFinite(ts) || ts <= 0) return false;
+  const todayStart = startOfLocalDayMs(nowMs);
+  const todayEnd = endOfLocalDayMs(nowMs);
+  if (filter === 'today') return ts >= todayStart && ts <= todayEnd;
+  if (filter === 'yesterday') {
+    const yesterday = new Date(nowMs);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const yStart = startOfLocalDayMs(yesterday.getTime());
+    const yEnd = endOfLocalDayMs(yesterday.getTime());
+    return ts >= yStart && ts <= yEnd;
+  }
+  if (filter === '7d') {
+    const start7 = new Date(nowMs);
+    start7.setDate(start7.getDate() - 6);
+    return ts >= startOfLocalDayMs(start7.getTime()) && ts <= todayEnd;
+  }
+  if (filter === 'custom') {
+    const sStart = parseLocalYMDStart(customStart);
+    const eStart = parseLocalYMDStart(customEnd);
+    if (sStart !== null && eStart !== null) {
+      const [loYmd, hiYmd] = sStart <= eStart ? [customStart, customEnd] : [customEnd, customStart];
+      const lo = parseLocalYMDStart(loYmd)!;
+      const hi = parseLocalYMDEnd(hiYmd)!;
+      return ts >= lo && ts <= hi;
+    }
+    if (sStart !== null && ts < sStart) return false;
+    const eEnd = parseLocalYMDEnd(customEnd);
+    if (eEnd !== null && ts > eEnd) return false;
+    return true;
+  }
+  return true;
+}
+
+const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+export function formatDayGroupLabel(ymd: string, nowMs = Date.now()): { title: string; sub: string } {
+  const todayStr = formatLocalYMD(nowMs);
+  const yest = new Date(nowMs);
+  yest.setDate(yest.getDate() - 1);
+  const yesterdayStr = formatLocalYMD(yest.getTime());
+  const parts = ymd.split('-');
+  if (parts.length !== 3) return { title: ymd, sub: '' };
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  const day = Number(parts[2]);
+  const md = `${month}月${day}日`;
+  if (ymd === todayStr) return { title: '今天', sub: md };
+  if (ymd === yesterdayStr) return { title: '昨天', sub: md };
+  const parsed = parseLocalYMDStart(ymd);
+  const weekday = parsed !== null ? WEEKDAY_LABELS[new Date(parsed).getDay()] : '';
+  if (year !== new Date(nowMs).getFullYear()) return { title: `${year}年${md}`, sub: weekday };
+  return { title: md, sub: weekday };
+}
+
+/** 极简任务清单 Markdown 导出：仅包含任务标题与 AI 建议回复。 */
+export function formatTaskExportMarkdown(
+  todos: Pick<Todo, 'title' | 'content' | 'replyDraft' | 'status'>[],
+  headingTitle: string,
+): string {
+  const safeHeading = headingTitle.replace(/\s+/g, ' ').trim() || '任务清单';
+  const lines: string[] = [`# ${safeHeading}（${todos.length} 条）`, ''];
+  todos.forEach((todo, idx) => {
+    const rawTitle = (todo.title.trim() || todo.content.trim() || '未命名任务').replace(/\s+/g, ' ');
+    const reply = (todo.replyDraft ?? '').replace(/\r\n?/g, '\n').trim();
+    lines.push(`## ${idx + 1}. ${rawTitle}`);
+    lines.push(reply || (isRunningStatus(todo.status) ? '（AI 正在分析中，暂无建议回复）' : '（暂无建议回复）'));
+    lines.push('');
+  });
+  return `${lines.join('\n').trim()}\n`;
+}
+
+/** 浏览器预览模式下触发 `.md` 下载，延后回收 Object URL 避免部分 WebKit/Firefox 中断下载。 */
+export function downloadMarkdownFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function presetById(id: string): ProviderPreset {
   return (
     PROVIDER_PRESETS.find((p) => p.id === id) ??

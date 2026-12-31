@@ -46,6 +46,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "todo.ignore",
     "todo.delete",
     "todo.saveDraft",
+    "todo.saveMarkdown",
     "todo.markCopied",
     "todo.readImage",
     "todo.bindingCandidates",
@@ -83,6 +84,7 @@ pub async fn dingtalkmate_rpc(
     // 避免在 spawn_blocking 中阻塞 macOS 主线程或引发 Windows 非模态 / COM 冲突。
     match method.as_str() {
         "app.pickDirectory" => return handle_pick_directory(&app, &params).await,
+        "todo.saveMarkdown" => return handle_todo_save_markdown(&app, &params).await,
         "audit.exportMarkdown" => return handle_audit_export(&app, params, false).await,
         "audit.exportTodo" => return handle_audit_export(&app, params, true).await,
         _ => {}
@@ -225,6 +227,8 @@ async fn handle_audit_export(
         return to_value(res);
     }
 
+    let _guard = SaveMarkdownGuard::try_acquire(&state)?;
+
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_file_name(&res.suggested_filename)
         .add_filter("Markdown", &["md"]);
@@ -243,18 +247,8 @@ async fn handle_audit_export(
     let app_for_write = app.clone();
     let path_for_write = path.clone();
     // 写盘与 record_export_dir（canonicalize + Mutex）均在阻塞池完成，不阻塞 Tokio 异步工作线程
-    let saved_dir = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
-        write_private_file(&path_for_write, &md_bytes)?;
-        let dir = path_for_write.parent().map(|parent| {
-            let recorded = app_for_write
-                .state::<AppState>()
-                .record_export_dir(parent.to_path_buf());
-            recorded
-                .unwrap_or_else(|| parent.to_path_buf())
-                .to_string_lossy()
-                .to_string()
-        });
-        Ok(dir)
+    let saved_dir = tokio::task::spawn_blocking(move || {
+        write_and_record_export_file(&app_for_write, &path_for_write, &md_bytes)
     })
     .await
     .map_err(|e| format!("内部任务失败：{e}"))??;
@@ -262,6 +256,175 @@ async fn handle_audit_export(
     res.saved_dir = saved_dir;
     res.saved_path = Some(path_str);
     to_value(res)
+}
+
+fn write_and_record_export_file(
+    app: &AppHandle,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Option<String>, String> {
+    write_private_file(path, bytes)?;
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    let recorded = app
+        .state::<AppState>()
+        .record_export_dir(parent.to_path_buf());
+    let chosen = recorded.unwrap_or_else(|| parent.to_path_buf());
+    #[cfg(target_os = "windows")]
+    let Ok(chosen) = normalize_windows_local_path(&chosen) else {
+        return Ok(None);
+    };
+    Ok(Some(chosen.to_string_lossy().to_string()))
+}
+
+struct SaveMarkdownGuard<'a>(&'a AppState);
+impl<'a> SaveMarkdownGuard<'a> {
+    fn try_acquire(state: &'a AppState) -> Result<Self, String> {
+        if state
+            .saving_markdown
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("已有导出保存任务正在进行，请稍候".into());
+        }
+        Ok(Self(state))
+    }
+}
+impl Drop for SaveMarkdownGuard<'_> {
+    fn drop(&mut self) {
+        self.0.saving_markdown.store(false, Ordering::Release);
+    }
+}
+
+const MAX_TASK_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// 净化前端传入的建议文件名：剥离任何路径分隔符与非法控制字符，拦截 Windows 保留设备名并限制 UTF-8 字节长度，确保仅保留安全的 `.md` 基础文件名。
+fn sanitize_markdown_filename(raw: Option<&str>) -> String {
+    const FALLBACK: &str = "dingtalkmate-tasks.md";
+    // 为 `.md`（3 字节）与 `write_private_file` 的 `.{name}.tmp.{pid}.{nonce}`（~35 字节）预留充足余量，确保远低于 255 字节文件系统组件上限
+    const MAX_STEM_BYTES: usize = 160;
+
+    let candidate = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.rsplit(['/', '\\']).next())
+        .unwrap_or(FALLBACK);
+
+    let cleaned: String = candidate
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    let raw_stem = if trimmed.to_ascii_lowercase().ends_with(".md") {
+        &trimmed[..trimmed.len() - 3]
+    } else {
+        trimmed
+    };
+    let mut stem = String::new();
+    for ch in raw_stem
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .chars()
+    {
+        if stem.len() + ch.len_utf8() > MAX_STEM_BYTES {
+            break;
+        }
+        stem.push(ch);
+    }
+    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if stem.is_empty() {
+        return FALLBACK.to_string();
+    }
+    // Windows 路径解析会按首个 `.` 之前的去空格主干匹配保留设备名（如 `CON.2026.md`、`nul .1.md`）
+    let first_seg = stem
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        first_seg.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        return FALLBACK.to_string();
+    }
+    format!("{stem}.md")
+}
+
+async fn handle_todo_save_markdown(app: &AppHandle, params: &Value) -> Result<Value, String> {
+    let state = app.state::<AppState>();
+    let _guard = SaveMarkdownGuard::try_acquire(&state)?;
+
+    let markdown: String = field(params, "markdown")?;
+    if markdown.trim().is_empty() {
+        return Err("导出内容不能为空".into());
+    }
+    if markdown.len() > MAX_TASK_EXPORT_BYTES {
+        return Err("导出内容体积超出上限（16 MB）".into());
+    }
+    let suggested: Option<String> = opt_field(params, "suggestedFilename")?;
+    let file_name = sanitize_markdown_filename(suggested.as_deref());
+
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_file_name(&file_name)
+        .add_filter("Markdown", &["md"]);
+    if let Some(win) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&win);
+    }
+    let Some(handle) = dialog.save_file().await else {
+        return Ok(json!({
+            "savedPath": Value::Null,
+            "savedDir": Value::Null,
+            "cancelled": true,
+        }));
+    };
+
+    let path: PathBuf = handle.path().to_path_buf();
+    let path_str = path.to_string_lossy().to_string();
+    reject_unc_or_device_path(&path_str).map_err(|e| e.to_string())?;
+
+    let md_bytes = markdown.into_bytes();
+    let app_for_write = app.clone();
+    let path_for_write = path.clone();
+    let saved_dir = tokio::task::spawn_blocking(move || {
+        write_and_record_export_file(&app_for_write, &path_for_write, &md_bytes)
+    })
+    .await
+    .map_err(|e| format!("内部任务失败：{e}"))??;
+
+    Ok(json!({
+        "savedPath": path_str,
+        "savedDir": saved_dir,
+        "cancelled": false,
+    }))
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, String> {
@@ -365,7 +528,7 @@ fn windows_shell_open(target: &str, is_dir: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn normalize_windows_local_path(path: &Path) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
     let upper = raw.to_ascii_uppercase();
@@ -513,6 +676,10 @@ fn open_path(app: &AppHandle, service: &Service, path: &str) -> Result<(), Strin
     let canon = Path::new(trimmed)
         .canonicalize()
         .map_err(|_| DENY_MSG.to_string())?;
+    // Windows 下 canonicalize() 会为本地盘符加上 `\\?\` 前缀，需由 normalize_windows_local_path 拒绝 UNC/设备路径并剥离合法盘符前缀
+    #[cfg(target_os = "windows")]
+    let win_target = normalize_windows_local_path(&canon)?;
+    #[cfg(not(target_os = "windows"))]
     reject_unc_or_device_path(&canon.to_string_lossy()).map_err(|e| e.to_string())?;
     if canon != expected_canon || !canon.is_dir() {
         return Err(DENY_MSG.to_string());
@@ -528,8 +695,7 @@ fn open_path(app: &AppHandle, service: &Service, path: &str) -> Result<(), Strin
     }
     #[cfg(target_os = "windows")]
     {
-        let target = normalize_windows_local_path(&canon)?;
-        windows_shell_open(&target.to_string_lossy(), true)
+        windows_shell_open(&win_target.to_string_lossy(), true)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -841,5 +1007,86 @@ fn dispatch(
             )
         }
         _ => Err(format!("未知的方法：{method}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{normalize_windows_local_path, sanitize_markdown_filename};
+
+    #[test]
+    fn sanitize_markdown_filename_handles_paths_and_invalid_chars() {
+        assert_eq!(sanitize_markdown_filename(None), "dingtalkmate-tasks.md");
+        assert_eq!(
+            sanitize_markdown_filename(Some("")),
+            "dingtalkmate-tasks.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("...")),
+            "dingtalkmate-tasks.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some(".md")),
+            "dingtalkmate-tasks.md"
+        );
+        assert_eq!(sanitize_markdown_filename(Some(". . .foo.md")), "foo.md");
+        assert_eq!(
+            sanitize_markdown_filename(Some("../../etc/passwd")),
+            "passwd.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some(r"C:\tmp\today:tasks?.md")),
+            "todaytasks.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("dingtalkmate-done-2026-12-31.md")),
+            "dingtalkmate-done-2026-12-31.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("日报-今天")),
+            "日报-今天.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("CON.md")),
+            "dingtalkmate-tasks.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("CON.2026.md")),
+            "dingtalkmate-tasks.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("nul .backup.md")),
+            "dingtalkmate-tasks.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("CONIN$.md")),
+            "dingtalkmate-tasks.md"
+        );
+        assert_eq!(
+            sanitize_markdown_filename(Some("COM0.md")),
+            "dingtalkmate-tasks.md"
+        );
+        let long_cn = "测".repeat(100);
+        let out = sanitize_markdown_filename(Some(&long_cn));
+        assert!(out.ends_with(".md"));
+        assert!(
+            out.len() <= 163,
+            "UTF-8 byte length should stay <= 163, got {}",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn normalize_windows_local_path_strips_verbatim_drive_and_blocks_unc() {
+        assert_eq!(
+            normalize_windows_local_path(Path::new(r"\\?\C:\Users\alice\Desktop")).unwrap(),
+            Path::new(r"C:\Users\alice\Desktop")
+        );
+        assert!(normalize_windows_local_path(Path::new(r"\\?\UNC\server\share")).is_err());
+        assert!(normalize_windows_local_path(Path::new(r"\\server\share")).is_err());
+        assert!(normalize_windows_local_path(Path::new(r"\\.\PhysicalDrive0")).is_err());
+        assert!(normalize_windows_local_path(Path::new(r"\\?\GLOBALROOT\Device")).is_err());
     }
 }

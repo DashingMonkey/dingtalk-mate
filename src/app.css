@@ -243,12 +243,21 @@
   flex-direction: column;
   gap: 8px;
 }
+.desk-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.desk-search-row .search-box {
+  flex: 1;
+  min-width: 0;
+}
 .search-box {
   position: relative;
   display: flex;
   align-items: center;
 }
-.search-box svg {
+.search-box > svg {
   position: absolute;
   left: 10px;
   color: var(--text-3);
@@ -259,51 +268,294 @@
   height: 32px;
   font-size: 12.5px;
 }
-.intent-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+.desk-search-row .search-box .input {
+  padding-right: 26px;
 }
-.chip-btn {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-2);
-  font-size: 11.5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  transition: all 0.14s;
+.search-clear-btn {
+  position: absolute;
+  right: 5px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background 0.12s,
+    color 0.12s;
 }
-.chip-btn:hover {
-  border-color: var(--border-strong);
+.search-clear-btn:hover {
+  background: var(--surface-hover);
   color: var(--text);
 }
-.chip-btn.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 600;
+.search-clear-btn:focus-visible,
+.desk-export-btn:focus-visible,
+.desk-export-menu button:focus-visible,
+.date-tab-btn:focus-visible,
+.day-group-copy-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
-.chip-count {
-  margin-left: 4px;
-  font-size: 10.5px;
+.desk-export-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.desk-export-btn {
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
   font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition:
+    background 0.14s,
+    border-color 0.14s,
+    color 0.14s;
+}
+.desk-export-btn:hover:not(:disabled),
+.desk-export-btn.active {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+.desk-export-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.desk-export-chev {
   opacity: 0.65;
+}
+.desk-export-menu {
+  position: fixed;
+  z-index: 1450;
+  width: 208px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: context-menu-in 0.12s cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+.desk-export-menu:focus {
+  outline: none;
+}
+.desk-export-menu-scope {
+  padding: 5px 8px 6px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-3);
   font-variant-numeric: tabular-nums;
 }
-.chip-btn.active .chip-count {
-  opacity: 0.85;
+.desk-export-menu button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  transition: background 0.12s;
+}
+.desk-export-menu button svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.desk-export-menu button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.desk-export-menu button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 方案 A：软底平铺日期过滤条 + 日历图标 + 右侧总条数 */
+.date-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.date-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+.date-tab-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background 0.14s,
+    border-color 0.14s,
+    color 0.14s;
+}
+.date-tab-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.date-tab-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+.date-custom-btn {
+  width: 26px;
+  padding: 0;
+  flex-shrink: 0;
+  line-height: 0;
+}
+.date-custom-btn svg {
+  display: block;
+  flex-shrink: 0;
+}
+.date-filter-total {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding-right: 2px;
+}
+.date-custom-range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.date-custom-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.date-custom-sep {
+  font-size: 11.5px;
+  color: var(--text-3);
+  flex-shrink: 0;
 }
 
 .desk-list-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 10px 10px 56px;
+  padding: 0 10px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.xscroll[data-has-y='true'] > .desk-list-scroll {
+  padding-right: 14px;
+}
+.day-group {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.xscroll[data-has-y='true'] > .desk-list-scroll {
-  padding-right: 14px;
+.day-group-header {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 -10px;
+  padding: 10px 12px 4px;
+  background: color-mix(in srgb, var(--surface-2) 94%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.xscroll[data-has-y='true'] > .desk-list-scroll .day-group-header {
+  margin-right: -14px;
+  padding-right: 16px;
+}
+.day-group-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.day-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.day-group-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.day-group-count {
+  font-size: 11px;
+  color: var(--text-3);
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.day-group-copy-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition:
+    opacity 0.14s,
+    border-color 0.14s,
+    color 0.14s,
+    background 0.14s;
+}
+.day-group-header:hover .day-group-copy-btn,
+.day-group-copy-btn:focus-visible {
+  opacity: 1;
+}
+.day-group-copy-btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.day-group-copy-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .task-card {
@@ -2908,16 +3160,6 @@
 }
 
 /* ===== Task Multi-select, Context Menu & Analyzing Glow ===== */
-.multi-select-hint {
-  font-size: 10.5px;
-  line-height: 1.35;
-  color: var(--text-3);
-  padding: 0 2px;
-  user-select: none;
-}
-.multi-select-hint.is-hidden {
-  visibility: hidden;
-}
 /* 悬浮批量操作条：absolute 覆盖在列表底部，不参与文档流，选中/取消时列表零位移 */
 .batch-select-bar {
   position: absolute;
@@ -2926,9 +3168,10 @@
   bottom: 10px;
   z-index: 30;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  padding: 7px 9px;
+  gap: 4px;
+  padding: 6px 7px;
   border-radius: 11px;
   border: 1px solid var(--accent-border);
   background: color-mix(in srgb, var(--surface) 92%, var(--accent-soft));
@@ -2938,9 +3181,18 @@
   font-size: 11.5px;
 }
 .batch-select-count {
+  margin-right: auto;
   font-weight: 600;
   color: var(--accent);
   white-space: nowrap;
+}
+.batch-select-bar .tool-chip {
+  padding: 0 6px;
+}
+.batch-select-bar .icon-btn {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
 }
 .tool-chip {
   height: 24px;
@@ -3056,6 +3308,7 @@
   color: var(--text);
   font-size: 12.5px;
   text-align: left;
+  white-space: nowrap;
   transition: background 0.12s ease;
 }
 .context-menu button:hover:not(:disabled) {
@@ -3230,7 +3483,8 @@
   .task-card-ai-text,
   .pill-spinner,
   .settings-modal,
-  .context-menu {
+  .context-menu,
+  .desk-export-menu {
     animation: none;
   }
   .task-card-ai-text {

@@ -310,3 +310,9 @@ export interface AuditExportResult {
   savedDir?: string | null;
   cancelled?: boolean;
 }
+
+export interface TaskExportSaveResult {
+  savedPath: string | null;
+  savedDir: string | null;
+  cancelled: boolean;
+}
