@@ -19,9 +19,9 @@ use crate::{
     clock::{Clock, SystemClock},
     error::{CoreError, Result},
     model::{
-        AuditStats, Binding, BindingInput, ConversationInfo, DetectionRunEntry, ModelSettings,
-        NewTodo, Project, ProjectInput, Settings, TaskMessage, Todo, TokenUsage, ToolTraceEntry,
-        TriageLogEntry,
+        AuditStats, Binding, BindingInput, ConversationInfo, DetectionRunEntry, ModelConfig,
+        ModelSettings, NewTodo, Project, ProjectInput, Settings, TaskMessage, Todo, TokenUsage,
+        ToolTraceEntry, TriageLogEntry,
     },
 };
 
@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS todos (
   sql_snippet      TEXT,
   tool_trace_json  TEXT NOT NULL DEFAULT '[]',
   context_summary  TEXT NOT NULL DEFAULT '',
+  recent_context   TEXT NOT NULL DEFAULT '',
   status_version   INTEGER NOT NULL DEFAULT 0,
   images_json      TEXT NOT NULL DEFAULT '[]',
   usage_json       TEXT,
@@ -387,7 +388,7 @@ const TODO_COLS: &str = "id, source, msg_key, msg_id, cid, conv_type, conv_title
                           project_path, content, msg_time, trigger, status, error, report_md, reply_draft, \
                           dsh_duration_ms, created_at, updated_at, copied_at, completed_at, custom_prompt, \
                           title, intent, project_ids_json, routing_mode, routing_reason, sql_snippet, \
-                          tool_trace_json, context_summary, images_json, usage_json, usage_model";
+                          tool_trace_json, context_summary, images_json, usage_json, usage_model, recent_context";
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
     Ok(conn
@@ -548,11 +549,13 @@ fn ensure_v2_extensions(conn: &Connection) -> Result<()> {
     let needs_bindings_uniq = !index_exists(conn, "idx_bindings_unique_target")?;
     let needs_runs_uniq = !index_exists(conn, "idx_detection_runs_todo_seq")?;
     let needs_conv_nick = !column_exists(conn, "conversations", "nick_name")?;
+    let needs_todo_recent_ctx = !column_exists(conn, "todos", "recent_context")?;
     if !needs_settled
         && !needs_todos_idx
         && !needs_bindings_uniq
         && !needs_runs_uniq
         && !needs_conv_nick
+        && !needs_todo_recent_ctx
     {
         return Ok(());
     }
@@ -562,6 +565,11 @@ fn ensure_v2_extensions(conn: &Connection) -> Result<()> {
         tx.execute_batch(
             "ALTER TABLE conversations ADD COLUMN nick_name TEXT NOT NULL DEFAULT '';
              DELETE FROM meta WHERE key LIKE 'source_fingerprint:%';",
+        )?;
+    }
+    if needs_todo_recent_ctx {
+        tx.execute_batch(
+            "ALTER TABLE todos ADD COLUMN recent_context TEXT NOT NULL DEFAULT '';",
         )?;
     }
     if needs_settled {
@@ -681,6 +689,7 @@ fn row_to_todo(row: &Row<'_>) -> rusqlite::Result<Todo> {
             .and_then(|s| serde_json::from_str::<TokenUsage>(&s).ok())
             .filter(|u| u.is_positive()),
         usage_model: row.get::<_, String>(33).unwrap_or_default(),
+        recent_context: row.get::<_, String>(34).unwrap_or_default(),
         messages: Vec::new(),
     })
 }
@@ -925,6 +934,47 @@ impl AppStore {
         Ok(settings)
     }
 
+    pub fn get_model_config(&self) -> Result<ModelConfig> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'model_config'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(text) => {
+                let parsed = serde_json::from_str::<ModelConfig>(&text).map_err(|e| {
+                    CoreError::msg(format!(
+                        "多服务商模型配置 JSON 已损坏，为防止静默回退到第三方默认端点泄露密钥已拒绝加载：{e}"
+                    ))
+                })?;
+                if parsed.providers.is_empty() {
+                    return Err(CoreError::msg(
+                        "多服务商模型配置 providers 为空（配置已损坏），为防止回退默认端点泄露密钥已拒绝加载",
+                    ));
+                }
+                Ok(parsed.sanitized())
+            }
+            None => {
+                let legacy = self.get_model_settings()?;
+                Ok(ModelConfig::from_legacy(&legacy).sanitized())
+            }
+        }
+    }
+
+    pub fn save_model_config(&self, config: &ModelConfig) -> Result<ModelConfig> {
+        let config = config.clone().sanitized();
+        let text = serde_json::to_string(&config)?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('model_config', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![text],
+        )?;
+        Ok(config)
+    }
+
     // ------------------------------------------------------------------ meta
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
@@ -1126,7 +1176,7 @@ impl AppStore {
             if pids.is_empty() {
                 let next_status = if should_stop { "stopped" } else { status.as_str() };
                 tx.execute(
-                    "UPDATE todos SET project_ids_json = '[]', project_path = '', routing_mode = 'unassigned', \
+                    "UPDATE todos SET project_ids_json = '[]', project_path = '', routing_mode = 'revoked', \
                      status = ?2, updated_at = ?3, status_version = status_version + 1 WHERE id = ?1",
                     params![todo_id, next_status, now],
                 )?;
@@ -1795,9 +1845,13 @@ impl AppStore {
             "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
              status_version = status_version + 1 \
              WHERE id = ?1 \
-               AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
-               AND (trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
-                    OR trim(COALESCE(project_path, '')) != '')",
+               AND routing_mode != 'revoked' \
+               AND ( \
+                 status IN ('pending', 'detecting', 'reviewing', 'failed') \
+                 OR (status = 'stopped' \
+                     AND (trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
+                          OR trim(COALESCE(project_path, '')) != '')) \
+               )",
             params![task_id, now],
         )?;
         Ok(changed > 0)
@@ -1853,9 +1907,13 @@ impl AppStore {
                     "UPDATE todos SET status = 'pending', error = NULL, updated_at = ?2, \
                      status_version = status_version + 1 \
                      WHERE id = ?1 \
-                       AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
-                       AND (trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
-                            OR trim(COALESCE(project_path, '')) != '')",
+                       AND routing_mode != 'revoked' \
+                       AND ( \
+                         status IN ('pending', 'detecting', 'reviewing', 'failed') \
+                         OR (status = 'stopped' \
+                             AND (trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
+                                  OR trim(COALESCE(project_path, '')) != '')) \
+                       )",
                     params![task_id, now],
                 )?;
             }
@@ -2385,9 +2443,9 @@ impl AppStore {
         let changed = tx.execute(
             "INSERT OR IGNORE INTO todos (id, source, msg_key, msg_id, cid, conv_type, conv_title, sender_id, sender_name, \
                  project_path, content, msg_time, trigger, status, created_at, updated_at, custom_prompt, \
-                 title, intent, project_ids_json, routing_mode, routing_reason, context_summary, images_json, \
+                 title, intent, project_ids_json, routing_mode, routing_reason, context_summary, recent_context, images_json, \
                  usage_json, usage_model) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 id,
                 todo.source,
@@ -2411,6 +2469,7 @@ impl AppStore {
                 todo.routing_mode,
                 todo.routing_reason,
                 todo.context_summary,
+                todo.recent_context,
                 images_json,
                 usage_json,
                 todo.usage_model
@@ -2603,7 +2662,7 @@ impl AppStore {
     pub fn list_unfinished_todos(&self) -> Result<Vec<Todo>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos \
-             WHERE status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
+             WHERE status IN ('captured', 'pending', 'detecting', 'reviewing', 'failed', 'stopped') \
              ORDER BY updated_at DESC LIMIT 500"
         ))?;
         let raw: Vec<Todo> = stmt
@@ -2616,7 +2675,7 @@ impl AppStore {
     pub fn list_unfinished_todos_for_source(&self, source: &str) -> Result<Vec<Todo>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos \
-             WHERE source = ?1 AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
+             WHERE source = ?1 AND status IN ('captured', 'pending', 'detecting', 'reviewing', 'failed', 'stopped') \
              ORDER BY updated_at DESC LIMIT 500"
         ))?;
         let raw: Vec<Todo> = stmt
@@ -2626,11 +2685,11 @@ impl AppStore {
         self.hydrate_todos(raw)
     }
 
-    /// 列出指定数据源下处于 `pending` / `detecting` 状态的全部活跃任务（撤回联动专用，避免被大量 reviewing/stopped 挤出上限）。
+    /// 列出指定数据源下处于 `captured` / `pending` / `detecting` 状态的全部活跃任务（撤回联动专用）。
     pub fn list_active_todos_for_source(&self, source: &str) -> Result<Vec<Todo>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos \
-             WHERE source = ?1 AND status IN ('pending', 'detecting') \
+             WHERE source = ?1 AND status IN ('captured', 'pending', 'detecting') \
              ORDER BY updated_at DESC"
         ))?;
         let raw: Vec<Todo> = stmt
@@ -2649,7 +2708,7 @@ impl AppStore {
         let lim = limit.min(i64::MAX as usize) as i64;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos \
-             WHERE source = ?1 AND cid = ?2 AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
+             WHERE source = ?1 AND cid = ?2 AND status IN ('captured', 'pending', 'detecting', 'reviewing', 'failed', 'stopped') \
              ORDER BY updated_at DESC LIMIT ?3"
         ))?;
         let raw: Vec<Todo> = stmt
@@ -2665,7 +2724,7 @@ impl AppStore {
             .query_row(
                 &format!(
                     "SELECT {TODO_COLS} FROM todos \
-                     WHERE source = ?1 AND cid = ?2 AND status IN ('pending', 'detecting', 'reviewing', 'failed', 'stopped') \
+                     WHERE source = ?1 AND cid = ?2 AND status IN ('captured', 'pending', 'detecting', 'reviewing', 'failed', 'stopped') \
                      ORDER BY updated_at DESC LIMIT 1"
                 ),
                 params![source, cid],
@@ -2840,26 +2899,31 @@ impl AppStore {
         let changed = self.conn.execute(
             "UPDATE todos SET status = 'ignored', intent = 'chitchat', routing_reason = ?2, \
              error = NULL, updated_at = ?3, status_version = status_version + 1 \
-             WHERE id = ?1 AND status IN ('pending', 'detecting')",
+             WHERE id = ?1 AND status IN ('captured', 'pending', 'detecting')",
             params![id, reason, now],
         )?;
         Ok(changed > 0)
     }
 
     pub fn restore_todo(&self, id: &str) -> Result<Todo> {
+        self.restore_todo_with_analyze(id, true)
+    }
+
+    pub fn restore_todo_with_analyze(&self, id: &str, analyze_enabled: bool) -> Result<Todo> {
         let now = self.now();
+        let fallback_status = if analyze_enabled { "pending" } else { "captured" };
         let changed = self.conn.execute(
             "UPDATE todos SET \
                status = CASE \
                  WHEN length(trim(COALESCE(report_md, ''))) > 0 THEN 'reviewing' \
-                 WHEN (trim(COALESCE(project_ids_json, '')) IN ('', '[]')) AND trim(COALESCE(project_path, '')) = '' THEN 'stopped' \
-                 ELSE 'pending' \
+                 WHEN routing_mode = 'revoked' THEN 'stopped' \
+                 ELSE ?3 \
                END, \
                intent = CASE WHEN intent = 'chitchat' THEN 'general' ELSE intent END, \
                error = NULL, completed_at = NULL, updated_at = ?2, \
                status_version = status_version + 1 \
              WHERE id = ?1 AND status IN ('done', 'voided', 'ignored')",
-            params![id, now],
+            params![id, now, fallback_status],
         )?;
         if changed == 0 {
             return Err(CoreError::msg("仅已完成、已作废或已过滤的任务可以还原"));
@@ -2871,12 +2935,9 @@ impl AppStore {
         let now = self.now();
         let changed = self.conn.execute(
             "UPDATE todos SET \
-               status = CASE \
-                 WHEN trim(COALESCE(project_ids_json, '')) NOT IN ('', '[]') \
-                   OR trim(COALESCE(project_path, '')) != '' THEN 'pending' \
-                 ELSE 'stopped' \
-               END, \
+               status = 'pending', \
                intent = CASE WHEN intent = 'chitchat' THEN 'general' ELSE intent END, \
+               routing_mode = CASE WHEN routing_mode = 'revoked' THEN 'unassigned' ELSE routing_mode END, \
                error = NULL, report_md = NULL, reply_draft = NULL, \
                sql_snippet = NULL, tool_trace_json = '[]', dsh_duration_ms = NULL, copied_at = NULL, \
                completed_at = NULL, updated_at = ?2, status_version = status_version + 1 WHERE id = ?1",
@@ -2905,14 +2966,14 @@ impl AppStore {
             self.conn.execute(
                 "UPDATE todos SET status = 'stopped', error = NULL, routing_reason = ?2, \
                  updated_at = ?3, status_version = status_version + 1 \
-                 WHERE id = ?1 AND status IN ('pending', 'detecting')",
+                 WHERE id = ?1 AND status IN ('captured', 'pending', 'detecting')",
                 params![id, r, now],
             )?
         } else {
             self.conn.execute(
                 "UPDATE todos SET status = 'stopped', error = NULL, updated_at = ?2, \
                  status_version = status_version + 1 \
-                 WHERE id = ?1 AND status IN ('pending', 'detecting')",
+                 WHERE id = ?1 AND status IN ('captured', 'pending', 'detecting')",
                 params![id, now],
             )?
         };
@@ -4040,6 +4101,7 @@ mod tests {
             created_at: 1000,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            recent_context: String::new(),
             usage: None,
             usage_model: String::new(),
         }
@@ -4705,9 +4767,14 @@ mod tests {
             .unwrap();
         assert_eq!(after_dup.status, "reviewing");
 
-        assert_eq!(store.recheck_todo(&todo.id).unwrap().status, "stopped");
+        assert_eq!(store.recheck_todo(&todo.id).unwrap().status, "pending");
         store.ignore_todo(&todo.id, None).unwrap();
-        assert_eq!(store.restore_todo(&todo.id).unwrap().status, "stopped");
+        assert_eq!(store.restore_todo(&todo.id).unwrap().status, "pending");
+        store.ignore_todo(&todo.id, None).unwrap();
+        assert_eq!(
+            store.restore_todo_with_analyze(&todo.id, false).unwrap().status,
+            "captured"
+        );
     }
 
     #[test]

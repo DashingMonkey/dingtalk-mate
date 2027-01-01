@@ -22,13 +22,16 @@ use crate::{
             summarize_line, summarize_tool_result, tail, todo_image_entries, truncate_chars,
         },
         prompts::{
-            build_system_prompt_for_platform, build_user_prompt, has_reply_section_heading,
+            build_system_prompt_for_mode, build_user_prompt, has_reply_section_heading,
             parse_output_for_intent, prune_context, push_user_message,
         },
         provider::{ChatRequest, LlmProvider, OpenAiCompatProvider},
     },
     model::{ModelSettings, Project, Todo, TokenUsage, ToolTraceEntry},
-    tools::{MAX_TOOL_OUTPUT_CHARS, MultiToolBox, ToolBudget, arg_str, tool_definitions_for},
+    tools::{
+        MAX_TOOL_OUTPUT_CHARS, MultiToolBox, ToolBudget, arg_str,
+        expand_projects_only_tool_definitions, tool_definitions_for,
+    },
 };
 
 /// Stage 2 只读分析入参上下文。
@@ -290,20 +293,32 @@ pub fn run_detection_with_provider(
         }
     }
 
-    // 严禁传入历史 todo.project_path 兜底：若当前授权项目目录均无法访问，直接报错拒绝，防止回退挂载已变更/撤销的旧目录
-    let mut toolbox = match MultiToolBox::from_projects(ctx.projects, "") {
-        Ok(tb) => tb,
-        Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output, run_usage),
+    // 严禁传入历史 todo.project_path 兜底：若已指定项目但目录均无法访问，直接报错拒绝；
+    // 若任务本就未绑定任何项目（ctx.projects 为空），则启动空工具箱，允许纯上下文分析或由 Stage 2 按需 expand_projects。
+    let mut toolbox = if ctx.projects.is_empty() {
+        MultiToolBox::empty()
+    } else {
+        match MultiToolBox::from_projects(ctx.projects, "") {
+            Ok(tb) => tb,
+            Err(e) => return make_outcome(Err(e), 0, None, trace, false, raw_output, run_usage),
+        }
     };
     let can_expand = ctx.allow_expand
         && ctx
             .all_projects
             .iter()
             .any(|p| !ctx.projects.iter().any(|cur| cur.id == p.id));
-    let tools = tool_definitions_for(can_expand);
-    let mut sys_prompt = build_system_prompt_for_platform(
+    let mut tools = if !toolbox.is_empty() {
+        tool_definitions_for(can_expand)
+    } else if can_expand {
+        expand_projects_only_tool_definitions()
+    } else {
+        Vec::new()
+    };
+    let mut sys_prompt = build_system_prompt_for_mode(
         ctx.todo,
         ctx.projects,
+        ctx.all_projects,
         can_expand,
         ctx.platform_label,
     );
@@ -424,6 +439,7 @@ pub fn run_detection_with_provider(
             deadline: Some(overall_deadline),
             max_retries: MAX_HTTP_RETRIES,
             max_tokens: STAGE2_MAX_TOKENS,
+            json_mode: false,
         };
         let reply = match provider.chat(&req, cancel_flag) {
             Ok(r) => r,
@@ -652,6 +668,7 @@ pub fn run_detection_with_provider(
                                     .map(|p| p.name.clone())
                                     .collect();
                                 toolbox = new_toolbox;
+                                tools = tool_definitions_for(false);
                                 expanded = true;
                                 expanded_this_round = true;
                                 // 扩库后默认项目（boxes[0]）顺序可能变化，清理省略 project 参数的旧去重缓存
@@ -959,6 +976,7 @@ mod tests {
             completed_at: None,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            recent_context: String::new(),
         }
     }
 

@@ -192,6 +192,7 @@ pub fn supervise_followup_with_provider(
         deadline: Some(deadline),
         max_retries: MAX_TRIAGE_RETRIES,
         max_tokens: SUPERVISOR_MAX_TOKENS,
+        json_mode: true,
     };
     let reply = match provider.chat(&req, ctx.cancel) {
         Ok(r) => r,

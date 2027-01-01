@@ -4,9 +4,12 @@ import type {
   BindingSaveInput,
   Bootstrap,
   ConversationInfo,
+  ModelAllocationInput,
+  ModelConfigInfo,
   ModelInfo,
   ModelProbe,
   ModelProbeInput,
+  ModelProviderSaveInput,
   ModelSaveInput,
   Page,
   Project,
@@ -19,7 +22,7 @@ import type {
 } from '../shared/api';
 import { rpc } from './bridge';
 import { evictTodoImages } from './components/TimelineImages';
-import { type DateFilter, isActiveStatus, isModelReady } from './lib';
+import { type DateFilter, isActiveStatus, isModelReady, presetById } from './lib';
 import { applyAppearance } from './theme';
 import { createToast, dropToast, pushToast, type Toast, type ToastOptions, type ToastTone } from './toast';
 
@@ -58,6 +61,7 @@ interface AppStore {
   conversations: ConversationInfo[];
   source: SourceStatus;
   model: ModelInfo;
+  modelConfig: ModelConfigInfo;
   appVersion: string;
   toasts: Toast[];
   bindingPrompt: BindingPrompt | null;
@@ -113,6 +117,9 @@ interface AppStore {
   copyText: (text: string, todoId?: string, label?: string) => Promise<void>;
 
   saveModel: (input: ModelSaveInput) => Promise<ModelInfo>;
+  saveModelProvider: (input: ModelProviderSaveInput) => Promise<ModelConfigInfo>;
+  deleteModelProvider: (id: string) => Promise<ModelConfigInfo>;
+  saveModelAllocation: (input: ModelAllocationInput) => Promise<ModelConfigInfo>;
   probeModel: (input?: ModelProbeInput) => Promise<ModelProbe>;
   fetchRemoteModels: (input?: ModelProbeInput) => Promise<RemoteModelInfo[]>;
 }
@@ -159,8 +166,59 @@ const DEFAULT_MODEL: ModelInfo = {
   requiresKey: true,
 };
 
+function deriveModelConfig(model: ModelInfo): ModelConfigInfo {
+  const ready = isModelReady(model);
+  const slot = model.model.trim() ? { providerId: 'default', model: model.model.trim() } : null;
+  return {
+    providers: [
+      {
+        id: 'default',
+        name: presetById(model.presetId).name,
+        presetId: model.presetId,
+        baseUrl: model.baseUrl,
+        models: model.model.trim() ? [model.model.trim()] : [],
+        thinking: model.thinking,
+        maxRounds: model.maxRounds,
+        timeoutSecs: model.timeoutSecs,
+        hasKey: model.hasKey,
+        requiresKey: model.requiresKey,
+      },
+    ],
+    allocation: {
+      advancedSplit: false,
+      unified: slot,
+      triage: slot,
+      analyze: slot,
+    },
+    triageReady: ready,
+    analyzeEnabled: true,
+    analyzeReady: ready,
+  };
+}
+
+function primaryModelFromConfig(cfg: ModelConfigInfo, fallback: ModelInfo): ModelInfo {
+  const slot = cfg.allocation.advancedSplit
+    ? (cfg.allocation.analyze ?? cfg.allocation.triage ?? cfg.allocation.unified)
+    : cfg.allocation.unified;
+  const prov = (slot ? cfg.providers.find((p) => p.id === slot.providerId) : null) ?? cfg.providers[0];
+  if (!prov) return fallback;
+  return {
+    presetId: prov.presetId,
+    baseUrl: prov.baseUrl,
+    model: slot?.model ?? prov.models[0] ?? '',
+    thinking: prov.thinking,
+    maxRounds: prov.maxRounds,
+    timeoutSecs: prov.timeoutSecs,
+    hasKey: prov.hasKey,
+    requiresKey: prov.requiresKey,
+  };
+}
+
+const DEFAULT_MODEL_CONFIG: ModelConfigInfo = deriveModelConfig(DEFAULT_MODEL);
+
 let loadGen = 0;
 let latestLoadPromise: Promise<void> = Promise.resolve();
+let modelMutationSeq = 0;
 const sliceVersions = {
   settings: 0,
   source: 0,
@@ -311,6 +369,7 @@ export const useApp = create<AppStore>((set, get) => ({
   conversations: [],
   source: DEFAULT_SOURCE,
   model: DEFAULT_MODEL,
+  modelConfig: DEFAULT_MODEL_CONFIG,
   appVersion: '',
   toasts: [],
   bindingPrompt: null,
@@ -455,6 +514,7 @@ export const useApp = create<AppStore>((set, get) => ({
           conversations: data.conversations,
           source: sourceChanged ? s.source : data.source,
           model: modelChanged ? s.model : data.model,
+          modelConfig: modelChanged ? s.modelConfig : (data.modelConfig ?? deriveModelConfig(data.model)),
           appVersion: data.appVersion,
           selectedId: fallbackId,
         }));
@@ -532,14 +592,11 @@ export const useApp = create<AppStore>((set, get) => ({
         if (source.paused) {
           const convCount = get().conversations.length || source.conversationCount;
           if (convCount > 0) {
-            const { projects, model } = get();
-            const missing: string[] = [];
-            if (projects.length === 0) missing.push('添加项目');
-            if (!isModelReady(model)) missing.push('配置模型');
-            const suffix = missing.length > 0 ? `；${missing.join('并')}后将自动开始监听` : '';
+            const { modelConfig } = get();
+            const suffix = !modelConfig.triageReady ? '；配置好任务识别模型后将自动开始监听' : '';
             get().toast(`已同步 ${convCount} 个钉钉会话，可直接配置会话关联${suffix}`, 'success');
           } else {
-            get().toast(source.pauseReason || '监听已暂停，请先添加项目并配置 AI 引擎', 'info');
+            get().toast(source.pauseReason || '监听已暂停，请先配置可用的任务识别模型', 'info');
           }
         } else {
           get().toast('已完成钉钉本地只读同步', 'success');
@@ -697,16 +754,23 @@ export const useApp = create<AppStore>((set, get) => ({
     try {
       const updated = await rpc<Todo>('todo.setProjects', { id, projectIds });
       await get().load();
-      const names = projectIds
-        .map((pid) => get().projects.find((p) => p.id === pid)?.name)
-        .filter((n): n is string => Boolean(n));
-      const label = names.length > 0 ? `「${names.join('、')}」` : '所选项目';
-      get().toast(
-        updated.status === 'stopped'
-          ? `已切换关联项目为${label}，点击「重新分析」按新项目重新分析`
-          : `已切换关联项目为${label}`,
-        'success',
-      );
+      if (projectIds.length === 0) {
+        get().toast(
+          updated.status === 'stopped' ? '已清空关联项目，点击「开始分析」基于对话上下文分析' : '已清空关联项目',
+          'success',
+        );
+      } else {
+        const names = projectIds
+          .map((pid) => get().projects.find((p) => p.id === pid)?.name)
+          .filter((n): n is string => Boolean(n));
+        const label = names.length > 0 ? `「${names.join('、')}」` : '所选项目';
+        get().toast(
+          updated.status === 'stopped'
+            ? `已切换关联项目为${label}，点击「开始分析」按新项目重新分析`
+            : `已切换关联项目为${label}`,
+          'success',
+        );
+      }
       return true;
     } catch (e) {
       get().toast(`切换关联项目失败：${String(e)}`, 'error');
@@ -910,10 +974,55 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   saveModel: async (input) => {
+    const reqSeq = ++modelMutationSeq;
     const saved = await rpc<ModelInfo>('model.save', input);
-    sliceVersions.model += 1;
-    set({ model: saved });
+    if (reqSeq === modelMutationSeq) {
+      sliceVersions.model += 1;
+      set({ model: saved, modelConfig: deriveModelConfig(saved) });
+    }
     get().toast('AI 引擎配置已保存', 'success');
+    await get().load();
+    return saved;
+  },
+
+  saveModelProvider: async (input) => {
+    const reqSeq = ++modelMutationSeq;
+    const saved = await rpc<ModelConfigInfo>('model.saveProvider', input);
+    if (reqSeq === modelMutationSeq) {
+      sliceVersions.model += 1;
+      set((s) => ({
+        modelConfig: saved,
+        model: primaryModelFromConfig(saved, s.model),
+      }));
+    }
+    get().toast('模型服务配置已保存', 'success');
+    return saved;
+  },
+
+  deleteModelProvider: async (id) => {
+    const reqSeq = ++modelMutationSeq;
+    const saved = await rpc<ModelConfigInfo>('model.deleteProvider', { id });
+    if (reqSeq === modelMutationSeq) {
+      sliceVersions.model += 1;
+      set((s) => ({
+        modelConfig: saved,
+        model: primaryModelFromConfig(saved, s.model),
+      }));
+    }
+    get().toast('已删除模型服务商', 'info');
+    return saved;
+  },
+
+  saveModelAllocation: async (input) => {
+    const reqSeq = ++modelMutationSeq;
+    const saved = await rpc<ModelConfigInfo>('model.saveAllocation', input);
+    if (reqSeq === modelMutationSeq) {
+      sliceVersions.model += 1;
+      set((s) => ({
+        modelConfig: saved,
+        model: primaryModelFromConfig(saved, s.model),
+      }));
+    }
     return saved;
   },
 

@@ -125,6 +125,25 @@ impl Settings {
 
 /// 单次分析的工具调用轮数上限（结合目录预加载与并行调用，收敛为 24 轮防止上下文爆炸）。
 pub const FIXED_MAX_ROUNDS: u32 = 24;
+/// 默认（兼容旧单模型迁移）的模型服务商配置 ID。
+pub const DEFAULT_MODEL_PROVIDER_ID: &str = "default";
+
+fn default_timeout_secs() -> u64 {
+    120
+}
+
+pub fn default_preset_display_name(preset_id: &str) -> &'static str {
+    match preset_id {
+        "deepseek" => "DeepSeek",
+        "glm" => "智谱 GLM",
+        "dashscope" => "阿里云百炼 (Qwen)",
+        "volcengine" => "火山方舟 (豆包)",
+        "gemini" => "Google Gemini",
+        "openai" => "OpenAI",
+        "ollama" => "Ollama (本地)",
+        _ => "自定义兼容网关",
+    }
+}
 
 /// 内置只读模型的连接配置（参考 Collate Provider 配置；API Key 单独加密存本地凭据库）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -307,6 +326,8 @@ pub struct ModelSaveInput {
 #[serde(rename_all = "camelCase")]
 pub struct ModelProbeInput {
     #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
     pub preset_id: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
@@ -335,6 +356,313 @@ pub struct RemoteModelInfo {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+}
+
+/// 单个模型服务商配置（多服务商配置池条目；API Key 独立加密存 SecretVault）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProvider {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_preset")]
+    pub preset_id: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default = "default_thinking")]
+    pub thinking: String,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl ModelProvider {
+    pub fn from_legacy(settings: &ModelSettings) -> Self {
+        let s = settings.clone().sanitized();
+        let models = if s.model.is_empty() {
+            Vec::new()
+        } else {
+            vec![s.model.clone()]
+        };
+        Self {
+            id: DEFAULT_MODEL_PROVIDER_ID.to_string(),
+            name: default_preset_display_name(&s.preset_id).to_string(),
+            preset_id: s.preset_id,
+            base_url: s.base_url,
+            models,
+            thinking: s.thinking,
+            timeout_secs: s.timeout_secs,
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.id = self.id.trim().to_string();
+        if self.id.is_empty() {
+            self.id = DEFAULT_MODEL_PROVIDER_ID.to_string();
+        }
+        let probe = ModelSettings {
+            preset_id: self.preset_id.clone(),
+            base_url: self.base_url.clone(),
+            model: self.models.first().cloned().unwrap_or_default(),
+            thinking: self.thinking.clone(),
+            max_rounds: FIXED_MAX_ROUNDS,
+            timeout_secs: self.timeout_secs,
+        }
+        .sanitized();
+        self.preset_id = probe.preset_id;
+        self.base_url = probe.base_url;
+        self.thinking = probe.thinking;
+        self.timeout_secs = probe.timeout_secs;
+        self.name = self.name.trim().to_string();
+        if self.name.is_empty() {
+            self.name = default_preset_display_name(&self.preset_id).to_string();
+        }
+        let mut deduped = Vec::new();
+        for m in self.models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|x: &String| x == trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        self.models = deduped;
+        self
+    }
+
+    pub fn to_model_settings(&self, model: &str) -> ModelSettings {
+        ModelSettings {
+            preset_id: self.preset_id.clone(),
+            base_url: self.base_url.clone(),
+            model: model.trim().to_string(),
+            thinking: self.thinking.clone(),
+            max_rounds: FIXED_MAX_ROUNDS,
+            timeout_secs: self.timeout_secs,
+        }
+        .sanitized()
+    }
+}
+
+/// 指向某个已配置服务商下具体模型的引用。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSlotRef {
+    pub provider_id: String,
+    pub model: String,
+}
+
+impl ModelSlotRef {
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.provider_id = self.provider_id.trim().to_string();
+        self.model = self.model.trim().to_string();
+        if self.provider_id.is_empty() || self.model.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
+/// 模型分配配置：默认关闭高级设置时共用 `unified`，开启后拆分为 `triage`（任务识别）与 `analyze`（任务分析，可为 None 表示暂不启用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelAllocation {
+    #[serde(default)]
+    pub advanced_split: bool,
+    #[serde(default)]
+    pub unified: Option<ModelSlotRef>,
+    #[serde(default)]
+    pub triage: Option<ModelSlotRef>,
+    #[serde(default)]
+    pub analyze: Option<ModelSlotRef>,
+}
+
+/// 完整多服务商与模型分配持久化结构（对应 `settings` 表中 `key = 'model_config'`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelConfig {
+    #[serde(default)]
+    pub providers: Vec<ModelProvider>,
+    #[serde(default)]
+    pub allocation: ModelAllocation,
+}
+
+impl ModelConfig {
+    pub fn from_legacy(settings: &ModelSettings) -> Self {
+        let provider = ModelProvider::from_legacy(settings);
+        let default_slot = provider.models.first().map(|m| ModelSlotRef {
+            provider_id: provider.id.clone(),
+            model: m.clone(),
+        });
+        Self {
+            providers: vec![provider],
+            allocation: ModelAllocation {
+                advanced_split: false,
+                unified: default_slot.clone(),
+                triage: default_slot.clone(),
+                analyze: default_slot,
+            },
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut clean_providers = Vec::new();
+        for p in self.providers {
+            let p = p.sanitized();
+            if seen_ids.insert(p.id.clone()) {
+                clean_providers.push(p);
+            }
+        }
+        if clean_providers.is_empty() {
+            clean_providers.push(ModelProvider::from_legacy(&ModelSettings::default()));
+        }
+        self.providers = clean_providers;
+
+        let first_slot = self.providers.iter().find_map(|p| {
+            p.models.first().map(|m| ModelSlotRef {
+                provider_id: p.id.clone(),
+                model: m.clone(),
+            })
+        });
+        let validate_slot = |slot: Option<ModelSlotRef>| -> Option<ModelSlotRef> {
+            let s = slot.and_then(ModelSlotRef::sanitized)?;
+            let prov = self.providers.iter().find(|p| p.id == s.provider_id)?;
+            if prov.models.iter().any(|m| m == &s.model) {
+                Some(s)
+            } else {
+                // 若原服务商仍存在只是勾选的模型列表有调整，原地回退到该服务商的首个可用模型，避免跳到其他服务商或意外停用分析
+                prov.models.first().map(|m| ModelSlotRef {
+                    provider_id: prov.id.clone(),
+                    model: m.clone(),
+                })
+            }
+        };
+
+        self.allocation.unified = validate_slot(self.allocation.unified).or_else(|| first_slot.clone());
+        self.allocation.triage = validate_slot(self.allocation.triage);
+        self.allocation.analyze = validate_slot(self.allocation.analyze);
+        if self.allocation.advanced_split {
+            if self.allocation.triage.is_none() {
+                self.allocation.triage = self.allocation.unified.clone().or(first_slot);
+            }
+        } else if self.allocation.triage.is_none() && self.allocation.analyze.is_none() {
+            self.allocation.triage = self.allocation.unified.clone();
+            self.allocation.analyze = self.allocation.unified.clone();
+        }
+        self
+    }
+
+    pub fn effective_triage_slot(&self) -> Option<&ModelSlotRef> {
+        if self.allocation.advanced_split {
+            self.allocation.triage.as_ref()
+        } else {
+            self.allocation.unified.as_ref()
+        }
+    }
+
+    /// 返回当前生效的任务分析槽位；当开启高级设置且用户选了「暂不启用」时返回 `None`。
+    pub fn effective_analyze_slot(&self) -> Option<&ModelSlotRef> {
+        if self.allocation.advanced_split {
+            self.allocation.analyze.as_ref()
+        } else {
+            self.allocation.unified.as_ref()
+        }
+    }
+
+    pub fn is_analyze_enabled(&self) -> bool {
+        !self.allocation.advanced_split || self.allocation.analyze.is_some()
+    }
+
+    pub fn resolve_slot(&self, slot: &ModelSlotRef) -> Option<(&ModelProvider, ModelSettings)> {
+        let prov = self.providers.iter().find(|p| p.id == slot.provider_id)?;
+        Some((prov, prov.to_model_settings(&slot.model)))
+    }
+}
+
+/// 回传给前端的单个服务商脱敏视图（绝不回传 API Key）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub preset_id: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+    pub thinking: String,
+    pub max_rounds: u32,
+    pub timeout_secs: u64,
+    pub has_key: bool,
+    pub requires_key: bool,
+}
+
+impl ModelProviderInfo {
+    pub fn new(provider: &ModelProvider, has_key: bool) -> Self {
+        Self {
+            id: provider.id.clone(),
+            name: provider.name.clone(),
+            preset_id: provider.preset_id.clone(),
+            base_url: provider.base_url.clone(),
+            models: provider.models.clone(),
+            thinking: provider.thinking.clone(),
+            max_rounds: FIXED_MAX_ROUNDS,
+            timeout_secs: provider.timeout_secs,
+            has_key,
+            requires_key: !is_loopback_base_url(&provider.base_url),
+        }
+    }
+}
+
+/// 回传给前端的完整模型配置与两阶段就绪状态。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelConfigInfo {
+    pub providers: Vec<ModelProviderInfo>,
+    pub allocation: ModelAllocation,
+    pub triage_ready: bool,
+    pub analyze_enabled: bool,
+    pub analyze_ready: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProviderSaveInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_key: bool,
+}
+
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelAllocationInput {
+    #[serde(default)]
+    pub advanced_split: bool,
+    #[serde(default)]
+    pub unified: Option<ModelSlotRef>,
+    #[serde(default)]
+    pub triage: Option<ModelSlotRef>,
+    /// 省略字段（`None`）表示保留当前已保存的分析槽位；显式传 `null`（`Some(None)`）表示停用任务分析。
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub analyze: Option<Option<ModelSlotRef>>,
 }
 
 /// 项目资产：名称、别名、备注、本地文件地址。
@@ -676,9 +1004,12 @@ pub struct Todo {
     pub completed_at: Option<i64>,
     #[serde(default)]
     pub custom_prompt: String,
-    /// 分诊 AI 根据最近会话历史生成的上下文摘要（用于分析时理解指代与短消息）
+    /// 任务识别阶段根据最近会话历史生成的上下文摘要（辅助参考）
     #[serde(default)]
     pub context_summary: String,
+    /// 触发本任务前短窗口内的原始会话前文摘录（直接交由任务分析模型阅读一手上下文）
+    #[serde(default)]
+    pub recent_context: String,
 }
 
 /// 新建待办的内部入参。
@@ -705,6 +1036,7 @@ pub struct NewTodo {
     pub created_at: i64,
     pub custom_prompt: String,
     pub context_summary: String,
+    pub recent_context: String,
     pub usage: Option<TokenUsage>,
     pub usage_model: String,
 }
@@ -774,6 +1106,8 @@ pub struct Bootstrap {
     #[serde(default)]
     pub sources: Vec<SourceStatus>,
     pub model: ModelInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_config: Option<ModelConfigInfo>,
     pub cursor_ms: Option<i64>,
     pub app_version: String,
 }

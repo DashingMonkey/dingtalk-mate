@@ -49,7 +49,7 @@ pub fn handle_mine_event<H: PipelineHost>(
                     .filter(|t| {
                         matches!(
                             t.status.as_str(),
-                            "pending" | "detecting" | "reviewing" | "failed" | "stopped"
+                            "captured" | "pending" | "detecting" | "reviewing" | "failed" | "stopped"
                         )
                     })
             } else {

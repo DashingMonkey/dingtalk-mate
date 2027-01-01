@@ -168,6 +168,8 @@ pub struct PipelineCtx<'a> {
     pub settings: &'a Settings,
     pub model_settings: &'a ModelSettings,
     pub api_key: &'a str,
+    /// 当前是否已启用「任务分析」模型（未启用时新任务落入 `captured` 待处理状态，不触发自动分析）
+    pub analyze_enabled: bool,
     pub self_names: &'a [String],
     pub allowed_image_roots: &'a [PathBuf],
     pub force: bool,
@@ -679,6 +681,14 @@ pub(crate) fn append_project_compatible(
     decision_project_ids: &[String],
     all_projects: &[Project],
 ) -> bool {
+    // 仅对活跃的非 revoked/stopped 无预设项目任务放行后续补充项目名；
+    // revoked 或 stopped 空项目任务不再视作无冲突活跃槽，避免吞掉明确转向其他项目的新请求
+    if target.project_ids.is_empty()
+        && target.routing_mode != "revoked"
+        && target.status != "stopped"
+    {
+        return true;
+    }
     let local_hits = match_projects_by_alias(content, all_projects);
     if !local_hits.is_empty() && !local_hits.iter().any(|id| target.project_ids.contains(id)) {
         return false;

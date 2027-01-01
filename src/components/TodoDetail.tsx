@@ -64,6 +64,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const [loadedPaths, setLoadedPaths] = useState<Record<string, true>>({});
   const [busy, setBusy] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
+  const [recentContextOpen, setRecentContextOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [moreMenuPos, setMoreMenuPos] = useState<{ top: number; right: number; maxHeight: number }>({
     top: 88,
@@ -391,6 +392,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
 
   useEffect(() => {
     setTraceOpen(false);
+    setRecentContextOpen(false);
     setMoreMenuOpen(false);
     setLightboxIdx(null);
     setLoadedPaths({});
@@ -517,6 +519,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     Boolean(usage) ||
     Boolean(todo.durationMs) ||
     (todo.status === 'done' && Boolean(todo.completedAt));
+  const neverAnalyzed = !todo.reportMd && !todo.replyDraft && (todo.status === 'captured' || todo.status === 'stopped');
   const actionDisabled = busy || Boolean(exportingMode) || exportingTasks;
 
   return (
@@ -584,10 +587,14 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               data-skip-draft-blur="true"
               disabled={actionDisabled}
               onClick={handleRecheck}
-              title="基于当前关联项目与最新讨论时间线重新检索资料并生成回复"
+              title={
+                neverAnalyzed
+                  ? '调用任务分析模型，基于关联项目或对话上下文生成分析与建议回复'
+                  : '基于当前关联项目与最新讨论时间线重新分析并生成回复'
+              }
             >
               <RotateCcw size={13} />
-              重新分析
+              {neverAnalyzed ? '开始分析' : '重新分析'}
             </button>
           )}
 
@@ -720,15 +727,15 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
             <div className="detail-prop-group">
               <span className={`badge ${intentMeta.cls}`}>{intentMeta.label}</span>
               {todo.routingMode === 'fallback' && <span className="proj-pill fallback">全量项目兜底命中</span>}
-              {todo.routingMode === 'unassigned' && <span className="proj-pill fallback">未匹配项目</span>}
+              {todo.routingMode === 'revoked' && <span className="proj-pill fallback">原关联项目已删除</span>}
             </div>
             <div className="detail-prop-group">
               <ProjectPicker
                 todo={todo}
                 disabled={actionDisabled}
                 onProjectsReassigned={() => {
-                  clearDirtyDraft();
-                  if (active) {
+                  if (active && todo.status !== 'captured') {
+                    clearDirtyDraft();
                     lastServerDraftRef.current = '';
                     draftRef.current = '';
                     setDraft('');
@@ -861,9 +868,13 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
             placeholder={
               running
                 ? '正在生成回复...'
-                : todo.status === 'stopped'
-                  ? '分析已停止，点击「重新分析」'
-                  : '可微调回复内容，失焦自动保存'
+                : todo.status === 'captured'
+                  ? '当前未自动分析，可直接跟进并在上方标记完成，或点击「开始分析」'
+                  : todo.status === 'stopped'
+                    ? neverAnalyzed
+                      ? '可选择关联项目或直接点击「开始分析」'
+                      : '分析已停止，点击「重新分析」'
+                    : '可微调回复内容，失焦自动保存'
             }
           />
 
@@ -902,7 +913,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               value={subTab}
               onChange={setSubTab}
               options={[
-                { value: 'evidence', label: 'AI 路由与分析' },
+                { value: 'evidence', label: '任务分析' },
                 {
                   value: 'timeline',
                   label: '钉钉讨论时间线',
@@ -918,9 +929,35 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                 <div className="routing-banner">
                   <Compass size={15} style={{ color: 'var(--accent)', flexShrink: 0, marginTop: 2 }} />
                   <div>
-                    <strong>路由与归并判断：</strong>
+                    <strong>任务识别判断：</strong>
                     {todo.routingReason}
                   </div>
+                </div>
+              )}
+
+              {todo.recentContext && (
+                <div className={`trace-collapse context-collapse${recentContextOpen ? ' open' : ''}`}>
+                  <button
+                    type="button"
+                    className="trace-toggle"
+                    aria-expanded={recentContextOpen}
+                    aria-controls={`recent-ctx-${todo.id}`}
+                    onClick={() => setRecentContextOpen((v) => !v)}
+                  >
+                    <ChevronDown size={14} className="trace-chevron" aria-hidden="true" />
+                    <MessageSquare size={13} />
+                    <span className="trace-title">触发前原始会话上下文</span>
+                    <span className="trace-hint">{recentContextOpen ? '收起' : '展开查看'}</span>
+                  </button>
+                  {recentContextOpen && (
+                    <ScrollArea
+                      visibility="subtle"
+                      viewportClassName="context-collapse-body"
+                      viewportProps={{ id: `recent-ctx-${todo.id}` }}
+                    >
+                      {todo.recentContext}
+                    </ScrollArea>
+                  )}
                 </div>
               )}
 
@@ -928,7 +965,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                 <div className="routing-banner">
                   <MessageSquare size={15} style={{ color: 'var(--accent)', flexShrink: 0, marginTop: 2 }} />
                   <div>
-                    <strong>会话前文背景：</strong>
+                    <strong>前文背景备注：</strong>
                     {todo.contextSummary}
                   </div>
                 </div>
@@ -939,10 +976,14 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               ) : (
                 <p style={{ margin: 0, color: 'var(--text-3)', fontSize: 12.5 }}>
                   {running
-                    ? '正在检索本地项目资料...'
-                    : todo.status === 'stopped'
-                      ? '分析已停止，点击「重新分析」继续。'
-                      : '暂无分析报告。'}
+                    ? '正在分析上下文与关联资料...'
+                    : todo.status === 'captured'
+                      ? '尚未运行任务分析，可直接处理并在上方标记完成，或点击「开始分析」。'
+                      : todo.status === 'stopped'
+                        ? neverAnalyzed
+                          ? '尚未运行任务分析，点击「开始分析」继续。'
+                          : '分析已停止，点击「重新分析」继续。'
+                        : '暂无分析报告。'}
                 </p>
               )}
 

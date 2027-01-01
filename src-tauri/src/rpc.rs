@@ -9,8 +9,8 @@ use std::{
 use dingtalk_mate_core::{
     Service,
     model::{
-        AuditExportInput, AuditTodoExportInput, BindingInput, ModelProbeInput, ModelSaveInput,
-        ProjectInput, Settings,
+        AuditExportInput, AuditTodoExportInput, BindingInput, ModelAllocationInput,
+        ModelProbeInput, ModelProviderSaveInput, ModelSaveInput, ProjectInput, Settings,
     },
     service::reject_unc_or_device_path,
     updates,
@@ -60,6 +60,9 @@ const ALLOWED_METHODS: &[&str] = &[
     "source.refresh",
     "source.resetCursor",
     "model.save",
+    "model.saveProvider",
+    "model.deleteProvider",
+    "model.saveAllocation",
     "model.probe",
     "model.fetchModels",
     "audit.stats",
@@ -971,6 +974,30 @@ fn dispatch(
                 serde_json::from_value(params).map_err(|e| format!("模型配置参数错误：{e}"))?;
             let saved = service.save_model_settings(input).map_err(err)?;
             wakes.wake_all();
+            worker::emit_changed(app);
+            to_value(saved)
+        }
+        "model.saveProvider" => {
+            let input: ModelProviderSaveInput =
+                serde_json::from_value(params).map_err(|e| format!("模型服务商参数错误：{e}"))?;
+            let saved = service.save_model_provider(input).map_err(err)?;
+            wakes.wake_all();
+            worker::emit_changed(app);
+            to_value(saved)
+        }
+        "model.deleteProvider" => {
+            let id: String = field(&params, "id")?;
+            let saved = service.delete_model_provider(&id).map_err(err)?;
+            wakes.wake_all();
+            worker::emit_changed(app);
+            to_value(saved)
+        }
+        "model.saveAllocation" => {
+            let input: ModelAllocationInput =
+                serde_json::from_value(params).map_err(|e| format!("模型分配参数错误：{e}"))?;
+            let saved = service.save_model_allocation(input).map_err(err)?;
+            wakes.wake_all();
+            worker::emit_changed(app);
             to_value(saved)
         }
         "model.probe" => {

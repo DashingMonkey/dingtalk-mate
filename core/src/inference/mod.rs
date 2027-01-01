@@ -46,10 +46,41 @@ pub(crate) const STAGE1_MAX_TOKENS: u32 = 1024;
 pub(crate) const SUPERVISOR_MAX_TOKENS: u32 = 256;
 pub(crate) const STAGE2_MAX_TOKENS: u32 = 8192;
 
-/// 从可能包含前后推理文字或 Markdown 代码围栏的模型输出中精确提取并反序列化 JSON 对象，
-/// 使用字符串字面量感知的括号平衡扫描，避免被推理文本中的孤立 `{`/`}` 破坏。
-pub(crate) fn extract_json_object<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
-    let trimmed = raw.trim();
+/// 剥离 Qwen3 / DeepSeek-R1 等模型在输出前缀中夹带的 `<think>...</think>` 思维链块，
+/// 避免思考过程里出现的花括号干扰 JSON 抽取。
+pub(crate) fn strip_thinking_blocks(raw: &str) -> String {
+    let mut rest = raw;
+    let mut out = String::with_capacity(raw.len());
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("<think") else {
+            out.push_str(rest);
+            break;
+        };
+        let after_tag = &rest[start + 6..];
+        if !after_tag.starts_with('>') && !after_tag.starts_with(|c: char| c.is_ascii_whitespace()) {
+            out.push_str(&rest[..start + 6]);
+            rest = after_tag;
+            continue;
+        }
+        let Some(open_end_rel) = after_tag.find('>') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let body_start = start + 6 + open_end_rel + 1;
+        let lower_body = rest[body_start..].to_ascii_lowercase();
+        if let Some(close_rel) = lower_body.find("</think>") {
+            rest = &rest[body_start + close_rel + 8..];
+        } else {
+            // 未闭合的 <think> 直接截断其后内容
+            break;
+        }
+    }
+    out
+}
+
+fn extract_json_inner<T: serde::de::DeserializeOwned>(trimmed: &str) -> Option<T> {
     if trimmed.is_empty() {
         return None;
     }
@@ -118,6 +149,22 @@ pub(crate) fn extract_json_object<T: serde::de::DeserializeOwned>(raw: &str) -> 
         }
     }
     None
+}
+
+/// 从可能包含前后推理文字、`<think>` 块或 Markdown 代码围栏的模型输出中精确提取并反序列化 JSON 对象，
+/// 使用字符串字面量感知的括号平衡扫描，避免被推理文本中的孤立 `{`/`}` 破坏。
+pub(crate) fn extract_json_object<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
+    let raw_trimmed = raw.trim();
+    if raw_trimmed.is_empty() {
+        return None;
+    }
+    // 优先直接解析完整 JSON，避免字段值内部包含字面量 `<think>` 时被误截断
+    if let Ok(parsed) = serde_json::from_str::<T>(raw_trimmed) {
+        return Some(parsed);
+    }
+    // 先剥离前置 `<think>...</think>` 再解析；若剥离后因字符串字段内字面量 `<think>` 被截断而失败，回退原始文本扫描
+    let cleaned = strip_thinking_blocks(raw_trimmed);
+    extract_json_inner(cleaned.trim()).or_else(|| extract_json_inner(raw_trimmed))
 }
 
 /// 传给分诊的会话历史消息（仅作上下文参考，不直接为旧消息重复建任务）。
@@ -216,7 +263,10 @@ pub struct TriageDecision {
     /// 仅提供关联项目时，模型判断关联项目都不相关、请求开放全量项目库
     #[serde(default)]
     pub need_fallback: bool,
-    /// 当前消息依赖前文时，由分诊 AI 归纳的一句上下文摘要（分析阶段使用）
+    /// 当前消息是否依赖前文原始上下文（指代词/短回复/承接前文话题），为 true 时将短窗口一手前文直接交给任务分析模型
+    #[serde(default)]
+    pub needs_context: bool,
+    /// 当前消息依赖前文时，由任务识别模型归纳的一句上下文摘要（辅助参考）
     #[serde(default)]
     pub context_summary: String,
     /// bound | fallback | unassigned
@@ -347,5 +397,40 @@ impl ReasoningEngine for BuiltinEngine {
 
     fn fetch_models(&self, base_url: &str, api_key: &str) -> Result<Vec<RemoteModelInfo>> {
         self.provider.fetch_models(base_url, api_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_json_object_strips_think_blocks_with_braces() {
+        let raw = "<think>用户提到 {\"fake\": 1} 应该是 bug 吧</think>\n```json\n{\"action\":\"create\",\"intent\":\"bug\",\"title\":\"导出报错\",\"needsContext\":true}\n```";
+        let parsed: TriageDecision = extract_json_object(raw).expect("should parse json after think");
+        assert_eq!(parsed.action, "create");
+        assert_eq!(parsed.intent, "bug");
+        assert_eq!(parsed.title, "导出报错");
+        assert!(parsed.needs_context);
+
+        // 大小写混合及带属性的 <THINK> 也应正确剥离
+        let raw_upper = "<THINK lang=\"zh\">推理 {x: y}</think>{\"action\":\"ignore\",\"intent\":\"chitchat\",\"title\":\"\"}";
+        let parsed2: TriageDecision = extract_json_object(raw_upper).expect("should parse after upper think");
+        assert_eq!(parsed2.action, "ignore");
+
+        // 不应误伤 <thinker> 等非 think 标签，且合法 JSON 字段值中含字面量 <think> 也不得被截断
+        let raw_non_think = "{\"action\":\"create\",\"intent\":\"general\",\"title\":\"<thinker>组件报错\"}";
+        let parsed3: TriageDecision = extract_json_object(raw_non_think).expect("should keep <thinker>");
+        assert_eq!(parsed3.title, "<thinker>组件报错");
+
+        let raw_literal_think = "{\"action\":\"create\",\"intent\":\"bug\",\"title\":\"修复 <think> 标签解析异常\"}";
+        let parsed4: TriageDecision = extract_json_object(raw_literal_think)
+            .expect("valid json with literal <think> in string value must not be truncated");
+        assert_eq!(parsed4.title, "修复 <think> 标签解析异常");
+
+        let fenced_literal_think = "```json\n{\"action\":\"create\",\"intent\":\"bug\",\"title\":\"修复 <think> 围栏解析\"}\n```";
+        let parsed5: TriageDecision = extract_json_object(fenced_literal_think)
+            .expect("fenced json with literal <think> in string value must still parse");
+        assert_eq!(parsed5.title, "修复 <think> 围栏解析");
     }
 }

@@ -1,7 +1,7 @@
 //! LLM 传输与协议适配层：`LlmProvider` Trait、OpenAI 兼容多厂商实现、内存 Mock 与录制回放实现。
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::AtomicBool,
@@ -39,6 +39,8 @@ pub struct ChatRequest<'a> {
     pub deadline: Option<Instant>,
     pub max_retries: u32,
     pub max_tokens: u32,
+    /// 为 true 且未携带 tools 时，自动附带 `response_format: { "type": "json_object" }`（不支持的端点自动降级并缓存）
+    pub json_mode: bool,
 }
 
 /// 底层单次大模型调用抽象：支持 OpenAI 兼容 HTTP、内存 Mock 与录制回放。
@@ -251,6 +253,52 @@ struct RawReply {
 static SHARED_ASYNC_RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
     OnceLock::new();
 static SHARED_ASYNC_HTTP: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+static NO_JSON_MODE_CACHE: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+static NO_KEEP_ALIVE_CACHE: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+static NO_VISION_CACHE: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+fn cap_cache_contains(cache: &OnceLock<Mutex<HashSet<(String, String)>>>, url: &str, model: &str) -> bool {
+    let lock = cache.get_or_init(|| Mutex::new(HashSet::new()));
+    lock.lock()
+        .map(|g| g.contains(&(url.to_string(), model.to_string())))
+        .unwrap_or(false)
+}
+
+fn cap_cache_insert(cache: &OnceLock<Mutex<HashSet<(String, String)>>>, url: &str, model: &str) {
+    let lock = cache.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut g) = lock.lock() {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert((url.to_string(), model.to_string()));
+    }
+}
+
+fn cap_cache_remove(cache: &OnceLock<Mutex<HashSet<(String, String)>>>, url: &str, model: &str) {
+    let lock = cache.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut g) = lock.lock() {
+        g.remove(&(url.to_string(), model.to_string()));
+    }
+}
+
+/// 当用户保存服务商配置或探测模型连接时清理对应 `(url, model)` 的降级缓存，便于服务端升级后恢复能力。
+pub(crate) fn clear_compat_caches_for(base_url: &str, model: &str) {
+    let normalized = crate::model::normalize_base_url(base_url);
+    let trimmed_model = model.trim();
+    if normalized.is_empty() || trimmed_model.is_empty() {
+        return;
+    }
+    let url = format!("{normalized}/chat/completions");
+    cap_cache_remove(&NO_JSON_MODE_CACHE, &url, trimmed_model);
+    cap_cache_remove(&NO_KEEP_ALIVE_CACHE, &url, trimmed_model);
+    cap_cache_remove(&NO_VISION_CACHE, &url, trimmed_model);
+}
+
+fn strip_field_from_body(body: &Value, key: &str) -> Option<Value> {
+    let mut stripped = body.clone();
+    let obj = stripped.as_object_mut()?;
+    obj.remove(key).map(|_| stripped)
+}
 
 fn shared_runtime() -> Result<&'static tokio::runtime::Runtime> {
     SHARED_ASYNC_RT
@@ -396,12 +444,40 @@ impl LlmProvider for OpenAiCompatProvider {
             if !req.tools.is_empty() {
                 obj.insert("tools".into(), json!(req.tools));
                 obj.insert("tool_choice".into(), json!("auto"));
+            } else if req.json_mode && !cap_cache_contains(&NO_JSON_MODE_CACHE, &url, &req.settings.model) {
+                obj.insert("response_format".into(), json!({ "type": "json_object" }));
+            }
+            if req.settings.preset_id == "ollama"
+                && crate::model::is_loopback_base_url(&req.settings.base_url)
+                && !cap_cache_contains(&NO_KEEP_ALIVE_CACHE, &url, &req.settings.model)
+            {
+                // 30 秒空闲后自动释放本机 Ollama 显存，避免后台轻量识别常驻吃满显存
+                obj.insert("keep_alive".into(), json!("30s"));
             }
             apply_thinking_params(obj, req.settings);
         }
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CompatDowngrade {
+            JsonMode,
+            KeepAlive,
+            Thinking,
+            Images,
+        }
         let mut dropped_images = false;
+        let mut should_cache_no_vision = false;
+        if cap_cache_contains(&NO_VISION_CACHE, &url, &req.settings.model) {
+            if let Some(text_only) = strip_images_from_body(&body) {
+                body = text_only;
+                dropped_images = true;
+            }
+        }
         let mut dropped_thinking = false;
+        let mut dropped_json_mode = false;
+        let mut json_mode_confirmed_by_err = false;
+        let mut dropped_keep_alive = false;
+        let mut keep_alive_confirmed_by_err = false;
+        let mut last_downgrade: Option<CompatDowngrade> = None;
         let mut network_attempt: u32 = 0;
         let mut compat_downgrades: u32 = 0;
         loop {
@@ -431,6 +507,23 @@ impl LlmProvider for OpenAiCompatProvider {
                             .and_then(Value::as_str)
                             .map(|s| s.to_string());
                         let usage = value.get("usage").and_then(TokenUsage::from_api_value);
+                        // 仅在降级重试真正返回 2xx 且该项由错误词明确指认或就是最终生效的那步降级时写入缓存，
+                        // 避免多步盲降级把未起作用的参数误写入进程级缓存
+                        if dropped_json_mode
+                            && (json_mode_confirmed_by_err
+                                || last_downgrade == Some(CompatDowngrade::JsonMode))
+                        {
+                            cap_cache_insert(&NO_JSON_MODE_CACHE, &url, &req.settings.model);
+                        }
+                        if dropped_keep_alive
+                            && (keep_alive_confirmed_by_err
+                                || last_downgrade == Some(CompatDowngrade::KeepAlive))
+                        {
+                            cap_cache_insert(&NO_KEEP_ALIVE_CACHE, &url, &req.settings.model);
+                        }
+                        if dropped_images && should_cache_no_vision {
+                            cap_cache_insert(&NO_VISION_CACHE, &url, &req.settings.model);
+                        }
                         return Ok(ChatReply {
                             message,
                             finish_reason,
@@ -443,33 +536,109 @@ impl LlmProvider for OpenAiCompatProvider {
                         || err_lower.contains("multimodal")
                         || err_lower.contains("vision")
                         || matches!(code, 413 | 415);
+                    let looks_single_image_bad = err_lower.contains("format")
+                        || err_lower.contains("mime")
+                        || err_lower.contains("size")
+                        || err_lower.contains("too large")
+                        || err_lower.contains("dimension")
+                        || err_lower.contains("resolution")
+                        || err_lower.contains("pixel")
+                        || err_lower.contains("decode")
+                        || err_lower.contains("corrupt");
+                    let looks_vision_unsupported = !looks_single_image_bad
+                        && (err_lower.contains("image")
+                            || err_lower.contains("vision")
+                            || err_lower.contains("multimodal")
+                            || err_lower.contains("image_url"))
+                        && (err_lower.contains("not support")
+                            || err_lower.contains("unsupported")
+                            || err_lower.contains("does not support")
+                            || err_lower.contains("not a multimodal")
+                            || err_lower.contains("expected a string")
+                            || err_lower.contains("invalid type: sequence"));
+                    let looks_json_mode = err_lower.contains("response_format")
+                        || err_lower.contains("json_object")
+                        || err_lower.contains("structured");
+                    let looks_keep_alive = err_lower.contains("keep_alive");
 
-                    if compat_downgrades < 2
+                    if compat_downgrades < 4
+                        && !dropped_json_mode
+                        && matches!(code, 400 | 422)
+                        && looks_json_mode
+                    {
+                        if let Some(no_json) = strip_field_from_body(&body, "response_format") {
+                            dropped_json_mode = true;
+                            json_mode_confirmed_by_err = true;
+                            last_downgrade = Some(CompatDowngrade::JsonMode);
+                            compat_downgrades += 1;
+                            body = no_json;
+                            continue;
+                        }
+                    }
+                    if compat_downgrades < 4
+                        && !dropped_keep_alive
+                        && matches!(code, 400 | 422)
+                        && looks_keep_alive
+                    {
+                        if let Some(no_ka) = strip_field_from_body(&body, "keep_alive") {
+                            dropped_keep_alive = true;
+                            keep_alive_confirmed_by_err = true;
+                            last_downgrade = Some(CompatDowngrade::KeepAlive);
+                            compat_downgrades += 1;
+                            body = no_ka;
+                            continue;
+                        }
+                    }
+                    if compat_downgrades < 4
                         && !dropped_thinking
                         && matches!(code, 400 | 422)
                         && !looks_image_only
                     {
                         if let Some(no_thinking) = strip_thinking_from_body(&body) {
                             dropped_thinking = true;
+                            last_downgrade = Some(CompatDowngrade::Thinking);
                             compat_downgrades += 1;
                             body = no_thinking;
                             continue;
                         }
                     }
-                    if compat_downgrades < 2
+                    if compat_downgrades < 4
                         && !dropped_images
                         && matches!(code, 400 | 413 | 415 | 422)
                     {
                         if let Some(text_only) = strip_images_from_body(&body) {
+                            if looks_vision_unsupported {
+                                should_cache_no_vision = true;
+                            }
                             dropped_images = true;
+                            last_downgrade = Some(CompatDowngrade::Images);
                             compat_downgrades += 1;
                             body = text_only;
                             continue;
                         }
                     }
-                    if compat_downgrades < 2 && !dropped_thinking && matches!(code, 400 | 422) {
+                    if compat_downgrades < 4 && !dropped_json_mode && matches!(code, 400 | 422) {
+                        if let Some(no_json) = strip_field_from_body(&body, "response_format") {
+                            dropped_json_mode = true;
+                            last_downgrade = Some(CompatDowngrade::JsonMode);
+                            compat_downgrades += 1;
+                            body = no_json;
+                            continue;
+                        }
+                    }
+                    if compat_downgrades < 4 && !dropped_keep_alive && matches!(code, 400 | 422) {
+                        if let Some(no_ka) = strip_field_from_body(&body, "keep_alive") {
+                            dropped_keep_alive = true;
+                            last_downgrade = Some(CompatDowngrade::KeepAlive);
+                            compat_downgrades += 1;
+                            body = no_ka;
+                            continue;
+                        }
+                    }
+                    if compat_downgrades < 4 && !dropped_thinking && matches!(code, 400 | 422) {
                         if let Some(no_thinking) = strip_thinking_from_body(&body) {
                             dropped_thinking = true;
+                            last_downgrade = Some(CompatDowngrade::Thinking);
                             compat_downgrades += 1;
                             body = no_thinking;
                             continue;
@@ -1035,6 +1204,7 @@ mod tests {
             deadline: None,
             max_retries: 0,
             max_tokens: 256,
+            json_mode: false,
         };
         let err = provider.chat(&req, Some(&cancel)).unwrap_err();
         assert!(err.is_cancelled());
@@ -1078,6 +1248,7 @@ mod tests {
             deadline: None,
             max_retries: 0,
             max_tokens: 256,
+            json_mode: false,
         };
         let err = provider.chat(&req, Some(&cancel)).unwrap_err();
         assert!(err.is_cancelled());
@@ -1190,6 +1361,7 @@ mod tests {
             deadline: None,
             max_retries: 0,
             max_tokens: 256,
+            json_mode: false,
         };
         let reply = provider.chat(&req, None).unwrap();
         assert_eq!(
@@ -1230,6 +1402,7 @@ mod tests {
             deadline: None,
             max_retries: 0,
             max_tokens: 64,
+            json_mode: false,
         };
         assert_eq!(
             recorder.chat(&req, None).unwrap().message["content"],
@@ -1250,5 +1423,220 @@ mod tests {
             "second"
         );
         assert!(replayer.chat(&req, None).is_err());
+    }
+
+    #[test]
+    fn chat_400_downgrades_json_mode_and_caches_unsupported_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total_reqs = Arc::new(AtomicUsize::new(0));
+        let json_mode_reqs = Arc::new(AtomicUsize::new(0));
+        let total_srv = total_reqs.clone();
+        let jm_srv = json_mode_reqs.clone();
+
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().take(3) {
+                let Ok(mut stream) = incoming else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && req.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
+                let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                total_srv.fetch_add(1, Ordering::SeqCst);
+                let has_json_mode = parsed.get("response_format").is_some();
+                if has_json_mode {
+                    jm_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let (status, resp_body) = if has_json_mode {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"response_format json_object is not supported"}}"#
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"action\":\"ignore\"}"}}]}"#
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let settings = ModelSettings {
+            preset_id: "compatible".into(),
+            base_url: format!("http://{addr}/v1"),
+            model: "local-no-json-mode".into(),
+            thinking: "default".into(),
+            max_rounds: 6,
+            timeout_secs: 15,
+        };
+        let provider = OpenAiCompatProvider;
+        let messages = vec![json!({ "role": "user", "content": "test" })];
+        let req = ChatRequest {
+            settings: &settings,
+            api_key: "",
+            messages: &messages,
+            tools: &[],
+            deadline: None,
+            max_retries: 0,
+            max_tokens: 128,
+            json_mode: true,
+        };
+        // 首次调用：先带 response_format 被 400 拒绝，自动降级重试成功（共 2 次请求）
+        let reply1 = provider.chat(&req, None).unwrap();
+        assert_eq!(
+            reply1.message.get("content").and_then(|v| v.as_str()),
+            Some("{\"action\":\"ignore\"}")
+        );
+        assert_eq!(total_reqs.load(Ordering::SeqCst), 2);
+        assert_eq!(json_mode_reqs.load(Ordering::SeqCst), 1);
+
+        // 第二次调用：命中能力降级缓存，直接省略 response_format，一次成功
+        let reply2 = provider.chat(&req, None).unwrap();
+        assert_eq!(
+            reply2.message.get("content").and_then(|v| v.as_str()),
+            Some("{\"action\":\"ignore\"}")
+        );
+        assert_eq!(total_reqs.load(Ordering::SeqCst), 3);
+        assert_eq!(json_mode_reqs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unrelated_400_does_not_poison_json_mode_cache() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let json_mode_reqs = Arc::new(AtomicUsize::new(0));
+        let req_seq = Arc::new(AtomicUsize::new(0));
+        let jm_srv = json_mode_reqs.clone();
+        let seq_srv = req_seq.clone();
+
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().take(3) {
+                let Ok(mut stream) = incoming else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && req.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
+                let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                let idx = seq_srv.fetch_add(1, Ordering::SeqCst);
+                if parsed.get("response_format").is_some() {
+                    jm_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                // 前 2 次模拟无关错误（如 context_length_exceeded，降级重试仍失败），第 3 次（新请求）返回 200
+                let (status, resp_body) = if idx < 2 {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"context_length_exceeded"}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"action\":\"ignore\"}"}}]}"#
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let settings = ModelSettings {
+            preset_id: "compatible".into(),
+            base_url: format!("http://{addr}/v1"),
+            model: "transient-400-model".into(),
+            thinking: "default".into(),
+            max_rounds: 6,
+            timeout_secs: 15,
+        };
+        let provider = OpenAiCompatProvider;
+        let messages = vec![json!({ "role": "user", "content": "test" })];
+        let req = ChatRequest {
+            settings: &settings,
+            api_key: "",
+            messages: &messages,
+            tools: &[],
+            deadline: None,
+            max_retries: 0,
+            max_tokens: 128,
+            json_mode: true,
+        };
+        // 首次调用因无关 400 失败，绝不得污染 NO_JSON_MODE_CACHE
+        assert!(provider.chat(&req, None).is_err());
+        // 第二次调用必须仍携带 response_format
+        assert!(provider.chat(&req, None).is_ok());
+        assert_eq!(
+            json_mode_reqs.load(Ordering::SeqCst),
+            2,
+            "无关 400 失败不得污染 NO_JSON_MODE_CACHE，下次正常请求必须仍带 response_format"
+        );
     }
 }

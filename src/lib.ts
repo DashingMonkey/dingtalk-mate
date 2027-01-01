@@ -193,6 +193,7 @@ export const INTENT_META: Record<TaskIntent, { label: string; short: string; cls
 };
 
 export const STATUS_META: Record<TodoStatus, { label: string; tone: string }> = {
+  captured: { label: '待处理', tone: 'neutral' },
   pending: { label: '待分析', tone: 'neutral' },
   detecting: { label: '分析中', tone: 'accent' },
   reviewing: { label: '待回复', tone: 'warn' },
@@ -294,6 +295,7 @@ export function triggerLabel(trigger: Trigger): string {
 
 export function isActiveStatus(status: TodoStatus): boolean {
   return (
+    status === 'captured' ||
     status === 'pending' ||
     status === 'detecting' ||
     status === 'reviewing' ||

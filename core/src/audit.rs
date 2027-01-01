@@ -15,8 +15,8 @@ use regex::Regex;
 use crate::{
     chat::ChatMessage,
     model::{
-        AuditExportResult, DetectionRunEntry, ModelSettings, Project, Settings, Todo, TokenUsage,
-        TriageLogEntry,
+        AuditExportResult, DetectionRunEntry, ModelConfig, ModelSettings, Project, Settings, Todo,
+        TokenUsage, TriageLogEntry,
     },
 };
 
@@ -65,6 +65,7 @@ pub struct RenderAuditOptions<'a> {
     pub participant_alias_groups: &'a [Vec<String>],
     pub settings: &'a Settings,
     pub model_settings: &'a ModelSettings,
+    pub model_config: Option<&'a ModelConfig>,
     pub all_projects: &'a [Project],
 }
 
@@ -754,6 +755,17 @@ fn render_audit_markdown_with_limit(
                     redactor.register_person(&tm.sender_name);
                 }
             }
+            // 注册触发前一手原始上下文 `[HH:MM:SS] 发言人：内容` 中的第三方人名，防止快照不可用或群昵称变更时脱敏漏网
+            for line in t.recent_context.lines() {
+                if let Some(after_ts) = line.strip_prefix('[').and_then(|s| s.split_once("] ")).map(|(_, rest)| rest) {
+                    if let Some((speaker, _)) = after_ts.split_once('：') {
+                        let speaker = speaker.trim();
+                        if !speaker.is_empty() && speaker != "我" && speaker != "对方" {
+                            redactor.register_person(speaker);
+                        }
+                    }
+                }
+            }
         }
         for runs in b.detection_runs.values() {
             for r in runs {
@@ -876,12 +888,35 @@ fn render_audit_markdown_with_limit(
         "已开启（人名、群名、本地路径与敏感凭据已匿名化；保留项目名）"
     };
     let _ = writeln!(md, "- 脱敏模式：{redact_desc}");
+    let engine_desc = if let Some(cfg) = opts.model_config.filter(|c| c.allocation.advanced_split) {
+        let fmt_slot = |slot: Option<&crate::model::ModelSlotRef>| -> String {
+            match slot.and_then(|s| cfg.resolve_slot(s)) {
+                Some((prov, ms)) => format!(
+                    "`{}` / `{}`",
+                    prov.preset_id,
+                    single_line(&redactor.text(&ms.model))
+                ),
+                None => "未配置".to_string(),
+            }
+        };
+        let triage_desc = fmt_slot(cfg.effective_triage_slot());
+        let analyze_desc = if cfg.is_analyze_enabled() {
+            fmt_slot(cfg.effective_analyze_slot())
+        } else {
+            "暂不启用（仅生成任务）".to_string()
+        };
+        format!("双阶段拆分（任务识别：{triage_desc}；任务分析：{analyze_desc}）")
+    } else {
+        format!(
+            "`{}` / `{}`（thinking: `{}`）",
+            opts.model_settings.preset_id,
+            single_line(&redactor.text(&opts.model_settings.model)),
+            opts.model_settings.thinking,
+        )
+    };
     let _ = writeln!(
         md,
-        "- 当前引擎配置：`{}` / `{}`（thinking: `{}`）| 全量项目兜底：{} | 自动归并：{} | 过滤寒暄：{} | 包含机器人：{} | 精简模式：{}",
-        opts.model_settings.preset_id,
-        single_line(&redactor.text(&opts.model_settings.model)),
-        opts.model_settings.thinking,
+        "- 当前引擎配置：{engine_desc} | 全量项目兜底：{} | 自动归并：{} | 过滤寒暄：{} | 包含机器人：{} | 精简模式：{}",
         yn(opts.settings.fallback_all_projects),
         yn(opts.settings.auto_merge_followups),
         yn(opts.settings.filter_chitchat),
@@ -1620,6 +1655,13 @@ fn render_todo_block(
             single_line(&redactor.text(todo.context_summary.trim()))
         );
     }
+    if !todo.recent_context.trim().is_empty() {
+        let _ = writeln!(
+            md,
+            "  > - 触发前原始上下文：{}",
+            single_line(&redactor.text(todo.recent_context.trim()))
+        );
+    }
     if let Some(copied) = todo.copied_at {
         let _ = writeln!(md, "  > - 复制回复时间：{}", format_datetime(copied));
     }
@@ -2079,6 +2121,7 @@ mod tests {
             completed_at: Some(1_700_000_050_000),
             custom_prompt: String::new(),
             context_summary: String::new(),
+            recent_context: String::new(),
         };
         let triage = TriageLogEntry {
             id: "tl1".into(),
@@ -2218,6 +2261,7 @@ mod tests {
                 participant_alias_groups: &[],
                 settings: &settings,
                 model_settings: &model_settings,
+                model_config: None,
                 all_projects: &projects,
             },
         );
@@ -2278,6 +2322,7 @@ mod tests {
             completed_at: None,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            recent_context: String::new(),
         };
         let triage = TriageLogEntry {
             id: "tl-ign".into(),
@@ -2386,6 +2431,7 @@ mod tests {
                 participant_alias_groups: &[],
                 settings: &settings,
                 model_settings: &model_settings,
+                model_config: None,
                 all_projects: &[],
             },
         );
@@ -2544,6 +2590,7 @@ mod tests {
                 participant_alias_groups: &[],
                 settings: &settings,
                 model_settings: &model_settings,
+                model_config: None,
                 all_projects: &[],
             },
         );
@@ -2746,6 +2793,7 @@ mod tests {
             participant_alias_groups: &[],
             settings: &settings,
             model_settings: &model_settings,
+            model_config: None,
             all_projects: &[],
         };
         let res = render_audit_markdown_with_limit(&[bundle], &opts, 2048);

@@ -1,6 +1,6 @@
 import { ChevronDown, Copy, Minus, RefreshCw, Settings2, Square, X } from 'lucide-react';
 import { isTauriRuntime, rpc, type DesktopPlatform } from '../bridge';
-import { isModelReady, presetById } from '../lib';
+import { presetById } from '../lib';
 import { useApp } from '../state';
 import { BrandLogo } from './BrandLogo';
 
@@ -14,11 +14,10 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const loadError = useApp((s) => s.loadError);
   const source = useApp((s) => s.source);
   const model = useApp((s) => s.model);
-  const projects = useApp((s) => s.projects);
+  const modelConfig = useApp((s) => s.modelConfig);
   const settings = useApp((s) => s.settings);
   const refreshing = useApp((s) => s.refreshingSource);
   const refreshSource = useApp((s) => s.refreshSource);
-  const setPage = useApp((s) => s.setPage);
   const openSettings = useApp((s) => s.openSettings);
   const toast = useApp((s) => s.toast);
 
@@ -27,9 +26,9 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const isMac = platform === 'darwin';
   const showBrand = !isMac;
   const showWinControls = inTauri && !isMac;
-  const engineReady = isModelReady(model);
+  const triageReady = modelConfig.triageReady;
+  const engineReady = triageReady && (!modelConfig.analyzeEnabled || modelConfig.analyzeReady);
   const sourceReady = source.configured || source.ok;
-  const hasProjects = projects.length > 0;
 
   const pillAction = !loaded
     ? {
@@ -45,50 +44,67 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
           title: '前往设置指定或检查本机钉钉数据目录',
           onClick: () => openSettings('source'),
         }
-      : !hasProjects
+      : !triageReady
         ? {
             tone: 'warn' as const,
-            label: '待配置：添加本地项目',
-            title: '前往项目资产库添加至少一个本地目录',
-            onClick: () => setPage('projects'),
+            label: '待配置：配置 AI 模型',
+            title: '前往设置配置任务识别模型与 API Key',
+            onClick: () => openSettings('providers'),
           }
-        : !engineReady
+        : source.paused
           ? {
               tone: 'warn' as const,
-              label: '待配置：配置 AI 模型',
-              title: '前往设置配置模型与 API Key',
-              onClick: () => openSettings('providers'),
+              label: '监听已暂停',
+              title: source.pauseReason || '监听已暂停',
+              onClick: () => openSettings('source'),
             }
-          : source.paused
+          : source.ok
             ? {
-                tone: 'warn' as const,
-                label: '监听已暂停',
-                title: source.pauseReason || '监听已暂停',
+                tone: 'ok' as const,
+                label: `SQLite 只读监听中 · ${source.conversationCount} 会话`,
+                title: '查看钉钉本地 SQLite 只读监听状态',
                 onClick: () => openSettings('source'),
               }
-            : source.ok
+            : source.error
               ? {
-                  tone: 'ok' as const,
-                  label: `SQLite 只读监听中 · ${source.conversationCount} 会话`,
-                  title: '查看钉钉本地 SQLite 只读监听状态',
+                  tone: 'warn' as const,
+                  label: '钉钉库未就绪',
+                  title: source.error,
                   onClick: () => openSettings('source'),
                 }
-              : source.error
-                ? {
-                    tone: 'warn' as const,
-                    label: '钉钉库未就绪',
-                    title: source.error,
-                    onClick: () => openSettings('source'),
-                  }
-                : {
-                    tone: 'accent' as const,
-                    label: '正在连接钉钉…',
-                    title: '正在完成首次钉钉本地只读同步',
-                    onClick: () => openSettings('source'),
-                  };
+              : {
+                  tone: 'accent' as const,
+                  label: '正在连接钉钉…',
+                  title: '正在完成首次钉钉本地只读同步',
+                  onClick: () => openSettings('source'),
+                };
 
-  const engineLabel = `${preset.name} · ${model.model || '未选择模型'}`;
-  const engineTitle = `${preset.name} · ${model.model || '未选择模型'}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;
+  const formatSlot = (slot: { providerId: string; model: string } | null | undefined) => {
+    if (!slot) return null;
+    const prov = modelConfig.providers.find((p) => p.id === slot.providerId);
+    return prov ? `${prov.name} / ${slot.model}` : slot.model;
+  };
+  const triageLabel = formatSlot(
+    modelConfig.allocation.advancedSplit ? modelConfig.allocation.triage : modelConfig.allocation.unified,
+  );
+  const analyzeLabel = modelConfig.allocation.advancedSplit
+    ? modelConfig.analyzeEnabled
+      ? formatSlot(modelConfig.allocation.analyze)
+      : '暂不启用'
+    : triageLabel;
+  const engineLabel = modelConfig.allocation.advancedSplit
+    ? modelConfig.analyzeEnabled
+      ? '识别 + 分析双模型'
+      : `仅任务识别 · ${triageLabel || '未选择'}`
+    : `${triageLabel || `${preset.name} · ${model.model || '未选择模型'}`}`;
+  const splitStatusHint = !modelConfig.triageReady
+    ? '任务识别模型未就绪'
+    : modelConfig.analyzeEnabled && !modelConfig.analyzeReady
+      ? '任务分析模型未就绪（请检查 API Key 或地址）'
+      : '';
+  const engineTitle = modelConfig.allocation.advancedSplit
+    ? `任务识别：${triageLabel || '未配置'} | 任务分析：${analyzeLabel || '未配置'}${splitStatusHint ? ` · ${splitStatusHint}` : ''} · 点击配置模型`
+    : `${triageLabel || `${preset.name} · ${model.model || '未选择模型'}`}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;
 
   const handleClose = async () => {
     try {

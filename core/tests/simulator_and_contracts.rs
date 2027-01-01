@@ -2687,3 +2687,1240 @@ fn review_regressions_multi_project_detecting_cancel_corrupted_model_and_symlink
         );
     }
 }
+
+#[test]
+fn multi_provider_pool_dual_model_split_and_analyze_disabled_captured_mode() {
+    use std::sync::atomic::AtomicBool;
+    use dingtalk_mate_core::{
+        LlmProvider,
+        inference::provider::ChatRequest,
+        model::{ModelAllocationInput, ModelProviderSaveInput, ModelSlotRef},
+    };
+
+    #[derive(Clone)]
+    struct RecordedCall {
+        model: String,
+        base_url: String,
+        api_key: String,
+        json_mode: bool,
+        tool_names: Vec<String>,
+        user_prompt: String,
+    }
+
+    struct InspectingProvider {
+        calls: Mutex<Vec<RecordedCall>>,
+        replies: Mutex<std::collections::VecDeque<dingtalk_mate_core::Result<ChatReply>>>,
+    }
+    impl InspectingProvider {
+        fn new(replies: Vec<dingtalk_mate_core::Result<ChatReply>>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.into()),
+            }
+        }
+        fn push_reply(&self, reply: dingtalk_mate_core::Result<ChatReply>) {
+            self.replies.lock().unwrap().push_back(reply);
+        }
+        fn calls(&self) -> Vec<RecordedCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+    impl LlmProvider for InspectingProvider {
+        fn requires_endpoint_config(&self) -> bool {
+            true
+        }
+        fn chat(
+            &self,
+            req: &ChatRequest<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> dingtalk_mate_core::Result<ChatReply> {
+            let tool_names = req
+                .tools
+                .iter()
+                .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .collect();
+            let user_prompt = req
+                .messages
+                .iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .filter_map(|m| m.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n---\n");
+            self.calls.lock().unwrap().push(RecordedCall {
+                model: req.settings.model.clone(),
+                base_url: req.settings.base_url.clone(),
+                api_key: req.api_key.to_string(),
+                json_mode: req.json_mode,
+                tool_names,
+                user_prompt,
+            });
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(dingtalk_mate_core::CoreError::msg("mock queue empty")))
+        }
+        fn probe(
+            &self,
+            _settings: &dingtalk_mate_core::model::ModelSettings,
+            _api_key: &str,
+        ) -> dingtalk_mate_core::ModelProbe {
+            dingtalk_mate_core::ModelProbe {
+                ok: true,
+                latency_ms: Some(1),
+                message: "ok".into(),
+            }
+        }
+        fn fetch_models(
+            &self,
+            _base_url: &str,
+            _api_key: &str,
+        ) -> dingtalk_mate_core::Result<Vec<dingtalk_mate_core::RemoteModelInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = 1_736_400_000_000i64;
+    let fake = Arc::new(FakeSource::new(
+        "sim:dual",
+        "simulator",
+        "钉钉",
+        SelfIdentity {
+            id: "me".into(),
+            names: vec!["我".into()],
+        },
+    ));
+    fake.add_conversation(ChatConversation {
+        source: "sim:dual".into(),
+        conv_id: "d_alice".into(),
+        kind: ConvKind::Direct,
+        title: "产品-林娜".into(),
+        nick_name: String::new(),
+        peer_id: "u_alice".into(),
+        member_count: 2,
+        last_active: t0,
+        is_bot: false,
+    });
+    // 明显营销福利广告会话（未绑定项目时必须零成本跳过，不调用 AI）
+    fake.add_conversation(ChatConversation {
+        source: "sim:dual".into(),
+        conv_id: "d_promo_001".into(),
+        kind: ConvKind::Direct,
+        title: "官方内部福利群".into(),
+        nick_name: String::new(),
+        peer_id: "u_promo_001".into(),
+        member_count: 2,
+        last_active: t0,
+        is_bot: false,
+    });
+
+    let provider = Arc::new(InspectingProvider::new(vec![]));
+    let engine: Arc<dyn dingtalk_mate_core::ReasoningEngine> =
+        Arc::new(BuiltinEngine::new(provider.clone()));
+    let clock = Arc::new(VirtualClock::new(t0));
+    let svc = Service::with_deps(
+        dir.path().join("data").as_path(),
+        "0.4.0",
+        clock.clone(),
+        engine,
+        Arc::new(SourceHub::new(vec![fake.clone()])),
+    )
+    .unwrap();
+
+    // 0) 初始状态：未配任何就绪模型，轮询必须暂停；且不要求添加本地项目
+    let _ = svc.poll_source(true).unwrap();
+    let init_st = svc.source_status();
+    assert!(init_st.paused);
+    assert!(
+        init_st
+            .pause_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("任务识别")
+    );
+
+    // 1) 新增本机 Ollama 服务商：因为原默认 DeepSeek 无 Key 未就绪，应自动切换 unified 到 Ollama
+    let cfg_ollama = svc
+        .save_model_provider(ModelProviderSaveInput {
+            id: None,
+            name: Some("Ollama 本地".into()),
+            preset_id: Some("ollama".into()),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            models: vec!["qwen3:8b".into()],
+            thinking: Some("disabled".into()),
+            timeout_secs: Some(90),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(cfg_ollama.triage_ready);
+    assert!(cfg_ollama.analyze_ready);
+    let ollama_id = cfg_ollama
+        .providers
+        .iter()
+        .find(|p| p.preset_id == "ollama")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        cfg_ollama.allocation.unified,
+        Some(ModelSlotRef {
+            provider_id: ollama_id.clone(),
+            model: "qwen3:8b".into(),
+        })
+    );
+
+    // 2) 新增云端服务商（独立 Key 隔离）并开启高级拆分：任务识别=Ollama，任务分析=暂不启用
+    let cfg_cloud = svc
+        .save_model_provider(ModelProviderSaveInput {
+            id: None,
+            name: Some("云端强模型".into()),
+            preset_id: Some("deepseek".into()),
+            base_url: "https://api.deepseek.com".into(),
+            models: vec!["deepseek-chat".into(), "deepseek-reasoner".into()],
+            thinking: Some("default".into()),
+            timeout_secs: Some(120),
+            api_key: Some("sk-cloud-isolated-secret".into()),
+            clear_key: false,
+        })
+        .unwrap();
+    let cloud_id = cfg_cloud
+        .providers
+        .iter()
+        .find(|p| p.name == "云端强模型")
+        .unwrap()
+        .id
+        .clone();
+    assert!(
+        cfg_cloud
+            .providers
+            .iter()
+            .find(|p| p.id == cloud_id)
+            .unwrap()
+            .has_key
+    );
+    assert!(
+        !cfg_cloud
+            .providers
+            .iter()
+            .find(|p| p.id == ollama_id)
+            .unwrap()
+            .has_key
+    );
+
+    // 切换为「高级设置」且「任务分析 = 暂不启用（None）」
+    let cfg_capture_only = svc
+        .save_model_allocation(ModelAllocationInput {
+            advanced_split: true,
+            unified: cfg_cloud.allocation.unified.clone(),
+            triage: Some(ModelSlotRef {
+                provider_id: ollama_id.clone(),
+                model: "qwen3:8b".into(),
+            }),
+            analyze: Some(None),
+        })
+        .unwrap();
+    assert!(cfg_capture_only.triage_ready);
+    assert!(!cfg_capture_only.analyze_enabled);
+    assert!(!cfg_capture_only.analyze_ready);
+
+    // 推送一条广告福利消息 + 一条真实提问（注意：当前有 0 个项目！）
+    fake.push_message(mk_msg(
+        "sim:dual",
+        "d_promo_001",
+        "m_ad_1",
+        "u_promo_001",
+        "福利官小美",
+        t0 + 1_000,
+        "限时特惠，领券下单享好礼",
+    ));
+    fake.push_message(mk_msg(
+        "sim:dual",
+        "d_alice",
+        "m_cap_1",
+        "u_alice",
+        "产品-林娜",
+        t0 + 2_000,
+        "明天下午三点记得同步一下首页改版排期",
+    ));
+    clock.advance_secs(15);
+
+    // 仅预期 1 次 LLM 调用（营销福利会话已被规则零成本过滤），Stage 1 使用 Ollama + json_mode
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "<think>这是明确的日程/任务提醒</think>{\"action\":\"create\",\"intent\":\"general\",\"title\":\"明天同步首页改版排期\",\"needsContext\":false,\"routingReason\":\"需要跟进同步排期\"}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    let changed = svc.poll_source(true).unwrap();
+    assert!(
+        !svc.source_status().paused,
+        "零项目场景下只要任务识别模型就绪即可开始监听"
+    );
+    assert!(changed);
+
+    let todos = svc.list_todos().unwrap();
+    assert_eq!(todos.len(), 1);
+    let captured = &todos[0];
+    assert_eq!(
+        captured.status, "captured",
+        "任务分析暂不启用时，新任务必须进入 captured（待处理）状态"
+    );
+    assert!(captured.project_ids.is_empty());
+    // 确认 Stage 2 Worker 不会自动分析 captured 任务，且手动 recheck 返回清晰错误
+    assert!(!svc.run_one_detection().unwrap());
+    let recheck_err = svc.recheck_todo(&captured.id).unwrap_err().to_string();
+    assert!(recheck_err.contains("任务分析"));
+
+    // 3) 现在开启「任务分析 = 云端强模型 / deepseek-chat」，实现真正的双模型拆分
+    let cfg_split = svc
+        .save_model_allocation(ModelAllocationInput {
+            advanced_split: true,
+            unified: cfg_capture_only.allocation.unified.clone(),
+            triage: Some(ModelSlotRef {
+                provider_id: ollama_id.clone(),
+                model: "qwen3:8b".into(),
+            }),
+            analyze: Some(Some(ModelSlotRef {
+                provider_id: cloud_id.clone(),
+                model: "deepseek-chat".into(),
+            })),
+        })
+        .unwrap();
+    assert!(cfg_split.triage_ready);
+    assert!(cfg_split.analyze_enabled);
+    assert!(cfg_split.analyze_ready);
+
+    // 推送一条前文铺垫 + 一条短指代提问，验证：
+    // - Stage 1 用 Ollama (qwen3:8b, json_mode=true, api_key="")
+    // - 一手 30 分钟原始上下文写入 todo.recent_context 并直传 Stage 2
+    // - Stage 2 用云端模型 (deepseek-chat, json_mode=false, api_key="sk-cloud-isolated-secret", tools=[])
+    let t_ctx = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:dual",
+        "d_alice",
+        "m_ctx_prev",
+        "u_alice",
+        "产品-林娜",
+        t_ctx + 1_000,
+        "刚才评审说的 t_settlement_batch 对账表，客户要求保留 90 天流水",
+    ));
+    // 先把 m_ctx_prev 当作背景忽略掉
+    clock.advance_secs(15);
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"ignore\",\"intent\":\"chitchat\",\"title\":\"\",\"needsContext\":false}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    let _ = svc.poll_source(true).unwrap();
+
+    let t_q = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:dual",
+        "d_alice",
+        "m_q_ref",
+        "u_alice",
+        "产品-林娜",
+        t_q + 2_000,
+        "这个字段和保留策略怎么回复客户比较稳妥？",
+    ));
+    clock.advance_secs(15);
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"create\",\"intent\":\"general\",\"title\":\"确认对账表保留策略回复\",\"needsContext\":true,\"contextSummary\":\"涉及对账表保留周期\",\"routingReason\":\"需要拟定回复\"}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.poll_source(true).unwrap());
+
+    let todo_ref = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_q_ref")
+        .expect("should create pending todo");
+    assert_eq!(todo_ref.status, "pending");
+    assert!(
+        todo_ref.recent_context.contains("t_settlement_batch"),
+        "一手 30 分钟原始上下文必须完整保留表名，避免小模型摘要丢信息：{:?}",
+        todo_ref.recent_context
+    );
+
+    // Stage 2 分析：0 项目场景下 tools 必须为空，模型直接基于上下文完成分析
+    provider.push_reply(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "## 结论\n建议先确认 `t_settlement_batch` 历史分区与存储成本后再承诺 90 天保留。\n\n## 建议回复\n收到，关于 t_settlement_batch 对账表 90 天流水保留周期，我先核对下存储策略后给您确认。"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.run_one_detection().unwrap());
+    let analyzed = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == todo_ref.id)
+        .unwrap();
+    assert_eq!(analyzed.status, "reviewing");
+    assert!(
+        analyzed
+            .reply_draft
+            .as_deref()
+            .unwrap_or("")
+            .contains("t_settlement_batch")
+    );
+
+    let calls = provider.calls();
+    let stage1_call = &calls[calls.len() - 2];
+    let stage2_call = &calls[calls.len() - 1];
+    assert_eq!(stage1_call.model, "qwen3:8b");
+    assert_eq!(stage1_call.base_url, "http://127.0.0.1:11434/v1");
+    assert!(stage1_call.json_mode);
+    assert!(stage1_call.api_key.is_empty());
+    assert!(stage1_call.tool_names.is_empty());
+
+    assert_eq!(stage2_call.model, "deepseek-chat");
+    assert_eq!(stage2_call.base_url, "https://api.deepseek.com");
+    assert!(!stage2_call.json_mode);
+    assert_eq!(stage2_call.api_key, "sk-cloud-isolated-secret");
+    assert!(
+        stage2_call.tool_names.is_empty(),
+        "零项目场景下 Stage 2 严禁暴露本地文件工具：{:?}",
+        stage2_call.tool_names
+    );
+    assert!(
+        stage2_call.user_prompt.contains("t_settlement_batch"),
+        "Stage 2 user prompt 必须收到一手原始上下文"
+    );
+
+    // 4) 跨源修改云端服务商 URL 未提供新 Key 时必须 Fail-Closed 清空旧 Key；删除被分析槽引用的服务商时 analyze 回落为 None
+    let cfg_origin_changed = svc
+        .save_model_provider(ModelProviderSaveInput {
+            id: Some(cloud_id.clone()),
+            name: Some("云端强模型".into()),
+            preset_id: Some("compatible".into()),
+            base_url: "https://other-gateway.example.com/v1".into(),
+            models: vec!["deepseek-chat".into()],
+            thinking: Some("default".into()),
+            timeout_secs: Some(120),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(
+        !cfg_origin_changed
+            .providers
+            .iter()
+            .find(|p| p.id == cloud_id)
+            .unwrap()
+            .has_key
+    );
+
+    let cfg_after_del = svc.delete_model_provider(&cloud_id).unwrap();
+    assert!(
+        cfg_after_del.allocation.analyze.is_none(),
+        "删除被任务分析引用的服务商后，analyze 必须 Fail-Closed 回退为 None 而非静默切到别的服务商"
+    );
+    assert!(!cfg_after_del.analyze_enabled);
+}
+
+#[test]
+fn stage2_on_demand_expand_projects_unlocks_tools_and_writes_back_project_id() {
+    use std::sync::atomic::AtomicBool;
+    use dingtalk_mate_core::{
+        LlmProvider, inference::provider::ChatRequest, model::ModelProviderSaveInput,
+    };
+
+    struct ToolTrackingProvider {
+        tool_rounds: Mutex<Vec<Vec<String>>>,
+        replies: Mutex<std::collections::VecDeque<dingtalk_mate_core::Result<ChatReply>>>,
+    }
+    impl LlmProvider for ToolTrackingProvider {
+        fn requires_endpoint_config(&self) -> bool {
+            true
+        }
+        fn chat(
+            &self,
+            req: &ChatRequest<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> dingtalk_mate_core::Result<ChatReply> {
+            let names = req
+                .tools
+                .iter()
+                .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .collect();
+            self.tool_rounds.lock().unwrap().push(names);
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(dingtalk_mate_core::CoreError::msg("mock queue empty")))
+        }
+        fn probe(
+            &self,
+            _settings: &dingtalk_mate_core::model::ModelSettings,
+            _api_key: &str,
+        ) -> dingtalk_mate_core::ModelProbe {
+            dingtalk_mate_core::ModelProbe {
+                ok: true,
+                latency_ms: Some(1),
+                message: "ok".into(),
+            }
+        }
+        fn fetch_models(
+            &self,
+            _base_url: &str,
+            _api_key: &str,
+        ) -> dingtalk_mate_core::Result<Vec<dingtalk_mate_core::RemoteModelInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_billing = dir.path().join("billing-service");
+    fs::create_dir_all(repo_billing.join("src")).unwrap();
+    fs::write(
+        repo_billing.join("src/invoice.rs"),
+        "pub const INVOICE_TAX_RATE_BPS: u32 = 600;\n",
+    )
+    .unwrap();
+
+    let t0 = 1_736_500_000_000i64;
+    let fake = Arc::new(FakeSource::new(
+        "sim:expand",
+        "simulator",
+        "钉钉",
+        SelfIdentity {
+            id: "me".into(),
+            names: vec!["我".into()],
+        },
+    ));
+    fake.add_conversation(ChatConversation {
+        source: "sim:expand".into(),
+        conv_id: "d_bob".into(),
+        kind: ConvKind::Direct,
+        title: "财务-周博".into(),
+        nick_name: String::new(),
+        peer_id: "u_bob".into(),
+        member_count: 2,
+        last_active: t0,
+        is_bot: false,
+    });
+
+    let provider = Arc::new(ToolTrackingProvider {
+        tool_rounds: Mutex::new(Vec::new()),
+        replies: Mutex::new(Vec::new().into()),
+    });
+    let engine: Arc<dyn dingtalk_mate_core::ReasoningEngine> =
+        Arc::new(BuiltinEngine::new(provider.clone()));
+    let clock = Arc::new(VirtualClock::new(t0));
+    let svc = Service::with_deps(
+        dir.path().join("data").as_path(),
+        "0.4.0",
+        clock.clone(),
+        engine,
+        Arc::new(SourceHub::new(vec![fake.clone()])),
+    )
+    .unwrap();
+
+    // 配置本地模型（免 Key）并添加 1 个项目，但故意不绑定 d_bob 会话
+    svc.save_model_provider(ModelProviderSaveInput {
+        id: None,
+        name: Some("本地模型".into()),
+        preset_id: Some("ollama".into()),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        models: vec!["qwen3:8b".into()],
+        thinking: Some("disabled".into()),
+        timeout_secs: Some(90),
+        api_key: None,
+        clear_key: false,
+    })
+    .unwrap();
+    let billing_proj = svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "账单服务".into(),
+            aliases: vec!["billing".into()],
+            path: repo_billing.to_string_lossy().to_string(),
+            notes: "发票与税率计算服务".into(),
+        })
+        .unwrap();
+
+    fake.push_message(mk_msg(
+        "sim:expand",
+        "d_bob",
+        "m_tax_1",
+        "u_bob",
+        "财务-周博",
+        t0 + 1_000,
+        "开票默认税率基点现在代码里配的是多少？",
+    ));
+    clock.advance_secs(15);
+
+    // Stage 1 纯任务识别：不分配任何项目，直接建 unassigned pending 任务
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"create\",\"intent\":\"field\",\"title\":\"查询开票默认税率配置\",\"needsContext\":false,\"routingReason\":\"需要核查代码配置\"}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.poll_source(true).unwrap());
+
+    let todo = svc.list_todos().unwrap().pop().unwrap();
+    assert_eq!(todo.status, "pending");
+    assert!(todo.project_ids.is_empty());
+
+    // Stage 2：
+    // Round 1：仅暴露 expand_projects，模型选择展开项目库
+    // Round 2：解锁只读工具后调用 read_file 读取账单服务代码
+    // Round 3：输出最终结论与建议回复
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_expand",
+                "type": "function",
+                "function": {
+                    "name": "expand_projects",
+                    "arguments": json!({"reason": "需要查阅账单服务中的开票税率常量"}).to_string()
+                }
+            }]
+        }),
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+    }));
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_read",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json!({"project": "账单服务", "path": "src/invoice.rs"}).to_string()
+                }
+            }]
+        }),
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+    }));
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "## 结论\n`账单服务/src/invoice.rs` 中 `INVOICE_TAX_RATE_BPS = 600`（6%）。\n\n## 建议回复\n已核实代码，开票默认税率基点目前配置为 600（即 6%）。"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+
+    assert!(svc.run_one_detection().unwrap());
+    let done_todo = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == todo.id)
+        .unwrap();
+    assert_eq!(done_todo.status, "reviewing");
+    assert_eq!(
+        done_todo.project_ids,
+        vec![billing_proj.id],
+        "Stage 2 按需展开并读取项目后，必须将命中的项目回写到 todo.project_ids"
+    );
+    assert_eq!(done_todo.routing_mode, "fallback");
+
+    let rounds = provider.tool_rounds.lock().unwrap().clone();
+    // rounds[0] = Stage 1 (empty), rounds[1] = Stage 2 Round 1 ([expand_projects]), rounds[2] = Stage 2 Round 2 (full read-only tools)
+    assert_eq!(rounds.len(), 4);
+    assert!(rounds[0].is_empty());
+    assert_eq!(rounds[1], vec!["expand_projects".to_string()]);
+    assert!(rounds[2].contains(&"read_file".to_string()));
+    assert!(!rounds[2].contains(&"expand_projects".to_string()));
+}
+
+#[test]
+fn review_fixes_key_isolation_empty_providers_unassigned_followup_and_h4_revoked() {
+    use std::sync::atomic::AtomicBool;
+    use dingtalk_mate_core::{
+        LlmProvider,
+        inference::provider::ChatRequest,
+        model::{
+            ModelAllocationInput, ModelProbeInput, ModelProviderSaveInput, ModelSaveInput,
+            ModelSlotRef,
+        },
+    };
+
+    struct ProbeAndChatProvider {
+        probe_keys: Mutex<Vec<(String, String)>>,
+        replies: Mutex<std::collections::VecDeque<dingtalk_mate_core::Result<ChatReply>>>,
+    }
+    impl LlmProvider for ProbeAndChatProvider {
+        fn requires_endpoint_config(&self) -> bool {
+            true
+        }
+        fn chat(
+            &self,
+            _req: &ChatRequest<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> dingtalk_mate_core::Result<ChatReply> {
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(dingtalk_mate_core::CoreError::msg("mock queue empty")))
+        }
+        fn probe(
+            &self,
+            settings: &dingtalk_mate_core::model::ModelSettings,
+            api_key: &str,
+        ) -> dingtalk_mate_core::ModelProbe {
+            self.probe_keys
+                .lock()
+                .unwrap()
+                .push((settings.base_url.clone(), api_key.to_string()));
+            dingtalk_mate_core::ModelProbe {
+                ok: true,
+                latency_ms: Some(1),
+                message: "ok".into(),
+            }
+        }
+        fn fetch_models(
+            &self,
+            _base_url: &str,
+            _api_key: &str,
+        ) -> dingtalk_mate_core::Result<Vec<dingtalk_mate_core::RemoteModelInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_a = dir.path().join("repo-billing");
+    fs::create_dir_all(&repo_a).unwrap();
+    let t0 = 1_736_600_000_000i64;
+    let fake = Arc::new(FakeSource::new(
+        "sim:rev",
+        "simulator",
+        "钉钉",
+        SelfIdentity {
+            id: "me".into(),
+            names: vec!["我".into()],
+        },
+    ));
+    fake.add_conversation(ChatConversation {
+        source: "sim:rev".into(),
+        conv_id: "d_user".into(),
+        kind: ConvKind::Direct,
+        title: "研发-陈默".into(),
+        nick_name: String::new(),
+        peer_id: "u_chen".into(),
+        member_count: 2,
+        last_active: t0,
+        is_bot: false,
+    });
+    let provider = Arc::new(ProbeAndChatProvider {
+        probe_keys: Mutex::new(Vec::new()),
+        replies: Mutex::new(Vec::new().into()),
+    });
+    let engine: Arc<dyn dingtalk_mate_core::ReasoningEngine> =
+        Arc::new(BuiltinEngine::new(provider.clone()));
+    let clock = Arc::new(VirtualClock::new(t0));
+    let data_dir = dir.path().join("data");
+    let svc = Service::with_deps(
+        data_dir.as_path(),
+        "0.4.0",
+        clock.clone(),
+        engine,
+        Arc::new(SourceHub::new(vec![fake.clone()])),
+    )
+    .unwrap();
+
+    // 1) 跨服务商 API Key 严格隔离：default 有 sk-default-key，prov_b 有 sk-b-key 且成为主槽
+    svc.save_model_provider(ModelProviderSaveInput {
+        id: Some("default".into()),
+        name: Some("DeepSeek".into()),
+        preset_id: Some("deepseek".into()),
+        base_url: "https://api.deepseek.com".into(),
+        models: vec!["deepseek-chat".into()],
+        thinking: Some("default".into()),
+        timeout_secs: Some(120),
+        api_key: Some("sk-default-secret".into()),
+        clear_key: false,
+    })
+    .unwrap();
+    let cfg_b = svc
+        .save_model_provider(ModelProviderSaveInput {
+            id: None,
+            name: Some("网关 B".into()),
+            preset_id: Some("compatible".into()),
+            base_url: "https://gateway-b.example.com/v1".into(),
+            models: vec!["model-b".into()],
+            thinking: Some("default".into()),
+            timeout_secs: Some(120),
+            api_key: Some("sk-gateway-b-secret".into()),
+            clear_key: false,
+        })
+        .unwrap();
+    let prov_b_id = cfg_b
+        .providers
+        .iter()
+        .find(|p| p.name == "网关 B")
+        .unwrap()
+        .id
+        .clone();
+    // 切换主槽到 prov_b（同时 sync_legacy_model_row 会把 gateway-b 同步到 settings['model']）
+    svc.save_model_allocation(ModelAllocationInput {
+        advanced_split: false,
+        unified: Some(ModelSlotRef {
+            provider_id: prov_b_id.clone(),
+            model: "model-b".into(),
+        }),
+        triage: Some(ModelSlotRef {
+            provider_id: "default".into(),
+            model: "deepseek-chat".into(),
+        }),
+        analyze: Some(Some(ModelSlotRef {
+            provider_id: prov_b_id.clone(),
+            model: "model-b".into(),
+        })),
+    })
+    .unwrap();
+
+    // 1a) probe_model(provider_id: None) 绝不得将 default 的 MODEL_API_KEY 配给 gateway-b！
+    let _ = svc.probe_model(ModelProbeInput::default());
+    let probed = provider.probe_keys.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(probed.0, "https://gateway-b.example.com/v1");
+    assert_eq!(
+        probed.1, "sk-gateway-b-secret",
+        "省略 provider_id 探测主槽时必须读取主槽所属服务商自己的 Key，严禁泄露 default 的 MODEL_API_KEY"
+    );
+
+    // 1b) 省略 JSON 中 analyze 字段调用 save_model_allocation 必须保留既有 analyze，而非静默置 None
+    let alloc_input: ModelAllocationInput = serde_json::from_value(json!({
+        "advancedSplit": false,
+        "unified": { "providerId": prov_b_id, "model": "model-b" }
+    }))
+    .unwrap();
+    let after_omitted = svc.save_model_allocation(alloc_input).unwrap();
+    assert_eq!(
+        after_omitted.allocation.analyze,
+        Some(ModelSlotRef {
+            provider_id: prov_b_id.clone(),
+            model: "model-b".into(),
+        })
+    );
+
+    // 1c) 旧接口 save_model_settings 传 gateway-b URL + api_key: None 时，必须比对 default 的真实 URL
+    // （api.deepseek.com）判定跨源并 Fail-Closed 清空 MODEL_API_KEY，绝不可被 settings['model'] 误导
+    let legacy_res = svc
+        .save_model_settings(ModelSaveInput {
+            preset_id: Some("compatible".into()),
+            base_url: "https://gateway-b.example.com/v1".into(),
+            model: "model-b".into(),
+            thinking: Some("default".into()),
+            timeout_secs: Some(120),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    assert!(
+        !legacy_res.has_key,
+        "save_model_settings 必须按 default 真实源判定跨源，严禁保留 default 旧 Key 发给 gateway-b"
+    );
+
+    // 2) settings['model_config'] = {"providers":[]} 必须 Fail-Closed，不得伪造 api.deepseek.com，
+    // 且重新保存服务商后不应残留意料之外的空壳 default 服务商
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("dingtalkmate.db")).unwrap();
+        conn.execute(
+            "UPDATE settings SET value = '{\"providers\":[]}' WHERE key = 'model_config'",
+            [],
+        )
+        .unwrap();
+    }
+    let broken_view = svc.model_config_info();
+    assert!(!broken_view.triage_ready);
+    assert!(broken_view.providers.is_empty());
+
+    let recovered = svc
+        .save_model_provider(ModelProviderSaveInput {
+            id: None,
+            name: Some("Ollama 恢复".into()),
+            preset_id: Some("ollama".into()),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            models: vec!["qwen3:8b".into()],
+            thinking: Some("disabled".into()),
+            timeout_secs: Some(90),
+            api_key: None,
+            clear_key: false,
+        })
+        .unwrap();
+    assert_eq!(recovered.providers.len(), 1);
+    assert!(recovered.triage_ready);
+
+    // 3) 无项目任务（project_ids = []）的后续追问提及项目名时，必须正常归并而不是拆分重复任务
+    let proj_billing = svc
+        .save_project(ProjectInput {
+            id: None,
+            name: "账单服务".into(),
+            aliases: vec!["billing".into()],
+            path: repo_a.to_string_lossy().to_string(),
+            notes: String::new(),
+        })
+        .unwrap();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_unassigned_1",
+        "u_chen",
+        "研发-陈默",
+        t0 + 1_000,
+        "导出报表金额小数位好像不对，帮看下",
+    ));
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"create\",\"intent\":\"bug\",\"title\":\"导出报表金额小数位异常\",\"needsContext\":false}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.poll_source(true).unwrap());
+    let first_todo = svc.list_todos().unwrap().pop().unwrap();
+    assert!(first_todo.project_ids.is_empty());
+
+    // 紧接着 10 秒后对方补充说出项目名「账单服务」：单聊快合并应直接并入 first_todo，绝不拆分成第二条任务
+    let t_follow = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_unassigned_2",
+        "u_chen",
+        "研发-陈默",
+        t_follow + 1_000,
+        "就是账单服务那边导出的",
+    ));
+    clock.advance_secs(15);
+    let _ = svc.poll_source(true).unwrap();
+    let todos_after_follow = svc.list_todos().unwrap();
+    assert_eq!(
+        todos_after_follow.len(),
+        1,
+        "无项目任务追问补充项目名时必须归并到原任务，不得被拆分重复建单"
+    );
+    assert_eq!(todos_after_follow[0].messages.len(), 2);
+
+    // 4) H4：reviewing 任务的唯一关联项目被删除后，必须标记 routing_mode='revoked'，且追问不得自动重排
+    svc.set_todo_projects(&first_todo.id, std::slice::from_ref(&proj_billing.id))
+        .unwrap();
+    svc.recheck_todo(&first_todo.id).unwrap();
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "## 结论\n已核对账单服务。\n\n## 建议回复\n已核查账单服务小数位逻辑。"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.run_one_detection().unwrap());
+    svc.delete_project(&proj_billing.id).unwrap();
+    let revoked_todo = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == first_todo.id)
+        .unwrap();
+    assert_eq!(revoked_todo.status, "reviewing");
+    assert_eq!(revoked_todo.routing_mode, "revoked");
+
+    // 追问到达时：允许静默记入时间线，但绝不可自动重排回 pending 触发 Stage 2
+    let t_rev = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_rev_follow",
+        "u_chen",
+        "研发-陈默",
+        t_rev + 1_000,
+        "再帮我核对一下精度配置",
+    ));
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": json!({
+                "action": "append",
+                "targetTaskId": first_todo.id,
+                "intent": "bug",
+                "title": ""
+            }).to_string()
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    let _ = svc.poll_source(true).unwrap();
+    let after_rev_follow = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == first_todo.id)
+        .unwrap();
+    assert_eq!(
+        after_rev_follow.status, "reviewing",
+        "H4：项目被删除标记为 revoked 的 reviewing 任务，追问不得自动重排回 pending"
+    );
+    assert!(!svc.run_one_detection().unwrap());
+
+    // 5) captured 任务收到 stop_resolved 时应正确置为 stopped
+    let ollama_id = recovered.providers[0].id.clone();
+    svc.save_model_allocation(ModelAllocationInput {
+        advanced_split: true,
+        unified: recovered.allocation.unified.clone(),
+        triage: Some(ModelSlotRef {
+            provider_id: ollama_id,
+            model: "qwen3:8b".into(),
+        }),
+        analyze: Some(None),
+    })
+    .unwrap();
+    let t_cap = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_cap_new",
+        "u_chen",
+        "研发-陈默",
+        t_cap + 1_000,
+        "另一个问题：登录验证码收不到，帮看下",
+    ));
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"create\",\"intent\":\"bug\",\"title\":\"登录验证码收不到\",\"needsContext\":false}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.poll_source(true).unwrap());
+    let cap_todo = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_cap_new")
+        .unwrap();
+    assert_eq!(cap_todo.status, "captured");
+
+    let t_res = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_cap_resolved",
+        "u_chen",
+        "研发-陈默",
+        t_res + 1_000,
+        "刚和运维确认过是运营商网关抖动导致的延迟，登录验证码现在已经正常恢复，这边不用再继续排查了",
+    ));
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": json!({
+                "action": "stop_resolved",
+                "targetTaskId": cap_todo.id,
+                "routingReason": "对方已自查确认解决"
+            }).to_string()
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    let _ = svc.poll_source(true).unwrap();
+    let stopped_cap = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == cap_todo.id)
+        .unwrap();
+    assert_eq!(
+        stopped_cap.status, "stopped",
+        "captured 任务收到 stop_resolved 时必须正常转为 stopped"
+    );
+
+    // 6) 引用回复一条 captured 任务说已解决时，不得被 quote_fast 短路吞掉，必须经由轻量裁判触发 stop_resolved
+    let t_cap2 = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_cap_quote_1",
+        "u_chen",
+        "研发-陈默",
+        t_cap2 + 1_000,
+        "导出接口报 502，麻烦帮我看一下",
+    ));
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"create\",\"intent\":\"bug\",\"title\":\"导出接口报 502\",\"needsContext\":false}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.poll_source(true).unwrap());
+    let cap_quote_todo = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_cap_quote_1")
+        .unwrap();
+    assert_eq!(cap_quote_todo.status, "captured");
+
+    let t_cap2_q = clock.now_ms();
+    let mut quoted_resolved = mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_cap_quote_2",
+        "u_chen",
+        "研发-陈默",
+        t_cap2_q + 1_000,
+        "刚查清楚是测试环境重启导致的，现在已恢复不用查了",
+    );
+    quoted_resolved.quote = Some(mk_quote_ref("m_cap_quote_1", "导出接口报 502，麻烦帮我看一下"));
+    fake.push_message(quoted_resolved);
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"stop_resolved\",\"reason\":\"对方明确说明已恢复无需排查\"}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    let _ = svc.poll_source(true).unwrap();
+    let after_quote_res = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == cap_quote_todo.id)
+        .unwrap();
+    assert_eq!(
+        after_quote_res.status, "stopped",
+        "引用回复 captured 任务告知已解决时必须经过裁判转为 stopped，绝不可被 passive_mode 提前短路"
+    );
+
+    // 7) 脱敏审计导出必须对 todo.recent_context 中未出现在消息列表里的第三方发言人姓名完成脱敏
+    let mut audit_settings = svc.current_settings();
+    audit_settings.audit_enabled = true;
+    svc.save_settings(audit_settings).unwrap();
+    let t_priv = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_priv_ctx",
+        "u_third_party",
+        "王机密",
+        t_priv + 1_000,
+        "先同步下测试表 t_secret_order",
+    ));
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"ignore\",\"intent\":\"chitchat\",\"title\":\"\",\"needsContext\":false}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    let _ = svc.poll_source(true).unwrap();
+
+    let t_priv_q = clock.now_ms();
+    fake.push_message(mk_msg(
+        "sim:rev",
+        "d_user",
+        "m_priv_q",
+        "u_chen",
+        "研发-陈默",
+        t_priv_q + 1_000,
+        "这个表帮我看下",
+    ));
+    clock.advance_secs(15);
+    provider.replies.lock().unwrap().push_back(Ok(ChatReply {
+        message: json!({
+            "role": "assistant",
+            "content": "{\"action\":\"create\",\"intent\":\"general\",\"title\":\"查看表结构\",\"needsContext\":true}"
+        }),
+        finish_reason: Some("stop".into()),
+        usage: None,
+    }));
+    assert!(svc.poll_source(true).unwrap());
+    let priv_todo = svc
+        .list_todos()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.msg_id == "m_priv_q")
+        .unwrap();
+    assert!(priv_todo.recent_context.contains("王机密"));
+    let bundle = dingtalk_mate_core::audit::AuditConversationBundle {
+        source: "sim:rev".into(),
+        platform_label: "钉钉".into(),
+        snapshot_available: false,
+        cid: "d_user".into(),
+        conv_type: "single".into(),
+        title: "研发-陈默".into(),
+        other_uid: "u_chen".into(),
+        bound_project_names: vec![],
+        bound_hint: String::new(),
+        messages: vec![],
+        todos: vec![priv_todo],
+        triage_logs: vec![],
+        detection_runs: std::collections::HashMap::new(),
+    };
+    let exported = dingtalk_mate_core::audit::render_audit_markdown(
+        &[bundle],
+        &dingtalk_mate_core::audit::RenderAuditOptions {
+            title: "脱敏测试",
+            days: None,
+            since_ms: t0,
+            until_ms: clock.now_ms(),
+            redact: true,
+            redact_projects: true,
+            include_bots: false,
+            compact: false,
+            snapshot_available: false,
+            focus_todo_id: None,
+            self_names: &["我".into()],
+            participant_alias_groups: &[],
+            settings: &svc.current_settings(),
+            model_settings: &dingtalk_mate_core::model::ModelSettings::default(),
+            model_config: None,
+            all_projects: &[],
+        },
+    );
+    assert!(
+        !exported.markdown.contains("王机密"),
+        "脱敏审计导出绝不可泄露 todo.recent_context 中的第三方发言人真实姓名：{}",
+        exported.markdown
+    );
+}
+
+fn mk_quote_ref(msg_id: &str, text: &str) -> dingtalk_mate_core::QuoteRef {
+    dingtalk_mate_core::QuoteRef {
+        msg_id: Some(msg_id.into()),
+        sender_name: Some("研发-陈默".into()),
+        text: text.into(),
+    }
+}

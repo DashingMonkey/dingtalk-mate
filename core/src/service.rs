@@ -29,12 +29,14 @@ use crate::{
     model::{
         AUDIT_RETENTION_MS, AuditConversationSummary, AuditExportInput, AuditExportResult,
         AuditStats, AuditTodoExportInput, Binding, BindingInput, Bootstrap, ConversationInfo,
-        DetectionRunEntry, FIXED_MAX_ROUNDS, ModelInfo, ModelProbe, ModelProbeInput,
-        ModelSaveInput, ModelSettings, Project, ProjectInput, RemoteModelInfo, Settings,
+        DEFAULT_MODEL_PROVIDER_ID, DetectionRunEntry, FIXED_MAX_ROUNDS, ModelAllocation,
+        ModelAllocationInput, ModelConfig, ModelConfigInfo, ModelInfo, ModelProbe,
+        ModelProbeInput, ModelProvider, ModelProviderInfo, ModelProviderSaveInput, ModelSaveInput,
+        ModelSettings, ModelSlotRef, Project, ProjectInput, RemoteModelInfo, Settings,
         SourceStatus, Todo, TodoImageData, TokenUsage, ToolTraceEntry, TriageLogEntry,
     },
     pipeline::{self, CANCEL_REASON_STOPPED, PipelineCtx, PipelineHost, SettledCache},
-    secrets::{MODEL_API_KEY, SecretVault},
+    secrets::{MODEL_API_KEY, SecretVault, provider_api_key_name},
     store::{AppStore, INBOX_DEFAULT_RETENTION_MS, SETTLED_DEFAULT_RETENTION_MS},
 };
 
@@ -480,8 +482,8 @@ impl Service {
 
     // ------------------------------------------------------------------ bootstrap / settings
     pub fn bootstrap(&self) -> Result<Bootstrap> {
-        // 先在锁外探测凭据库与本机钉钉账号（仅轻量扫描活跃日志尾与首页 16 字节），避免持锁阻塞并发 RPC
-        let has_key = self.vault.has(MODEL_API_KEY);
+        // 先在锁外探测多服务商凭据库与本机钉钉账号（仅轻量扫描活跃日志尾与首页 16 字节），避免持锁阻塞并发 RPC
+        let (model, model_config) = self.snapshot_model_views();
         #[cfg(feature = "source-dingtalk")]
         let dingtalk_account = self
             .default_dingtalk
@@ -532,8 +534,6 @@ impl Service {
             st.clone()
         };
         let cursor_ms = source.cursor_ms;
-        let model_settings = inner.store.get_model_settings()?;
-        let model = ModelInfo::new(&model_settings, has_key);
         Ok(Bootstrap {
             settings,
             projects,
@@ -543,6 +543,7 @@ impl Service {
             source,
             sources,
             model,
+            model_config: Some(model_config),
             cursor_ms,
             app_version: self.app_version.clone(),
         })
@@ -642,67 +643,461 @@ impl Service {
         Ok(saved)
     }
 
-    // ------------------------------------------------------------------ built-in read-only model
-    /// 在 `model_config_lock` 保护下原子读取 `(ModelSettings, api_key)` 快照（先锁 `model_config_lock`，
-    /// 再短持 `self.lock()` 读 SQLite，释放 `self.lock()` 后在锁内读 Vault），杜绝跨源切换期间的
-    /// `(旧 URL, 新 Key)` 或 `(新 URL, 旧 Key)` 撕裂读取。
-    fn snapshot_model_config_and_key(&self) -> Result<(ModelSettings, Zeroizing<String>)> {
-        let _cfg_guard = self
-            .model_config_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let model_settings = self.lock().store.get_model_settings()?;
-        // 本机 Ollama 等无需 API Key 的回环端点不因 Vault 损坏而被连带阻断
-        let api_key = if crate::model::is_loopback_base_url(&model_settings.base_url) {
-            self.vault
-                .get_zeroizing(MODEL_API_KEY)
+    // ------------------------------------------------------------------ built-in read-only model & multi-provider pool
+    fn read_provider_key_for_settings(
+        &self,
+        provider_id: &str,
+        settings: &ModelSettings,
+    ) -> Result<Zeroizing<String>> {
+        let key_name = provider_api_key_name(provider_id);
+        if crate::model::is_loopback_base_url(&settings.base_url) {
+            Ok(self
+                .vault
+                .get_zeroizing(&key_name)
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| Zeroizing::new(String::new()))
+                .unwrap_or_else(|| Zeroizing::new(String::new())))
         } else {
-            self.vault
-                .get_zeroizing(MODEL_API_KEY)?
-                .unwrap_or_else(|| Zeroizing::new(String::new()))
-        };
-        Ok((model_settings, api_key))
+            Ok(self
+                .vault
+                .get_zeroizing(&key_name)?
+                .unwrap_or_else(|| Zeroizing::new(String::new())))
+        }
     }
 
-    /// Fail-Closed 变体：供 `probe_model` / `fetch_remote_models` 使用；当存储配置 JSON 损坏时返回
-    /// 空 `base_url` 与空 Key，确保同源校验与 Vault 读在同一次 `model_config_lock` 临界区内完成。
-    fn snapshot_model_config_and_key_for_probe(&self) -> (ModelSettings, Zeroizing<String>) {
+    fn build_model_config_info_locked(&self, cfg: &ModelConfig) -> (ModelInfo, ModelConfigInfo) {
+        let mut provider_infos = Vec::with_capacity(cfg.providers.len());
+        let mut key_map: HashMap<&str, bool> = HashMap::new();
+        for p in &cfg.providers {
+            let key_name = provider_api_key_name(&p.id);
+            let has_key = !p.base_url.is_empty() && self.vault.has(&key_name);
+            key_map.insert(p.id.as_str(), has_key);
+            provider_infos.push(ModelProviderInfo::new(p, has_key));
+        }
+
+        let slot_ready = |slot: Option<&ModelSlotRef>| -> bool {
+            let Some(s) = slot else {
+                return false;
+            };
+            let Some((prov, ms)) = cfg.resolve_slot(s) else {
+                return false;
+            };
+            let has_key = key_map.get(prov.id.as_str()).copied().unwrap_or(false);
+            self.engine.is_ready(&ms, has_key)
+        };
+
+        let triage_ready = slot_ready(cfg.effective_triage_slot());
+        let analyze_enabled = cfg.is_analyze_enabled();
+        let analyze_ready = analyze_enabled && slot_ready(cfg.effective_analyze_slot());
+
+        // 兼容旧字段 `Bootstrap.model`：优先映射当前任务分析槽位，其次任务识别槽位，最后首个服务商
+        let primary_slot = cfg
+            .effective_analyze_slot()
+            .or_else(|| cfg.effective_triage_slot());
+        let legacy_info = if let Some((prov, ms)) = primary_slot.and_then(|s| cfg.resolve_slot(s)) {
+            let has_key = key_map.get(prov.id.as_str()).copied().unwrap_or(false);
+            ModelInfo::new(&ms, has_key)
+        } else if let Some(first) = cfg.providers.first() {
+            let ms = first.to_model_settings(first.models.first().map(String::as_str).unwrap_or(""));
+            let has_key = key_map.get(first.id.as_str()).copied().unwrap_or(false);
+            ModelInfo::new(&ms, has_key)
+        } else {
+            ModelInfo::new(&fail_closed_model_settings(), false)
+        };
+
+        let config_info = ModelConfigInfo {
+            providers: provider_infos,
+            allocation: cfg.allocation.clone(),
+            triage_ready,
+            analyze_enabled,
+            analyze_ready,
+        };
+        (legacy_info, config_info)
+    }
+
+    fn snapshot_model_views(&self) -> (ModelInfo, ModelConfigInfo) {
         let _cfg_guard = self
             .model_config_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let stored = self
+        let cfg = match self.lock().store.get_model_config() {
+            Ok(c) => c,
+            Err(_) => {
+                let fail = fail_closed_model_settings();
+                return (
+                    ModelInfo::new(&fail, false),
+                    ModelConfigInfo {
+                        providers: Vec::new(),
+                        allocation: ModelAllocation::default(),
+                        triage_ready: false,
+                        analyze_enabled: false,
+                        analyze_ready: false,
+                    },
+                );
+            }
+        };
+        self.build_model_config_info_locked(&cfg)
+    }
+
+    pub fn model_config_info(&self) -> ModelConfigInfo {
+        self.snapshot_model_views().1
+    }
+
+    fn triage_readiness_snapshot(&self) -> (bool, bool) {
+        let (_, info) = self.snapshot_model_views();
+        (info.triage_ready, info.analyze_enabled)
+    }
+
+    /// 原子读取「任务识别」阶段生效的 `(ModelSettings, api_key, analyze_enabled)` 快照。
+    fn snapshot_triage_model_and_key(&self) -> Result<(ModelSettings, Zeroizing<String>, bool)> {
+        let _cfg_guard = self
+            .model_config_lock
             .lock()
-            .store
-            .get_model_settings()
-            .unwrap_or_else(|_| fail_closed_model_settings());
-        let key = if stored.base_url.is_empty() {
+            .unwrap_or_else(|p| p.into_inner());
+        let cfg = self.lock().store.get_model_config()?;
+        let analyze_enabled = cfg.is_analyze_enabled();
+        let Some(slot) = cfg.effective_triage_slot() else {
+            return Err(CoreError::msg("尚未分配可用的任务识别模型"));
+        };
+        let Some((prov, ms)) = cfg.resolve_slot(slot) else {
+            return Err(CoreError::msg("任务识别所选服务商或模型不存在"));
+        };
+        let api_key = self.read_provider_key_for_settings(&prov.id, &ms)?;
+        Ok((ms, api_key, analyze_enabled))
+    }
+
+    /// 原子读取「任务分析」阶段生效的 `(ModelSettings, api_key)` 快照；
+    /// 当用户关闭任务分析（暂不启用）时返回 `Ok(None)`。
+    fn snapshot_analyze_model_and_key(&self) -> Result<Option<(ModelSettings, Zeroizing<String>)>> {
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cfg = self.lock().store.get_model_config()?;
+        if !cfg.is_analyze_enabled() {
+            return Ok(None);
+        }
+        let Some(slot) = cfg.effective_analyze_slot() else {
+            return Ok(None);
+        };
+        let Some((prov, ms)) = cfg.resolve_slot(slot) else {
+            return Ok(None);
+        };
+        let api_key = self.read_provider_key_for_settings(&prov.id, &ms)?;
+        Ok(Some((ms, api_key)))
+    }
+
+    fn sync_legacy_model_row(&self, cfg: &ModelConfig) {
+        let primary = cfg
+            .effective_analyze_slot()
+            .or_else(|| cfg.effective_triage_slot())
+            .and_then(|s| cfg.resolve_slot(s))
+            .map(|(_, ms)| ms);
+        if let Some(ms) = primary {
+            let _ = self.lock().store.save_model_settings(&ms);
+        }
+    }
+
+    /// Fail-Closed 变体：供 `probe_model` / `fetch_remote_models` 使用；
+    /// 若指定 `provider_id`，精确读取对应服务商的已存 URL 与加密 Key；
+    /// 若省略 `provider_id`，则从 `model_config` 解析当前主槽位所属服务商及其专属 Key，杜绝把 `MODEL_API_KEY` 错配给非默认服务商。
+    fn snapshot_model_config_and_key_for_probe(
+        &self,
+        provider_id: Option<&str>,
+    ) -> (ModelSettings, Zeroizing<String>) {
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cfg = match self.lock().store.get_model_config() {
+            Ok(c) => c,
+            Err(_) => return (fail_closed_model_settings(), Zeroizing::new(String::new())),
+        };
+        let resolved: Option<(&ModelProvider, ModelSettings)> =
+            if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.providers.iter().find(|p| p.id == pid).map(|prov| {
+                    let ms = prov
+                        .to_model_settings(prov.models.first().map(String::as_str).unwrap_or(""));
+                    (prov, ms)
+                })
+            } else {
+                cfg.effective_analyze_slot()
+                    .or_else(|| cfg.effective_triage_slot())
+                    .and_then(|s| cfg.resolve_slot(s))
+                    .or_else(|| {
+                        cfg.providers.first().map(|prov| {
+                            let ms = prov.to_model_settings(
+                                prov.models.first().map(String::as_str).unwrap_or(""),
+                            );
+                            (prov, ms)
+                        })
+                    })
+            };
+        let Some((prov, ms)) = resolved else {
+            return (fail_closed_model_settings(), Zeroizing::new(String::new()));
+        };
+        let key_name = provider_api_key_name(&prov.id);
+        let key = if ms.base_url.is_empty() {
             Zeroizing::new(String::new())
         } else {
             self.vault
-                .get_zeroizing(MODEL_API_KEY)
+                .get_zeroizing(&key_name)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| Zeroizing::new(String::new()))
         };
-        (stored, key)
+        (ms, key)
     }
 
     pub fn model_info(&self) -> ModelInfo {
+        self.snapshot_model_views().0
+    }
+
+    pub fn save_model_provider(&self, input: ModelProviderSaveInput) -> Result<ModelConfigInfo> {
+        let base_url = validate_api_base_url(&input.base_url)?;
+        let mut clean_models: Vec<String> = Vec::new();
+        for m in input.models {
+            let t = m.trim();
+            if !t.is_empty() && !clean_models.iter().any(|x| x == t) {
+                clean_models.push(t.to_string());
+            }
+        }
+        if clean_models.is_empty() {
+            return Err(CoreError::msg("请至少保留或添加一个可用模型"));
+        }
+
         let _cfg_guard = self
             .model_config_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let settings = self
+        let mut cfg = self
             .lock()
             .store
-            .get_model_settings()
-            .unwrap_or_else(|_| fail_closed_model_settings());
-        let has_key = !settings.base_url.is_empty() && self.vault.has(MODEL_API_KEY);
-        ModelInfo::new(&settings, has_key)
+            .get_model_config()
+            .unwrap_or_else(|_| ModelConfig {
+                providers: Vec::new(),
+                allocation: ModelAllocation::default(),
+            });
+        let requested_id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let provider_id = requested_id.clone().unwrap_or_else(|| {
+            format!(
+                "prov_{}",
+                uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+            )
+        });
+        let prev_provider = cfg
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned();
+        let prev_base_url = prev_provider
+            .as_ref()
+            .map(|p| p.base_url.as_str())
+            .unwrap_or("");
+        let preset_id = input
+            .preset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("compatible")
+            .to_string();
+        let provider = ModelProvider {
+            id: provider_id.clone(),
+            name: input.name.unwrap_or_default(),
+            preset_id,
+            base_url,
+            models: clean_models,
+            thinking: input.thinking.unwrap_or_else(|| "default".into()),
+            timeout_secs: input.timeout_secs.unwrap_or(120),
+        }
+        .sanitized();
+
+        let key_name = provider_api_key_name(&provider.id);
+        let origin_changed = !same_api_origin(prev_base_url, &provider.base_url);
+        let new_key = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let must_clear_old_key = input.clear_key || (origin_changed && new_key.is_none());
+        let old_key_backup = if must_clear_old_key || new_key.is_some() {
+            self.vault.get_zeroizing(&key_name).ok().flatten()
+        } else {
+            None
+        };
+
+        let was_triage_ready = self.build_model_config_info_locked(&cfg).1.triage_ready;
+
+        if must_clear_old_key || (origin_changed && new_key.is_some()) {
+            self.vault.delete(&key_name)?;
+        }
+
+        let prev_cfg = cfg.clone();
+        if let Some(slot) = cfg.providers.iter_mut().find(|p| p.id == provider.id) {
+            *slot = provider.clone();
+        } else {
+            cfg.providers.push(provider.clone());
+        }
+        // 新装或当前任务识别槽位尚未就绪时，只要本次保存的服务商已立即可用（已填 Key 或本机回环），
+        // 自动将其设为默认分配（优先保留用户在该服务商下已选的模型，且绝不覆盖已定制的拆分槽位）
+        if !was_triage_ready {
+            let active_slot = if cfg.allocation.advanced_split {
+                cfg.allocation.triage.as_ref()
+            } else {
+                cfg.allocation.unified.as_ref()
+            };
+            let chosen_model = active_slot
+                .filter(|s| s.provider_id == provider.id)
+                .map(|s| s.model.as_str())
+                .filter(|m| provider.models.iter().any(|x| x == m))
+                .or_else(|| provider.models.first().map(String::as_str));
+            if let Some(model_id) = chosen_model {
+                let candidate_ms = provider.to_model_settings(model_id);
+                let has_effective_key =
+                    new_key.is_some() || (!must_clear_old_key && self.vault.has(&key_name));
+                if self.engine.is_ready(&candidate_ms, has_effective_key) {
+                    let slot = ModelSlotRef {
+                        provider_id: provider.id.clone(),
+                        model: model_id.to_string(),
+                    };
+                    if cfg.allocation.advanced_split {
+                        if cfg.allocation.triage.is_none() {
+                            cfg.allocation.triage = Some(slot);
+                        }
+                    } else {
+                        let prev_unified = cfg.allocation.unified.clone();
+                        let triage_was_default =
+                            cfg.allocation.triage.is_none() || cfg.allocation.triage == prev_unified;
+                        let analyze_was_default = cfg.allocation.analyze.is_none()
+                            || cfg.allocation.analyze == prev_unified;
+                        cfg.allocation.unified = Some(slot.clone());
+                        if triage_was_default {
+                            cfg.allocation.triage = Some(slot.clone());
+                        }
+                        if analyze_was_default {
+                            cfg.allocation.analyze = Some(slot);
+                        }
+                    }
+                }
+            }
+        }
+        let saved_cfg = match self.lock().store.save_model_config(&cfg) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref backup) = old_key_backup {
+                    let _ = self.vault.set(&key_name, backup.as_str());
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(key) = new_key {
+            if let Err(err) = self.vault.set(&key_name, key) {
+                let db_rolled_back = !prev_cfg.providers.is_empty()
+                    && self.lock().store.save_model_config(&prev_cfg).is_ok();
+                // 跨源切换且数据库未能回滚到旧 URL 时，绝不把旧源 API Key 写回 Vault，杜绝 (新 URL, 旧 Key)
+                if !origin_changed || db_rolled_back {
+                    if let Some(ref backup) = old_key_backup {
+                        let _ = self.vault.set(&key_name, backup.as_str());
+                    }
+                }
+                return Err(err);
+            }
+        }
+        for m in &provider.models {
+            crate::inference::provider::clear_compat_caches_for(&provider.base_url, m);
+        }
+        self.sync_legacy_model_row(&saved_cfg);
+        Ok(self.build_model_config_info_locked(&saved_cfg).1)
+    }
+
+    pub fn delete_model_provider(&self, id: &str) -> Result<ModelConfigInfo> {
+        let target_id = id.trim();
+        if target_id.is_empty() {
+            return Err(CoreError::msg("服务商 ID 不能为空"));
+        }
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev_cfg = self.lock().store.get_model_config()?;
+        let mut cfg = prev_cfg.clone();
+        if cfg.providers.len() <= 1 {
+            return Err(CoreError::msg("至少需保留 1 个模型服务商配置"));
+        }
+        let analyze_pointed_to_deleted = cfg
+            .allocation
+            .analyze
+            .as_ref()
+            .is_some_and(|s| s.provider_id == target_id);
+        let before_len = cfg.providers.len();
+        cfg.providers.retain(|p| p.id != target_id);
+        if cfg.providers.len() == before_len {
+            return Err(CoreError::msg("要删除的模型服务商不存在"));
+        }
+        let mut next_cfg = cfg.sanitized();
+        // 统一模式下删除了旧分析槽引用过的服务商时，同步回填分析槽到统一槽，避免日后开启高级设置时意外变“暂不启用”
+        if !next_cfg.allocation.advanced_split && analyze_pointed_to_deleted {
+            next_cfg.allocation.analyze = next_cfg.allocation.unified.clone();
+        }
+        let saved_cfg = self.lock().store.save_model_config(&next_cfg)?;
+        if let Err(err) = self.vault.delete(&provider_api_key_name(target_id)) {
+            let _ = self.lock().store.save_model_config(&prev_cfg);
+            return Err(err);
+        }
+        self.sync_legacy_model_row(&saved_cfg);
+        Ok(self.build_model_config_info_locked(&saved_cfg).1)
+    }
+
+    pub fn save_model_allocation(&self, input: ModelAllocationInput) -> Result<ModelConfigInfo> {
+        let _cfg_guard = self
+            .model_config_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut cfg = self.lock().store.get_model_config()?;
+
+        let validate = |slot: Option<ModelSlotRef>, label: &str| -> Result<Option<ModelSlotRef>> {
+            let Some(s) = slot.and_then(ModelSlotRef::sanitized) else {
+                return Ok(None);
+            };
+            let Some(prov) = cfg.providers.iter().find(|p| p.id == s.provider_id) else {
+                return Err(CoreError::msg(format!("{label}所选服务商不存在")));
+            };
+            if !prov.models.iter().any(|m| m == &s.model) {
+                return Err(CoreError::msg(format!("{label}所选模型不在该服务商的可用列表中")));
+            }
+            Ok(Some(s))
+        };
+
+        let unified = validate(input.unified, "统一模型")?;
+        let triage = validate(input.triage, "任务识别模型")?;
+        let analyze = match input.analyze {
+            None => cfg.allocation.analyze.clone(),
+            Some(None) => None,
+            Some(Some(slot)) => validate(Some(slot), "任务分析模型")?,
+        };
+
+        if input.advanced_split && triage.is_none() {
+            return Err(CoreError::msg("请为「任务识别」选择一个可用模型"));
+        }
+        if !input.advanced_split && unified.is_none() {
+            return Err(CoreError::msg("请为「任务识别 + 任务分析」选择一个可用模型"));
+        }
+
+        cfg.allocation = ModelAllocation {
+            advanced_split: input.advanced_split,
+            unified: unified.or_else(|| cfg.allocation.unified.clone()),
+            triage: triage.or_else(|| cfg.allocation.triage.clone()),
+            analyze,
+        };
+        let saved_cfg = self.lock().store.save_model_config(&cfg)?;
+        self.sync_legacy_model_row(&saved_cfg);
+        Ok(self.build_model_config_info_locked(&saved_cfg).1)
     }
 
     pub fn save_model_settings(&self, input: ModelSaveInput) -> Result<ModelInfo> {
@@ -726,14 +1121,26 @@ impl Service {
             .model_config_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let prev = self
-            .lock()
-            .store
-            .get_model_settings()
+        let (legacy_res, cfg_res) = {
+            let inner = self.lock();
+            (inner.store.get_model_settings(), inner.store.get_model_config())
+        };
+        let prev = legacy_res
+            .as_ref()
+            .cloned()
             .unwrap_or_else(|_| fail_closed_model_settings());
-        // 即使旧配置 JSON 损坏（fail_closed 的 base_url == ""），same_api_origin 也返回 false，
-        // 强制清空旧 API Key（Fail-Closed），杜绝未知旧源凭据发往新主机。
-        let origin_changed = !same_api_origin(&prev.base_url, &settings.base_url);
+        // 严禁拿非 default 服务商同步到 settings['model'] 的 URL 对比 MODEL_API_KEY：
+        // 必须对照 model_config 中 default 服务商的真实 base_url，且任一配置损坏时一律 Fail-Closed 视为跨源清空旧 Key。
+        let prev_default_base_url = match (&legacy_res, &cfg_res) {
+            (Ok(_), Ok(cfg)) => cfg
+                .providers
+                .iter()
+                .find(|p| p.id == DEFAULT_MODEL_PROVIDER_ID)
+                .map(|p| p.base_url.as_str())
+                .unwrap_or(""),
+            _ => "",
+        };
+        let origin_changed = !same_api_origin(prev_default_base_url, &settings.base_url);
         let new_key = input
             .api_key
             .as_deref()
@@ -767,19 +1174,57 @@ impl Service {
 
         if let Some(key) = new_key {
             if let Err(err) = self.vault.set(MODEL_API_KEY, key) {
-                let _ = self.lock().store.save_model_settings(&prev);
-                if let Some(ref backup) = old_key_backup {
-                    let _ = self.vault.set(MODEL_API_KEY, backup.as_str());
+                let db_rolled_back = !prev.base_url.is_empty()
+                    && self.lock().store.save_model_settings(&prev).is_ok();
+                if !origin_changed || db_rolled_back {
+                    if let Some(ref backup) = old_key_backup {
+                        let _ = self.vault.set(MODEL_API_KEY, backup.as_str());
+                    }
                 }
                 return Err(err);
             }
         }
+        // 同步更新多服务商配置池中的默认服务商条目，保证旧 RPC 与新模型分配完全一致
+        let mut cfg = self
+            .lock()
+            .store
+            .get_model_config()
+            .unwrap_or_else(|_| ModelConfig::from_legacy(&saved));
+        let default_provider = ModelProvider::from_legacy(&saved);
+        if let Some(existing) = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == DEFAULT_MODEL_PROVIDER_ID)
+        {
+            existing.name = default_provider.name;
+            existing.preset_id = default_provider.preset_id;
+            existing.base_url = default_provider.base_url;
+            existing.thinking = default_provider.thinking;
+            existing.timeout_secs = default_provider.timeout_secs;
+            if !saved.model.is_empty() && !existing.models.iter().any(|m| m == &saved.model) {
+                existing.models.insert(0, saved.model.clone());
+            }
+        } else {
+            cfg.providers.insert(0, default_provider);
+        }
+        let slot = ModelSlotRef {
+            provider_id: DEFAULT_MODEL_PROVIDER_ID.to_string(),
+            model: saved.model.clone(),
+        };
+        if !cfg.allocation.advanced_split {
+            cfg.allocation.unified = Some(slot.clone());
+            cfg.allocation.triage = Some(slot.clone());
+            cfg.allocation.analyze = Some(slot);
+        }
+        let _ = self.lock().store.save_model_config(&cfg);
+        crate::inference::provider::clear_compat_caches_for(&saved.base_url, &saved.model);
         let has_key = self.vault.has(MODEL_API_KEY);
         Ok(ModelInfo::new(&saved, has_key))
     }
 
     pub fn probe_model(&self, input: ModelProbeInput) -> ModelProbe {
-        let (stored, stored_key) = self.snapshot_model_config_and_key_for_probe();
+        let (stored, stored_key) =
+            self.snapshot_model_config_and_key_for_probe(input.provider_id.as_deref());
         let saved_base_url = stored.base_url.clone();
         let input_url = input
             .base_url
@@ -820,6 +1265,7 @@ impl Service {
             settings.timeout_secs = timeout;
         }
         let settings = settings.sanitized();
+        crate::inference::provider::clear_compat_caches_for(&settings.base_url, &settings.model);
         let allow_stored_key = !input.ignore_stored_key
             && (input_url.is_none() || same_api_origin(&saved_base_url, &settings.base_url));
         let key: Zeroizing<String> = match input
@@ -836,7 +1282,8 @@ impl Service {
     }
 
     pub fn fetch_remote_models(&self, input: ModelProbeInput) -> Result<Vec<RemoteModelInfo>> {
-        let (stored, stored_key) = self.snapshot_model_config_and_key_for_probe();
+        let (stored, stored_key) =
+            self.snapshot_model_config_and_key_for_probe(input.provider_id.as_deref());
         let saved_base_url = stored.base_url.clone();
         let input_url = input
             .base_url
@@ -965,31 +1412,15 @@ impl Service {
     }
 
     // ------------------------------------------------------------------ multi-source polling
-    /// 判断当前是否具备开始监听/分析的条件：至少有一个项目资产，且 AI 引擎可用（锁外已读完 `has_key`）。
-    fn listening_block_reason(&self, inner: &Inner, has_key: bool) -> Option<String> {
-        let has_projects = inner
-            .store
-            .list_projects()
-            .map(|list| !list.is_empty())
-            .unwrap_or(false);
-        let model = inner
-            .store
-            .get_model_settings()
-            .unwrap_or_else(|_| fail_closed_model_settings());
-        let ai_ready = self.engine.is_ready(&model, has_key);
-        let label = self.primary_platform_label();
-        match (has_projects, ai_ready) {
-            (true, true) => None,
-            (false, false) => Some(format!(
-                "尚未添加项目资产且未配置可用的 AI 引擎，已暂停监听{label}消息（不读取聊天记录）"
-            )),
-            (false, true) => Some(format!(
-                "尚未添加项目资产，已暂停监听{label}消息（请先在「项目资产库」添加项目）"
-            )),
-            (true, false) => Some(format!(
-                "尚未配置可用的 AI 引擎（API 地址、模型与 API Key），已暂停监听{label}消息（不读取聊天记录）"
-            )),
+    /// 判断当前是否具备开始监听消息的条件：仅要求「任务识别」模型就绪（不再要求先添加本地项目）。
+    fn listening_block_reason(&self, triage_ready: bool) -> Option<String> {
+        if triage_ready {
+            return None;
         }
+        let label = self.primary_platform_label();
+        Some(format!(
+            "尚未配置可用的任务识别模型（API 地址、模型与 API Key），已暂停监听{label}消息（不读取聊天记录）"
+        ))
     }
 
     pub fn poll_source(&self, force: bool) -> Result<bool> {
@@ -1053,12 +1484,12 @@ impl Service {
             }
         }
 
-        // 先在锁外检查 Vault，避免持锁进行磁盘/DPAPI I/O
-        let has_key = self.vault.has(MODEL_API_KEY);
-        // 未添加项目或未配置 AI 引擎时：不读取任何数据源、不建任务、不推进游标
+        // 先在锁外检查多服务商任务识别槽位与凭据库，避免持锁进行磁盘/DPAPI I/O
+        let (triage_ready, _) = self.triage_readiness_snapshot();
+        // 未配置可用「任务识别」模型时：不读取任何数据源、不建任务、不推进游标（不依赖是否已添加项目）
         let resumed_sources: HashSet<String> = {
             let mut inner = self.lock();
-            if let Some(reason) = self.listening_block_reason(&inner, has_key) {
+            if let Some(reason) = self.listening_block_reason(triage_ready) {
                 let mut any_changed = false;
                 if sources.is_empty() {
                     let (pid, pplat) = self.primary_source_identity();
@@ -1113,7 +1544,7 @@ impl Service {
             inner.settings = settings.clone();
             settings
         };
-        let (model_settings, api_key) = self.snapshot_model_config_and_key()?;
+        let (model_settings, api_key, analyze_enabled) = self.snapshot_triage_model_and_key()?;
 
         let mut any_changed = !resumed_sources.is_empty();
         let mut succeeded_count = 0usize;
@@ -1137,6 +1568,7 @@ impl Service {
                 &settings,
                 &model_settings,
                 api_key.as_str(),
+                analyze_enabled,
                 force,
                 resumed,
             ) {
@@ -1292,12 +1724,14 @@ impl Service {
         Ok(self.source_status())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poll_single_source(
         &self,
         source: &dyn ChatSource,
         settings: &Settings,
         model_settings: &ModelSettings,
         api_key: &str,
+        analyze_enabled: bool,
         force: bool,
         resumed_from_pause: bool,
     ) -> Result<bool> {
@@ -1379,6 +1813,7 @@ impl Service {
             settings,
             model_settings,
             api_key,
+            analyze_enabled,
             self_names: &me.names,
             allowed_image_roots: &allowed_image_roots,
             force,
@@ -1534,6 +1969,17 @@ impl Service {
     }
 
     pub fn recheck_todo(&self, id: &str) -> Result<Todo> {
+        let info = self.model_config_info();
+        if !info.analyze_enabled {
+            return Err(CoreError::msg(
+                "当前未启用「任务分析」模型，请先在「AI 引擎与设置 → 模型服务」中选择任务分析模型",
+            ));
+        }
+        if !info.analyze_ready {
+            return Err(CoreError::msg(
+                "当前「任务分析」模型尚未配置完成（API 地址、模型与 API Key）",
+            ));
+        }
         let inner = self.lock();
         let todo = inner.store.recheck_todo(id)?;
         self.signal_cancel(id);
@@ -1542,7 +1988,10 @@ impl Service {
 
     /// 还原已完成 / 已作废 / 已过滤任务到进行中队列。
     pub fn restore_todo(&self, id: &str) -> Result<Todo> {
-        self.lock().store.restore_todo(id)
+        let (_, analyze_enabled) = self.triage_readiness_snapshot();
+        self.lock()
+            .store
+            .restore_todo_with_analyze(id, analyze_enabled)
     }
 
     /// 手动停止分析：立即把 pending/detecting 任务置为 stopped，并通知正在运行的分析循环退出。
@@ -1555,7 +2004,7 @@ impl Service {
         Ok(todo)
     }
 
-    /// 手动改派关联项目：校验项目存在后更新路由元数据。
+    /// 手动改派关联项目：允许选择 1+ 个有效项目，或清空（`[]`）切回无项目分析。
     pub fn set_todo_projects(&self, id: &str, project_ids: &[String]) -> Result<Todo> {
         let mut cleaned: Vec<String> = Vec::new();
         for pid in project_ids {
@@ -1563,9 +2012,6 @@ impl Service {
             if !pid.is_empty() && !cleaned.iter().any(|x| x == pid) {
                 cleaned.push(pid.to_string());
             }
-        }
-        if cleaned.is_empty() {
-            return Err(CoreError::msg("请至少选择一个关联项目"));
         }
         let inner = self.lock();
         let existing = inner
@@ -1581,20 +2027,31 @@ impl Service {
                 .ok_or_else(|| CoreError::msg("所选项目不存在或已被删除，请刷新后重试"))?;
             matched.push(project.clone());
         }
-        let names: Vec<&str> = matched.iter().map(|p| p.name.as_str()).collect();
-        let primary_path = matched.first().map(|p| p.path.clone()).unwrap_or_default();
-        let reason = format!("已手动改派关联项目：{}", names.join("、"));
-        let terminal = matches!(existing.status.as_str(), "done" | "voided" | "ignored");
-        if terminal {
+        let (primary_path, routing_mode, reason) = if matched.is_empty() {
+            (
+                String::new(),
+                "unassigned",
+                "已清空关联项目，将基于对话上下文进行分析".to_string(),
+            )
+        } else {
+            let names: Vec<&str> = matched.iter().map(|p| p.name.as_str()).collect();
+            let path = matched.first().map(|p| p.path.clone()).unwrap_or_default();
+            (path, "manual", format!("已手动改派关联项目：{}", names.join("、")))
+        };
+        let keep_status = matches!(
+            existing.status.as_str(),
+            "done" | "voided" | "ignored" | "captured"
+        );
+        if keep_status {
             inner
                 .store
-                .set_todo_projects(id, &cleaned, &primary_path, "manual", &reason)
+                .set_todo_projects(id, &cleaned, &primary_path, routing_mode, &reason)
         } else {
             let todo = inner.store.reassign_todo_projects(
                 id,
                 &cleaned,
                 &primary_path,
-                "manual",
+                routing_mode,
                 &reason,
             )?;
             self.signal_cancel(id);
@@ -1773,7 +2230,11 @@ impl Service {
         if self.is_shutting_down() {
             return Ok(false);
         }
-        let has_key = self.vault.has(MODEL_API_KEY);
+        // 锁外独立校验「任务分析」模型是否已启用且就绪（与是否添加项目解耦）
+        let analyze_info = self.model_config_info();
+        if !analyze_info.analyze_enabled || !analyze_info.analyze_ready {
+            return Ok(false);
+        }
         let (
             todo,
             status_version,
@@ -1786,9 +2247,6 @@ impl Service {
             steer_state,
         ) = {
             let inner = self.lock();
-            if self.listening_block_reason(&inner, has_key).is_some() {
-                return Ok(false);
-            }
             let settings = inner.store.get_settings()?;
             let all_projects = inner.store.list_projects()?;
             let Some(todo) = inner.store.take_next_pending()? else {
@@ -1805,8 +2263,12 @@ impl Service {
                     matched.push(p.clone());
                 }
             }
-            // 安全防线（H4）：项目已被删除或未授权时，绝不回退挂载 todo.project_path 历史目录给 AI 读取
-            if matched.is_empty() {
+            // 安全防线（H4）：若任务明确绑定了历史项目/目录或因项目被删除被标记为 revoked，绝不静默分析或扩库，立即停止；
+            // 若任务本身未绑定任何项目（project_ids 与 project_path 均为空且非 revoked），允许进入 Stage 2 纯上下文或按需选项目分析。
+            let had_explicit_project_ref = !todo.project_ids.is_empty()
+                || !todo.project_path.trim().is_empty()
+                || todo.routing_mode == "revoked";
+            if had_explicit_project_ref && matched.is_empty() {
                 let _ = inner.store.stop_detection_if_active(&todo.id, status_version);
                 return Ok(true);
             }
@@ -1854,9 +2316,13 @@ impl Service {
         on_progress();
 
         let started = std::time::Instant::now();
-        // 在 `model_config_lock` 临界区内原子读取 `(model_settings, api_key)` 快照，杜绝与并发跨源切换产生撕裂态
-        let (model_settings, api_key_res) = match self.snapshot_model_config_and_key() {
-            Ok((ms, key)) => (ms, Ok(key)),
+        // 在 `model_config_lock` 临界区内原子读取任务分析模型的 `(model_settings, api_key)` 快照
+        let (model_settings, api_key_res) = match self.snapshot_analyze_model_and_key() {
+            Ok(Some((ms, key))) => (ms, Ok(key)),
+            Ok(None) => (
+                fail_closed_model_settings(),
+                Err(CoreError::msg("任务分析模型已停用，已中止本次分析")),
+            ),
             Err(err) => (fail_closed_model_settings(), Err(err)),
         };
         let outcome = match api_key_res {
@@ -1973,12 +2439,14 @@ impl Service {
                     });
                 }
                 if applied && expanded {
+                    // 重新读取最新项目列表，防止 Stage 2 运行期间已被删除的项目经旧快照回写到 todos（H4 TOCTOU）
+                    let fresh_projects = inner.store.list_projects().unwrap_or_default();
                     apply_escalation_update(
                         &inner.store,
                         &todo,
                         &accessed_files,
                         &report_md,
-                        &all_projects,
+                        &fresh_projects,
                     );
                 }
             }
@@ -2287,10 +2755,34 @@ impl Service {
         // 允许 5 分钟时钟偏差，避免服务端消息时间略超本机时钟时漏掉刚发出的回复
         let query_until_ms = until_ms.saturating_add(5 * 60 * 1000);
 
-        let (settings, model_settings, projects, bindings, cached_convs, todos, triage_logs, runs) = {
+        let (
+            settings,
+            model_settings,
+            model_config,
+            projects,
+            bindings,
+            cached_convs,
+            todos,
+            triage_logs,
+            runs,
+        ) = {
             let inner = self.lock();
             let settings = inner.store.get_settings()?;
-            let model_settings = inner.store.get_model_settings()?;
+            let model_config = inner.store.get_model_config().ok();
+            let model_settings = model_config
+                .as_ref()
+                .and_then(|cfg| {
+                    cfg.effective_analyze_slot()
+                        .or_else(|| cfg.effective_triage_slot())
+                        .and_then(|s| cfg.resolve_slot(s))
+                        .map(|(_, ms)| ms)
+                })
+                .unwrap_or_else(|| {
+                    inner
+                        .store
+                        .get_model_settings()
+                        .unwrap_or_else(|_| fail_closed_model_settings())
+                });
             let projects = inner.store.list_projects()?;
             let bindings = inner.store.list_bindings()?;
             let cached_convs = inner.store.list_conversations()?;
@@ -2334,6 +2826,7 @@ impl Service {
             (
                 settings,
                 model_settings,
+                model_config,
                 projects,
                 bindings,
                 cached_convs,
@@ -2578,6 +3071,7 @@ impl Service {
                 participant_alias_groups: &participant_alias_groups,
                 settings: &settings,
                 model_settings: &model_settings,
+                model_config: model_config.as_ref(),
                 all_projects: &projects,
             },
         );
@@ -2589,14 +3083,28 @@ impl Service {
         &self,
         input: &AuditTodoExportInput,
     ) -> Result<AuditExportResult> {
-        let (settings, model_settings, projects, bindings, todo, cached_convs, runs) = {
+        let (settings, model_settings, model_config, projects, bindings, todo, cached_convs, runs) = {
             let inner = self.lock();
             let todo = inner
                 .store
                 .get_todo(&input.todo_id)?
                 .ok_or_else(|| CoreError::msg("任务不存在"))?;
             let settings = inner.store.get_settings()?;
-            let model_settings = inner.store.get_model_settings()?;
+            let model_config = inner.store.get_model_config().ok();
+            let model_settings = model_config
+                .as_ref()
+                .and_then(|cfg| {
+                    cfg.effective_analyze_slot()
+                        .or_else(|| cfg.effective_triage_slot())
+                        .and_then(|s| cfg.resolve_slot(s))
+                        .map(|(_, ms)| ms)
+                })
+                .unwrap_or_else(|| {
+                    inner
+                        .store
+                        .get_model_settings()
+                        .unwrap_or_else(|_| fail_closed_model_settings())
+                });
             let projects = inner.store.list_projects()?;
             let bindings = inner.store.list_bindings()?;
             let cached_convs = inner.store.list_conversations()?;
@@ -2606,6 +3114,7 @@ impl Service {
             (
                 settings,
                 model_settings,
+                model_config,
                 projects,
                 bindings,
                 todo,
@@ -2773,6 +3282,7 @@ impl Service {
                 participant_alias_groups: &participant_alias_groups,
                 settings: &settings,
                 model_settings: &model_settings,
+                model_config: model_config.as_ref(),
                 all_projects: &projects,
             },
         );
@@ -3182,10 +3692,17 @@ fn apply_escalation_update(
     if !reason.is_empty() {
         reason.push('；');
     }
-    reason.push_str(&format!(
-        "分析时在当前项目未找到相关资料，已自动扩展全量项目库并命中：{}",
-        added_names.join("、")
-    ));
+    if todo.project_ids.is_empty() {
+        reason.push_str(&format!(
+            "任务分析时按需查阅全量项目库并命中：{}",
+            added_names.join("、")
+        ));
+    } else {
+        reason.push_str(&format!(
+            "分析时在当前项目未找到相关资料，已自动扩展全量项目库并命中：{}",
+            added_names.join("、")
+        ));
+    }
     let _ = store.set_todo_projects(&todo.id, &merged, &primary_path, mode, &reason);
 }
 
@@ -3249,6 +3766,7 @@ mod tests {
             completed_at: None,
             custom_prompt: String::new(),
             context_summary: String::new(),
+            recent_context: String::new(),
         }
     }
 
@@ -3376,6 +3894,7 @@ mod tests {
                 created_at: 1_000,
                 custom_prompt: String::new(),
                 context_summary: String::new(),
+                recent_context: String::new(),
                 usage: None,
                 usage_model: String::new(),
             })
@@ -3512,6 +4031,7 @@ mod tests {
             title: "接口报错".into(),
             project_ids: vec!["p_secret".into()],
             need_fallback: false,
+            needs_context: false,
             context_summary: String::new(),
             routing_mode: "fallback".into(),
             routing_reason: "模型尝试跨项目".into(),
@@ -3523,6 +4043,7 @@ mod tests {
             std::slice::from_ref(&bound_proj),
             &all_projects,
             false,
+            true,
             &batch,
             "single",
             "李四",
@@ -3532,6 +4053,7 @@ mod tests {
             &[],
             decision,
             &[],
+            "",
             None,
             "deepseek-flash",
         )

@@ -149,10 +149,13 @@ export function ProjectPicker({
     return projects.filter((p) => `${p.name} ${p.path} ${p.aliases.join(' ')}`.toLowerCase().includes(q));
   }, [projects, query]);
 
-  const dirty = selected.length !== currentIds.length || selected.some((id) => !currentIds.includes(id));
+  const hasDanglingRef =
+    todo.projectIds.length > currentIds.length || (currentIds.length === 0 && Boolean(todo.projectPath.trim()));
+  const dirty =
+    hasDanglingRef || selected.length !== currentIds.length || selected.some((id) => !currentIds.includes(id));
 
   const handleApply = async () => {
-    if (selected.length === 0 || saving) return;
+    if (saving) return;
     if (!dirty) {
       setOpen(false);
       return;
@@ -283,7 +286,7 @@ export function ProjectPicker({
 
             <div className="proj-popover-foot">
               <span className="proj-popover-hint">
-                {selected.length === 0 ? '至少选择一个项目' : `已选 ${selected.length} 个项目`}
+                {selected.length === 0 ? '不关联项目（纯对话分析）' : `已选 ${selected.length} 个项目`}
               </span>
               <div style={{ display: 'flex', gap: 6 }}>
                 <button type="button" className="btn sm ghost" disabled={saving} onClick={() => setOpen(false)}>
@@ -292,7 +295,7 @@ export function ProjectPicker({
                 <button
                   type="button"
                   className="btn sm primary"
-                  disabled={saving || selected.length === 0 || !dirty}
+                  disabled={saving || !dirty}
                   onClick={() => void handleApply()}
                 >
                   {saving ? '应用中...' : '应用选择'}

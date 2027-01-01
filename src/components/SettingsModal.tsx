@@ -32,6 +32,8 @@ import { useApp } from '../state';
 import type {
   AuditStats,
   ModelProbe,
+  ModelProviderInfo,
+  ModelSlotRef,
   PickDirectoryResult,
   RemoteModelInfo,
   SettingsTab,
@@ -48,10 +50,27 @@ import { ScrollArea } from './ScrollArea';
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'providers', label: '模型服务' },
-  { id: 'triage', label: '分诊与路由' },
+  { id: 'triage', label: '任务识别' },
   { id: 'source', label: '钉钉数据源' },
   { id: 'appearance', label: '外观与托盘' },
 ];
+
+const ANALYZE_DISABLED_VALUE = '__disabled__';
+const SLOT_SEP = '\u0000';
+
+function encodeSlotRef(slot: ModelSlotRef | null | undefined): string {
+  if (!slot || !slot.providerId || !slot.model) return '';
+  return `${slot.providerId}${SLOT_SEP}${slot.model}`;
+}
+
+function decodeSlotRef(raw: string): ModelSlotRef | null {
+  const idx = raw.indexOf(SLOT_SEP);
+  if (idx <= 0) return null;
+  const providerId = raw.slice(0, idx);
+  const model = raw.slice(idx + 1);
+  if (!providerId || !model) return null;
+  return { providerId, model };
+}
 
 function formatContextTokens(tokens: number | null | undefined): string {
   if (!tokens || tokens <= 0) return '';
@@ -76,16 +95,19 @@ function chatEndpointPreview(baseUrl: string): string {
 
 export function SettingsModal() {
   const open = useApp((s) => s.settingsOpen);
+  const loaded = useApp((s) => s.loaded);
   const tab = useApp((s) => s.settingsTab);
   const setTab = useApp((s) => s.setSettingsTab);
   const close = useApp((s) => s.closeSettings);
   const settings = useApp((s) => s.settings);
-  const model = useApp((s) => s.model);
+  const modelConfig = useApp((s) => s.modelConfig);
   const source = useApp((s) => s.source);
   const refreshingSource = useApp((s) => s.refreshingSource);
   const appVersion = useApp((s) => s.appVersion);
   const saveSettings = useApp((s) => s.saveSettings);
-  const saveModel = useApp((s) => s.saveModel);
+  const saveModelProvider = useApp((s) => s.saveModelProvider);
+  const deleteModelProvider = useApp((s) => s.deleteModelProvider);
+  const saveModelAllocation = useApp((s) => s.saveModelAllocation);
   const probeModel = useApp((s) => s.probeModel);
   const fetchRemoteModels = useApp((s) => s.fetchRemoteModels);
   const refreshSource = useApp((s) => s.refreshSource);
@@ -96,16 +118,20 @@ export function SettingsModal() {
   const [auditStats, setAuditStats] = useState<AuditStats | null>(null);
   const [clearingAudit, setClearingAudit] = useState(false);
 
-  // Model draft state
-  const [presetId, setPresetId] = useState(model.presetId);
-  const [baseUrl, setBaseUrl] = useState(model.baseUrl);
-  const [modelName, setModelName] = useState(model.model);
-  const [thinking, setThinking] = useState<ThinkingMode>(model.thinking);
-  const [timeoutSecs, setTimeoutSecs] = useState(String(model.timeoutSecs));
+  // Provider pool draft state (`null` means creating a new provider from a preset)
+  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(modelConfig.providers[0]?.id ?? null);
+  const [providerName, setProviderName] = useState(modelConfig.providers[0]?.name ?? 'DeepSeek');
+  const [presetId, setPresetId] = useState(modelConfig.providers[0]?.presetId ?? 'deepseek');
+  const [baseUrl, setBaseUrl] = useState(modelConfig.providers[0]?.baseUrl ?? 'https://api.deepseek.com');
+  const [enabledModels, setEnabledModels] = useState<string[]>(modelConfig.providers[0]?.models ?? ['deepseek-flash']);
+  const [thinking, setThinking] = useState<ThinkingMode>(modelConfig.providers[0]?.thinking ?? 'default');
+  const [timeoutSecs, setTimeoutSecs] = useState(String(modelConfig.providers[0]?.timeoutSecs ?? 120));
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [clearKey, setClearKey] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
+  const [savingAlloc, setSavingAlloc] = useState(false);
+  const [deletingProvider, setDeletingProvider] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeRes, setProbeRes] = useState<ModelProbe | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -120,16 +146,37 @@ export function SettingsModal() {
   const [savingSource, setSavingSource] = useState(false);
   const [resettingCursor, setResettingCursor] = useState(false);
   const wasOpenRef = useRef(false);
+  const hydratedLoadedRef = useRef(false);
   const confirmingActionRef = useRef(false);
   const probeReqRef = useRef(0);
   const modelsReqRef = useRef(0);
   const dirPickSessionRef = useRef(0);
 
-  const busyModal = savingModel || savingSource || clearingAudit || resettingCursor;
+  const modelBusy = savingModel || savingAlloc || deletingProvider;
+  const busyModal = modelBusy || savingSource || clearingAudit || resettingCursor;
+
+  const hydrateProviderDraft = (prov: ModelProviderInfo, resetRemote: boolean) => {
+    setSelectedProviderId(prov.id);
+    setProviderName(prov.name);
+    setPresetId(prov.presetId);
+    setBaseUrl(prov.baseUrl);
+    setEnabledModels(prov.models.length > 0 ? [...prov.models] : []);
+    setThinking(prov.thinking);
+    setTimeoutSecs(String(prov.timeoutSecs));
+    setApiKey('');
+    setShowKey(false);
+    setClearKey(false);
+    if (resetRemote) {
+      setProbeRes(null);
+      setRemoteModels([]);
+      setManualModel('');
+    }
+  };
 
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      hydratedLoadedRef.current = false;
       probeReqRef.current += 1;
       modelsReqRef.current += 1;
       dirPickSessionRef.current += 1;
@@ -139,21 +186,38 @@ export function SettingsModal() {
     }
     const justOpened = !wasOpenRef.current;
     wasOpenRef.current = true;
-    setPresetId(model.presetId);
-    setBaseUrl(model.baseUrl);
-    setModelName(model.model);
-    setThinking(model.thinking);
-    setTimeoutSecs(String(model.timeoutSecs));
-    setApiKey('');
-    setShowKey(false);
-    setClearKey(false);
-    // 仅在弹窗新打开时重置探测结果与拉取到的模型列表，保存模型后不再误清空
-    if (justOpened) {
-      setProbeRes(null);
-      setRemoteModels([]);
-      setManualModel('');
+    const justFinishedLoading = loaded && !hydratedLoadedRef.current;
+    if (loaded) {
+      hydratedLoadedRef.current = true;
     }
-  }, [open, model.presetId, model.baseUrl, model.model, model.thinking, model.timeoutSecs, model.hasKey]);
+    const selectedMissing =
+      selectedProviderId !== null && !modelConfig.providers.some((p) => p.id === selectedProviderId);
+    if (justOpened || justFinishedLoading || selectedMissing) {
+      const alloc = modelConfig.allocation;
+      const preferredId = alloc.advancedSplit
+        ? (alloc.triage?.providerId ?? alloc.analyze?.providerId ?? alloc.unified?.providerId)
+        : (alloc.unified?.providerId ?? alloc.triage?.providerId);
+      const target = modelConfig.providers.find((p) => p.id === preferredId) ?? modelConfig.providers[0];
+      if (target) {
+        hydrateProviderDraft(target, true);
+      } else {
+        const fallbackPreset = presetById('deepseek');
+        setSelectedProviderId(null);
+        setProviderName(fallbackPreset.name);
+        setPresetId(fallbackPreset.id);
+        setBaseUrl(fallbackPreset.baseUrl);
+        setEnabledModels(fallbackPreset.defaultModel ? [fallbackPreset.defaultModel] : []);
+        setThinking('default');
+        setTimeoutSecs('120');
+        setApiKey('');
+        setShowKey(false);
+        setClearKey(false);
+        setProbeRes(null);
+        setRemoteModels([]);
+        setManualModel('');
+      }
+    }
+  }, [open, loaded, selectedProviderId, modelConfig.providers, modelConfig.allocation]);
 
   useEffect(() => {
     if (!open) return;
@@ -188,19 +252,36 @@ export function SettingsModal() {
   }, [open, close, busyModal]);
 
   const activePreset = presetById(presetId);
+  const currentSavedProvider = selectedProviderId
+    ? (modelConfig.providers.find((p) => p.id === selectedProviderId) ?? null)
+    : null;
   const endpointPreview = chatEndpointPreview(baseUrl);
-  const sameOriginAsSaved = sameApiOrigin(model.baseUrl, baseUrl);
-  const storedKeyApplies = Boolean(model.hasKey) && sameOriginAsSaved;
-  const keyReady = (storedKeyApplies && !clearKey) || Boolean(apiKey.trim()) || isLoopbackBaseUrl(baseUrl);
+  const sameOriginAsSaved = currentSavedProvider ? sameApiOrigin(currentSavedProvider.baseUrl, baseUrl) : false;
+  const storedKeyApplies = Boolean(currentSavedProvider?.hasKey) && sameOriginAsSaved;
 
   const remoteCtxMap = useMemo(() => new Map(remoteModels.map((m) => [m.id, m.contextTokens])), [remoteModels]);
 
   const modelChoices = useMemo(
-    () =>
-      Array.from(
-        new Set([...remoteModels.map((m) => m.id), ...activePreset.models, ...(modelName ? [modelName] : [])]),
-      ),
-    [remoteModels, activePreset.models, modelName],
+    () => Array.from(new Set([...enabledModels, ...remoteModels.map((m) => m.id), ...activePreset.models])),
+    [enabledModels, remoteModels, activePreset.models],
+  );
+
+  const allocOptions = useMemo(() => {
+    const list: { value: string; label: string }[] = [];
+    for (const p of modelConfig.providers) {
+      for (const m of p.models) {
+        list.push({
+          value: encodeSlotRef({ providerId: p.id, model: m }),
+          label: `${p.name} / ${m}`,
+        });
+      }
+    }
+    return list;
+  }, [modelConfig.providers]);
+
+  const analyzeOptions = useMemo(
+    () => [...allocOptions, { value: ANALYZE_DISABLED_VALUE, label: '暂不启用（仅生成任务）' }],
+    [allocOptions],
   );
 
   if (!open) return null;
@@ -210,16 +291,35 @@ export function SettingsModal() {
     close();
   };
 
-  const selectPreset = (id: string) => {
-    const p = presetById(id);
-    // 切换服务商时立即清空已输入 Key 并作废在途探活/拉模型请求，严禁将 A 厂商 Key 带入 B 厂商
+  const selectSavedProvider = (prov: ModelProviderInfo) => {
     probeReqRef.current += 1;
     modelsReqRef.current += 1;
     setProbing(false);
     setFetchingModels(false);
+    hydrateProviderDraft(prov, true);
+  };
+
+  const selectPreset = (id: string) => {
+    const p = presetById(id);
+    // 若该非自定义服务商已在配置池中保存，直接切到它；否则新建一条独立配置档草稿，绝不覆盖已有服务商 Key
+    if (p.id !== 'compatible') {
+      const existing = modelConfig.providers.find((x) => x.presetId === p.id);
+      if (existing) {
+        selectSavedProvider(existing);
+        return;
+      }
+    }
+    probeReqRef.current += 1;
+    modelsReqRef.current += 1;
+    setProbing(false);
+    setFetchingModels(false);
+    setSelectedProviderId(null);
+    setProviderName(p.name);
     setPresetId(p.id);
     setBaseUrl(p.baseUrl);
-    setModelName(p.defaultModel || '');
+    setEnabledModels(p.defaultModel ? [p.defaultModel] : []);
+    setThinking(p.id === 'ollama' ? 'disabled' : 'default');
+    setTimeoutSecs(p.id === 'ollama' ? '90' : '120');
     setApiKey('');
     setClearKey(false);
     setShowKey(false);
@@ -228,10 +328,23 @@ export function SettingsModal() {
     setManualModel('');
   };
 
+  const toggleModelEnabled = (id: string) => {
+    setEnabledModels((prev) => {
+      if (prev.includes(id)) {
+        if (prev.length <= 1) {
+          toast('每个服务商至少保留 1 个可用模型', 'warning');
+          return prev;
+        }
+        return prev.filter((x) => x !== id);
+      }
+      return [...prev, id];
+    });
+  };
+
   const addManualModel = () => {
     const id = manualModel.trim();
     if (!id) return;
-    setModelName(id);
+    setEnabledModels((prev) => (prev.includes(id) ? prev : [...prev, id]));
     setManualModel('');
   };
 
@@ -252,21 +365,31 @@ export function SettingsModal() {
   const handleSaveModel = async () => {
     const parsedTimeout = parseIntegerInRange(timeoutSecs, 15, 600, '单轮超时');
     if (parsedTimeout === null) return;
+    if (enabledModels.length === 0) {
+      toast('请至少启用或添加一个可用模型', 'error');
+      return;
+    }
+    const prevIds = new Set(modelConfig.providers.map((p) => p.id));
     setSavingModel(true);
     try {
-      const saved = await saveModel({
+      const savedCfg = await saveModelProvider({
+        id: selectedProviderId,
+        name: providerName.trim() || activePreset.name,
         presetId,
         baseUrl: baseUrl.trim(),
-        model: modelName.trim(),
+        models: enabledModels,
         thinking,
         timeoutSecs: parsedTimeout,
         apiKey: apiKey.trim() || undefined,
-        clearKey: clearKey || (!sameOriginAsSaved && !apiKey.trim()),
+        clearKey: clearKey || (Boolean(currentSavedProvider) && !sameOriginAsSaved && !apiKey.trim()),
       });
-      setTimeoutSecs(String(saved.timeoutSecs));
-      setApiKey('');
-      setClearKey(false);
-      setShowKey(false);
+      const targetProv =
+        (selectedProviderId ? savedCfg.providers.find((p) => p.id === selectedProviderId) : null) ??
+        savedCfg.providers.find((p) => !prevIds.has(p.id)) ??
+        savedCfg.providers[savedCfg.providers.length - 1];
+      if (targetProv) {
+        hydrateProviderDraft(targetProv, false);
+      }
     } catch (e) {
       toast(String(e), 'error');
     } finally {
@@ -274,17 +397,89 @@ export function SettingsModal() {
     }
   };
 
+  const handleDeleteProvider = async () => {
+    if (!currentSavedProvider || modelConfig.providers.length <= 1 || deletingProvider || confirmingActionRef.current) {
+      return;
+    }
+    confirmingActionRef.current = true;
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog({
+        title: '删除模型服务商',
+        message: `确定删除「${currentSavedProvider.name}」及其本机加密保存的 API Key 吗？`,
+        confirmLabel: '删除',
+        tone: 'danger',
+      });
+    } finally {
+      confirmingActionRef.current = false;
+    }
+    if (!confirmed) return;
+    setDeletingProvider(true);
+    try {
+      const nextCfg = await deleteModelProvider(currentSavedProvider.id);
+      const fallback = nextCfg.providers[0];
+      if (fallback) {
+        hydrateProviderDraft(fallback, true);
+      }
+    } catch (e) {
+      toast(String(e), 'error');
+    } finally {
+      setDeletingProvider(false);
+    }
+  };
+
+  const updateAllocation = async (next: {
+    advancedSplit: boolean;
+    unified?: ModelSlotRef | null;
+    triage?: ModelSlotRef | null;
+    analyze?: ModelSlotRef | null;
+  }) => {
+    setSavingAlloc(true);
+    try {
+      await saveModelAllocation(next);
+    } catch (e) {
+      toast(String(e), 'error');
+    } finally {
+      setSavingAlloc(false);
+    }
+  };
+
+  const handleToggleAdvancedSplit = (checked: boolean) => {
+    const alloc = modelConfig.allocation;
+    const firstSlot = decodeSlotRef(allocOptions[0]?.value ?? '');
+    if (checked) {
+      const nextTriage = alloc.triage ?? alloc.unified ?? firstSlot;
+      const nextAnalyze = alloc.analyze === null ? null : (alloc.analyze ?? alloc.unified ?? firstSlot);
+      void updateAllocation({
+        advancedSplit: true,
+        unified: alloc.unified ?? firstSlot,
+        triage: nextTriage,
+        analyze: nextAnalyze,
+      });
+    } else {
+      const nextUnified = alloc.analyze ?? alloc.triage ?? alloc.unified ?? firstSlot;
+      void updateAllocation({
+        advancedSplit: false,
+        unified: nextUnified,
+        triage: alloc.triage,
+        analyze: alloc.analyze,
+      });
+    }
+  };
+
   const handleProbe = async () => {
     const parsedTimeout = parseIntegerInRange(timeoutSecs, 15, 600, '单轮超时');
     if (parsedTimeout === null) return;
+    const probeModelId = enabledModels[0] || manualModel.trim();
     const reqId = ++probeReqRef.current;
     setProbing(true);
     setProbeRes(null);
     try {
       const res = await probeModel({
+        providerId: selectedProviderId ?? undefined,
         presetId,
         baseUrl: baseUrl.trim(),
-        model: modelName.trim(),
+        model: probeModelId,
         timeoutSecs: parsedTimeout,
         apiKey: apiKey.trim() || undefined,
         ignoreStoredKey: clearKey || !sameOriginAsSaved,
@@ -306,6 +501,7 @@ export function SettingsModal() {
     setFetchingModels(true);
     try {
       const list = await fetchRemoteModels({
+        providerId: selectedProviderId ?? undefined,
         presetId,
         baseUrl: baseUrl.trim(),
         apiKey: apiKey.trim() || undefined,
@@ -412,252 +608,401 @@ export function SettingsModal() {
 
         <div className="settings-modal-body">
           {tab === 'providers' && (
-            <div className="provider-layout">
-              <ScrollArea layout="fill" visibility="subtle" viewportClassName="provider-list">
-                <div className="provider-section-label">当前模型服务</div>
-                <button type="button" className="selected">
-                  <span className="provider-item-head">
-                    <span className={`provider-dot ${keyReady ? 'ok' : 'warn'}`} />
-                    <strong>{activePreset.name}</strong>
-                  </span>
-                  <small>{model.model || '未选择模型'}</small>
-                </button>
+            <div className="providers-tab-shell">
+              {/* 样式 2：紧贴 Tab 下方的极简一行模型分配细条 */}
+              <div className="model-alloc-bar">
+                <span className="model-alloc-title">模型分配</span>
 
-                <div className="preset-buttons">
-                  <div className="preset-label">新增 / 切换服务商</div>
-                  {PROVIDER_PRESETS.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className={presetId === p.id ? 'selected' : ''}
-                      onClick={() => selectPreset(p.id)}
-                      title={p.hint}
-                    >
-                      <Plus size={12} />
-                      <span>{p.name}</span>
-                      <span className="preset-tag">{p.tag}</span>
-                    </button>
-                  ))}
-                </div>
-              </ScrollArea>
-
-              <ScrollArea layout="fill" viewportClassName="provider-form">
-                <div className="field-pair">
-                  <label>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                      服务商
-                      <InfoTip text={activePreset.hint} />
-                    </span>
-                    <input className="mono" value={activePreset.name} readOnly />
-                  </label>
-                  <label>
-                    思考强度
-                    <Select
-                      variant="block"
-                      ariaLabel="思考强度"
-                      value={thinking}
-                      onChange={(v) => setThinking(v as ThinkingMode)}
-                      options={THINKING_OPTIONS}
-                    />
-                  </label>
-                </div>
-
-                <div className="secret-field">
-                  <div className="secret-field-head">
-                    <span className="secret-field-label">
-                      API Key
-                      <span className="field-hint">
-                        ·{' '}
-                        {clearKey
-                          ? '保存后清除'
-                          : storedKeyApplies
-                            ? '已保存'
-                            : isLoopbackBaseUrl(baseUrl) || !activePreset.needsKey
-                              ? '可留空'
-                              : model.hasKey && !sameOriginAsSaved
-                                ? '跨服务商需重填'
-                                : '未保存'}
-                      </span>
-                      <InfoTip text="API Key 使用 AES-256-GCM 加密保存在本机，不会回显，也不写入设置文件；切换不同服务商地址后旧 Key 不会跨源复用。" />
-                    </span>
+                {!modelConfig.allocation.advancedSplit ? (
+                  <div className="model-alloc-group single">
+                    <span className="model-alloc-label">任务识别 + 任务分析</span>
+                    <div className="model-alloc-select">
+                      <Select
+                        variant="block"
+                        ariaLabel="任务识别 + 任务分析模型"
+                        disabled={modelBusy || allocOptions.length === 0}
+                        value={encodeSlotRef(modelConfig.allocation.unified)}
+                        onChange={(v) => {
+                          const slot = decodeSlotRef(v);
+                          if (!slot) return;
+                          const alloc = modelConfig.allocation;
+                          const unifiedKey = encodeSlotRef(alloc.unified);
+                          const unsplitDefaults =
+                            encodeSlotRef(alloc.triage) === unifiedKey && encodeSlotRef(alloc.analyze) === unifiedKey;
+                          void updateAllocation({
+                            advancedSplit: false,
+                            unified: slot,
+                            triage: unsplitDefaults ? slot : alloc.triage,
+                            analyze: unsplitDefaults ? slot : alloc.analyze,
+                          });
+                        }}
+                        options={allocOptions}
+                        placeholder="请先保存模型服务"
+                      />
+                    </div>
                   </div>
-                  <div className="secret-input-wrap">
-                    <input
-                      type={showKey ? 'text' : 'password'}
-                      className="mono"
-                      autoComplete="off"
-                      value={apiKey}
-                      onChange={(e) => {
-                        setApiKey(e.target.value);
-                        if (e.target.value) setClearKey(false);
-                      }}
-                      placeholder={
-                        clearKey
-                          ? '保存后清除'
-                          : storedKeyApplies
-                            ? '留空则保持不变'
-                            : isLoopbackBaseUrl(baseUrl) || !activePreset.needsKey
-                              ? '可留空'
-                              : 'sk-...'
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="icon-btn secret-toggle-btn"
-                      title={showKey ? '隐藏 API Key' : '显示 API Key'}
-                      aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
-                      onClick={() => setShowKey((v) => !v)}
-                    >
-                      {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                ) : (
+                  <div className="model-alloc-group split">
+                    <div className="model-alloc-slot">
+                      <span className="model-alloc-label">任务识别</span>
+                      <div className="model-alloc-select">
+                        <Select
+                          variant="block"
+                          ariaLabel="任务识别模型"
+                          disabled={modelBusy || allocOptions.length === 0}
+                          value={encodeSlotRef(modelConfig.allocation.triage)}
+                          onChange={(v) => {
+                            const slot = decodeSlotRef(v);
+                            if (!slot) return;
+                            void updateAllocation({
+                              advancedSplit: true,
+                              unified: modelConfig.allocation.unified,
+                              triage: slot,
+                              analyze: modelConfig.allocation.analyze,
+                            });
+                          }}
+                          options={allocOptions}
+                          placeholder="选择识别模型"
+                        />
+                      </div>
+                    </div>
+                    <div className="model-alloc-slot">
+                      <span className="model-alloc-label">任务分析</span>
+                      <div className="model-alloc-select">
+                        <Select
+                          variant="block"
+                          ariaLabel="任务分析模型"
+                          disabled={modelBusy || allocOptions.length === 0}
+                          value={
+                            modelConfig.allocation.analyze
+                              ? encodeSlotRef(modelConfig.allocation.analyze)
+                              : ANALYZE_DISABLED_VALUE
+                          }
+                          onChange={(v) => {
+                            const slot = v === ANALYZE_DISABLED_VALUE ? null : decodeSlotRef(v);
+                            void updateAllocation({
+                              advancedSplit: true,
+                              unified: modelConfig.allocation.unified,
+                              triage: modelConfig.allocation.triage,
+                              analyze: slot,
+                            });
+                          }}
+                          options={analyzeOptions}
+                          placeholder="选择分析模型"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="model-alloc-adv">
+                  <span className="model-alloc-adv-label">高级设置</span>
+                  <Toggle
+                    checked={modelConfig.allocation.advancedSplit}
+                    onChange={handleToggleAdvancedSplit}
+                    disabled={modelBusy || allocOptions.length === 0}
+                    label="高级设置"
+                  />
+                </div>
+              </div>
+
+              <div className="provider-layout">
+                <ScrollArea layout="fill" visibility="subtle" viewportClassName="provider-list">
+                  <div className="provider-section-label">当前模型服务</div>
+                  {modelConfig.providers.map((prov) => {
+                    const isSelected = selectedProviderId === prov.id;
+                    const needsKey = prov.requiresKey ?? !isLoopbackBaseUrl(prov.baseUrl);
+                    const ready = Boolean(prov.baseUrl.trim() && prov.models.length > 0 && (prov.hasKey || !needsKey));
+                    const sub =
+                      prov.models.length > 1
+                        ? `${prov.models[0]} 等 ${prov.models.length} 个`
+                        : prov.models[0] || '未选择模型';
+                    return (
+                      <button
+                        key={prov.id}
+                        type="button"
+                        className={isSelected ? 'selected' : ''}
+                        disabled={modelBusy}
+                        onClick={() => selectSavedProvider(prov)}
+                      >
+                        <span className="provider-item-head">
+                          <span className={`provider-dot ${ready ? 'ok' : 'warn'}`} />
+                          <strong>{prov.name}</strong>
+                        </span>
+                        <small>{sub}</small>
+                      </button>
+                    );
+                  })}
+                  {selectedProviderId === null && (
+                    <button type="button" className="selected">
+                      <span className="provider-item-head">
+                        <span className="provider-dot warn" />
+                        <strong>{providerName.trim() || activePreset.name}（待保存）</strong>
+                      </span>
+                      <small>{enabledModels[0] || '未选择模型'}</small>
                     </button>
-                    {storedKeyApplies && !clearKey && (
+                  )}
+
+                  <div className="preset-buttons">
+                    <div className="preset-label">新增 / 切换服务商</div>
+                    {PROVIDER_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={selectedProviderId === null && presetId === p.id ? 'selected' : ''}
+                        disabled={modelBusy}
+                        onClick={() => selectPreset(p.id)}
+                        title={p.hint}
+                      >
+                        <Plus size={12} />
+                        <span>{p.name}</span>
+                        <span className="preset-tag">{p.tag}</span>
+                      </button>
+                    ))}
+                  </div>
+                </ScrollArea>
+
+                <ScrollArea layout="fill" viewportClassName="provider-form">
+                  <div className="field-pair">
+                    <label>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                        服务商
+                        <InfoTip text={activePreset.hint} />
+                      </span>
+                      <input
+                        className="input"
+                        value={providerName}
+                        onChange={(e) => setProviderName(e.target.value)}
+                        placeholder={activePreset.name}
+                      />
+                    </label>
+                    <label>
+                      思考强度
+                      <Select
+                        variant="block"
+                        ariaLabel="思考强度"
+                        value={thinking}
+                        onChange={(v) => setThinking(v as ThinkingMode)}
+                        options={THINKING_OPTIONS}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="secret-field">
+                    <div className="secret-field-head">
+                      <span className="secret-field-label">
+                        API Key
+                        <span className="field-hint">
+                          ·{' '}
+                          {clearKey
+                            ? '保存后清除'
+                            : storedKeyApplies
+                              ? '已保存'
+                              : isLoopbackBaseUrl(baseUrl) || !activePreset.needsKey
+                                ? '可留空'
+                                : currentSavedProvider?.hasKey && !sameOriginAsSaved
+                                  ? '跨服务商需重填'
+                                  : '未保存'}
+                        </span>
+                        <InfoTip text="API Key 使用 AES-256-GCM 加密保存在本机，按服务商独立隔离，不会回显也不写入设置文件；修改不同服务商地址后旧 Key 不会跨源复用。" />
+                      </span>
+                    </div>
+                    <div className="secret-input-wrap">
+                      <input
+                        type={showKey ? 'text' : 'password'}
+                        className="mono"
+                        autoComplete="off"
+                        value={apiKey}
+                        onChange={(e) => {
+                          setApiKey(e.target.value);
+                          if (e.target.value) setClearKey(false);
+                        }}
+                        placeholder={
+                          clearKey
+                            ? '保存后清除'
+                            : storedKeyApplies
+                              ? '留空则保持不变'
+                              : isLoopbackBaseUrl(baseUrl) || !activePreset.needsKey
+                                ? '可留空'
+                                : 'sk-...'
+                        }
+                      />
                       <button
                         type="button"
-                        className="btn"
-                        onClick={() => {
-                          setApiKey('');
-                          setClearKey(true);
-                        }}
+                        className="icon-btn secret-toggle-btn"
+                        title={showKey ? '隐藏 API Key' : '显示 API Key'}
+                        aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
+                        onClick={() => setShowKey((v) => !v)}
                       >
-                        清除
+                        {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
                       </button>
+                      {storedKeyApplies && !clearKey && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setApiKey('');
+                            setClearKey(true);
+                          }}
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
+                    {clearKey && (
+                      <div className="secret-meta warn">
+                        <span>保存后将清除本机已保存的 API Key</span>
+                        <button type="button" className="text-button" onClick={() => setClearKey(false)}>
+                          撤销
+                        </button>
+                      </div>
                     )}
                   </div>
-                  {clearKey && (
-                    <div className="secret-meta warn">
-                      <span>保存后将清除本机已保存的 API Key</span>
-                      <button type="button" className="text-button" onClick={() => setClearKey(false)}>
-                        撤销
+
+                  <label>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                      Base URL
+                      {endpointPreview && <InfoTip text={`OpenAI 兼容接口地址，实际请求：${endpointPreview}`} />}
+                    </span>
+                    <input
+                      className="input mono"
+                      value={baseUrl}
+                      onChange={(e) => {
+                        const nextUrl = e.target.value;
+                        probeReqRef.current += 1;
+                        modelsReqRef.current += 1;
+                        setProbing(false);
+                        setFetchingModels(false);
+                        if (apiKey && !sameApiOrigin(baseUrl, nextUrl)) {
+                          setApiKey('');
+                          setShowKey(false);
+                        }
+                        setBaseUrl(nextUrl);
+                        if (!currentSavedProvider || !sameApiOrigin(currentSavedProvider.baseUrl, nextUrl)) {
+                          setClearKey(false);
+                        }
+                      }}
+                      placeholder="https://api.deepseek.com"
+                    />
+                  </label>
+
+                  <section className="models-section">
+                    <div className="models-section-head">
+                      <span className="models-section-title">
+                        可用模型
+                        <span className="count-tag">
+                          {enabledModels.length}/{modelChoices.length}
+                        </span>
+                      </span>
+                      <span className="spacer" />
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={fetchingModels || !baseUrl.trim()}
+                        onClick={() => void handleFetchModels()}
+                      >
+                        <RefreshCw size={12} className={fetchingModels ? 'spin' : ''} />
+                        {fetchingModels ? '拉取中...' : '拉取模型列表'}
                       </button>
                     </div>
-                  )}
-                </div>
+                    <div className="enabled-models">
+                      {modelChoices.length === 0 && <div className="models-empty">暂无可用模型</div>}
+                      {modelChoices.map((id) => {
+                        const checked = enabledModels.includes(id);
+                        const ctxLabel = formatContextTokens(remoteCtxMap.get(id));
+                        return (
+                          <div key={id} className={`model-card${checked ? ' is-default' : ''}`}>
+                            <div className="model-row">
+                              <button
+                                type="button"
+                                className="model-pick"
+                                title={checked ? '点击取消勾选该模型' : '点击勾选加入顶部模型分配候选'}
+                                onClick={() => toggleModelEnabled(id)}
+                              >
+                                <span className={`model-radio model-check${checked ? ' on' : ''}`}>
+                                  {checked && <Check size={10} />}
+                                </span>
+                                <span className="model-id mono">{id}</span>
+                                {ctxLabel && <span className="model-cap-tag remote">{ctxLabel}</span>}
+                                {activePreset.supportsThinking && <span className="model-cap-tag accent">思考</span>}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      <div className="manual-model-row">
+                        <input
+                          className="input mono"
+                          value={manualModel}
+                          onChange={(e) => setManualModel(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              addManualModel();
+                            }
+                          }}
+                          placeholder={`手动添加模型，如 ${activePreset.placeholderModel || 'model-id'}`}
+                        />
+                        <button type="button" className="btn sm" onClick={addManualModel}>
+                          添加
+                        </button>
+                      </div>
+                    </div>
+                  </section>
 
-                <label>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                    Base URL
-                    {endpointPreview && <InfoTip text={`OpenAI 兼容接口地址，实际请求：${endpointPreview}`} />}
-                  </span>
-                  <input
-                    className="input mono"
-                    value={baseUrl}
-                    onChange={(e) => {
-                      const nextUrl = e.target.value;
-                      probeReqRef.current += 1;
-                      modelsReqRef.current += 1;
-                      setProbing(false);
-                      setFetchingModels(false);
-                      if (apiKey && !sameApiOrigin(baseUrl, nextUrl)) {
-                        setApiKey('');
-                        setShowKey(false);
-                      }
-                      setBaseUrl(nextUrl);
-                      if (!sameApiOrigin(model.baseUrl, nextUrl)) {
-                        setClearKey(false);
-                      }
-                    }}
-                    placeholder="https://api.deepseek.com"
-                  />
-                </label>
+                  <div className="field-pair">
+                    <label>
+                      单轮超时（秒）
+                      <input
+                        type="number"
+                        min={15}
+                        max={600}
+                        className="input"
+                        value={timeoutSecs}
+                        onChange={(e) => setTimeoutSecs(e.target.value)}
+                      />
+                    </label>
+                  </div>
 
-                <section className="models-section">
-                  <div className="models-section-head">
-                    <span className="models-section-title">
-                      可用模型
-                      <span className="count-tag">{modelChoices.length}</span>
-                    </span>
+                  <div className="form-actions">
+                    {currentSavedProvider && modelConfig.providers.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn danger"
+                        disabled={modelBusy}
+                        onClick={() => void handleDeleteProvider()}
+                      >
+                        <Trash2 size={13} />
+                        {deletingProvider ? '删除中...' : '删除服务商'}
+                      </button>
+                    )}
+                    {probeRes && (
+                      <span className={`probe-result ${probeRes.ok ? 'ok' : 'fail'}`} title={probeRes.message}>
+                        {probeRes.ok && <CheckCircle2 size={13} />}
+                        {probeRes.message}
+                        {probeRes.latencyMs ? `（${probeRes.latencyMs}ms）` : ''}
+                      </span>
+                    )}
                     <span className="spacer" />
                     <button
                       type="button"
-                      className="btn sm"
-                      disabled={fetchingModels || !baseUrl.trim()}
-                      onClick={() => void handleFetchModels()}
+                      className="btn"
+                      disabled={probing || modelBusy}
+                      onClick={() => void handleProbe()}
                     >
-                      <RefreshCw size={12} className={fetchingModels ? 'spin' : ''} />
-                      {fetchingModels ? '拉取中...' : '拉取模型列表'}
+                      {probing ? '测试中...' : '测试连通性'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={modelBusy}
+                      onClick={() => void handleSaveModel()}
+                    >
+                      {savingModel ? '保存中...' : '保存服务商配置'}
                     </button>
                   </div>
-                  <div className="enabled-models">
-                    {modelChoices.length === 0 && <div className="models-empty">暂无可用模型</div>}
-                    {modelChoices.map((id) => {
-                      const selected = modelName === id;
-                      const ctxLabel = formatContextTokens(remoteCtxMap.get(id));
-                      return (
-                        <div key={id} className={`model-card${selected ? ' is-default' : ''}`}>
-                          <div className="model-row">
-                            <button
-                              type="button"
-                              className="model-pick"
-                              title={selected ? '当前默认模型' : '设为默认模型'}
-                              onClick={() => setModelName(id)}
-                            >
-                              <span className={`model-radio${selected ? ' on' : ''}`}>
-                                {selected && <Check size={10} />}
-                              </span>
-                              <span className="model-id mono">{id}</span>
-                              {ctxLabel && <span className="model-cap-tag remote">{ctxLabel}</span>}
-                              {activePreset.supportsThinking && <span className="model-cap-tag accent">思考</span>}
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                    <div className="manual-model-row">
-                      <input
-                        className="input mono"
-                        value={manualModel}
-                        onChange={(e) => setManualModel(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            addManualModel();
-                          }
-                        }}
-                        placeholder={`手动添加模型，如 ${activePreset.placeholderModel || 'model-id'}`}
-                      />
-                      <button type="button" className="btn sm" onClick={addManualModel}>
-                        添加
-                      </button>
-                    </div>
-                  </div>
-                </section>
-
-                <div className="field-pair">
-                  <label>
-                    单轮超时（秒）
-                    <input
-                      type="number"
-                      min={15}
-                      max={600}
-                      className="input"
-                      value={timeoutSecs}
-                      onChange={(e) => setTimeoutSecs(e.target.value)}
-                    />
-                  </label>
-                </div>
-
-                <div className="form-actions">
-                  {probeRes && (
-                    <span className={`probe-result ${probeRes.ok ? 'ok' : 'fail'}`} title={probeRes.message}>
-                      {probeRes.ok && <CheckCircle2 size={13} />}
-                      {probeRes.message}
-                      {probeRes.latencyMs ? `（${probeRes.latencyMs}ms）` : ''}
-                    </span>
-                  )}
-                  <span className="spacer" />
-                  <button type="button" className="btn" disabled={probing} onClick={() => void handleProbe()}>
-                    {probing ? '测试中...' : '测试连通性'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={savingModel}
-                    onClick={() => void handleSaveModel()}
-                  >
-                    {savingModel ? '保存中...' : '保存模型配置'}
-                  </button>
-                </div>
-              </ScrollArea>
+                </ScrollArea>
+              </div>
             </div>
           )}
 
@@ -667,19 +1012,19 @@ export function SettingsModal() {
                 <div className="section-head">
                   <h2 className="section-title">
                     <Sparkles size={16} style={{ color: 'var(--accent)' }} />
-                    AI 分诊、兜底路由与讨论归并
+                    任务识别、项目兜底与讨论归并
                   </h2>
                 </div>
 
                 <div className="setting-toggle-row">
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                    <span style={{ fontWeight: 600 }}>允许全量项目库兜底路由</span>
-                    <InfoTip text="当会话未绑定项目或关联项目里找不到相关资料时，让 AI 查看所有项目名、别名和备注进行跨库定位。" />
+                    <span style={{ fontWeight: 600 }}>允许全量项目库按需兜底</span>
+                    <InfoTip text="当会话未绑定项目或关联项目里找不到相关资料时，允许任务分析阶段按需查阅所有项目名、别名和备注并展开检索。" />
                   </div>
                   <Toggle
                     checked={settings.fallbackAllProjects}
                     onChange={(v) => void saveSettings({ fallbackAllProjects: v })}
-                    label="允许全量项目库兜底路由"
+                    label="允许全量项目库按需兜底"
                   />
                 </div>
 
@@ -709,8 +1054,9 @@ export function SettingsModal() {
 
                 <div className="routing-banner" style={{ marginTop: 12 }}>
                   <span>
-                    数据外传提示：使用云端模型时，AI 分诊会附带当前会话近 1 小时内最多 40 条非机器人聊天记录（含未
-                    @你的成员发言）作为上下文；代码分析阶段仅读取已授权项目目录内的非隐藏文件。
+                    数据外传提示：使用云端模型时，任务识别阶段会附带当前会话近 1 小时内最多 30 条（本机模型 24
+                    条）非机器人聊天记录作为上下文；任务分析阶段在依赖前文时会附带近 30 分钟内最多 12
+                    条一手原始上下文，且仅读取已授权项目目录内的非隐藏文件。
                   </span>
                 </div>
               </section>

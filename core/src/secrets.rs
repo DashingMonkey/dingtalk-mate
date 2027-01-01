@@ -23,6 +23,16 @@ use crate::error::{CoreError, Result};
 
 pub const MODEL_API_KEY: &str = "model_api_key";
 
+/// 为多服务商配置池生成独立的凭据库 Key 名：默认旧服务商 `default` 复用 `model_api_key` 以无缝兼容历史数据。
+pub fn provider_api_key_name(provider_id: &str) -> String {
+    let trimmed = provider_id.trim();
+    if trimmed.is_empty() || trimmed == crate::model::DEFAULT_MODEL_PROVIDER_ID {
+        MODEL_API_KEY.to_string()
+    } else {
+        format!("model_api_key:{trimmed}")
+    }
+}
+
 const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 const MAX_ENTRIES_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const ENTRY_V2_PREFIX: &str = "v2:";

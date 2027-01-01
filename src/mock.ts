@@ -7,9 +7,14 @@ import type {
   Binding,
   BindingSaveInput,
   Bootstrap,
+  ModelAllocationInput,
+  ModelConfigInfo,
   ModelInfo,
   ModelProbe,
+  ModelProviderInfo,
+  ModelProviderSaveInput,
   ModelSaveInput,
+  ModelSlotRef,
   Project,
   ProjectSaveInput,
   RemoteModelInfo,
@@ -19,7 +24,7 @@ import type {
   TodoImageData,
 } from '../shared/api';
 import type { RpcMethod } from '../shared/methods';
-import { isLoopbackBaseUrl, sameApiOrigin } from './lib';
+import { isLoopbackBaseUrl, presetById, sameApiOrigin } from './lib';
 
 const now = Date.now();
 
@@ -409,11 +414,100 @@ ORDER BY total_received DESC;`,
     hasKey: true,
     requiresKey: true,
   },
+  modelConfig: {
+    providers: [
+      {
+        id: 'default',
+        name: 'DeepSeek',
+        presetId: 'deepseek',
+        baseUrl: 'https://api.deepseek.com',
+        models: ['deepseek-flash', 'deepseek-v4-pro'],
+        thinking: 'default',
+        maxRounds: 24,
+        timeoutSecs: 120,
+        hasKey: true,
+        requiresKey: true,
+      },
+      {
+        id: 'prov_ollama',
+        name: 'Ollama (本地)',
+        presetId: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        models: ['qwen3:8b'],
+        thinking: 'disabled',
+        maxRounds: 24,
+        timeoutSecs: 90,
+        hasKey: false,
+        requiresKey: false,
+      },
+    ],
+    allocation: {
+      advancedSplit: false,
+      unified: { providerId: 'default', model: 'deepseek-flash' },
+      triage: { providerId: 'prov_ollama', model: 'qwen3:8b' },
+      analyze: { providerId: 'default', model: 'deepseek-flash' },
+    },
+    triageReady: true,
+    analyzeEnabled: true,
+    analyzeReady: true,
+  },
   cursorMs: now - 180_000,
-  appVersion: '0.3.0-preview',
+  appVersion: '0.4.0-preview',
 };
 
 let mockBindingSeq = 0;
+
+function recomputeMockModelConfig(): ModelConfigInfo {
+  const cfg = state.modelConfig!;
+  const firstWithModel = cfg.providers.find((p) => p.models.length > 0);
+  const firstSlot: ModelSlotRef | null = firstWithModel
+    ? { providerId: firstWithModel.id, model: firstWithModel.models[0] }
+    : null;
+  const sanitizeSlot = (slot: ModelSlotRef | null | undefined): ModelSlotRef | null => {
+    if (!slot) return null;
+    const prov = cfg.providers.find((p) => p.id === slot.providerId);
+    if (!prov) return null;
+    if (prov.models.includes(slot.model)) return slot;
+    return prov.models[0] ? { providerId: prov.id, model: prov.models[0] } : null;
+  };
+  cfg.allocation.unified = sanitizeSlot(cfg.allocation.unified) ?? firstSlot;
+  cfg.allocation.triage = sanitizeSlot(cfg.allocation.triage);
+  cfg.allocation.analyze = sanitizeSlot(cfg.allocation.analyze);
+  if (cfg.allocation.advancedSplit) {
+    if (!cfg.allocation.triage) cfg.allocation.triage = cfg.allocation.unified ?? firstSlot;
+  } else if (!cfg.allocation.triage && !cfg.allocation.analyze) {
+    cfg.allocation.triage = cfg.allocation.unified;
+    cfg.allocation.analyze = cfg.allocation.unified;
+  }
+  const isSlotReady = (slot: ModelSlotRef | null | undefined): boolean => {
+    if (!slot) return false;
+    const prov = cfg.providers.find((p) => p.id === slot.providerId);
+    if (!prov || !prov.models.includes(slot.model)) return false;
+    return Boolean(prov.baseUrl.trim() && (prov.hasKey || !prov.requiresKey));
+  };
+  const triageSlot = cfg.allocation.advancedSplit ? cfg.allocation.triage : cfg.allocation.unified;
+  const analyzeEnabled = !cfg.allocation.advancedSplit || cfg.allocation.analyze !== null;
+  const analyzeSlot = cfg.allocation.advancedSplit ? cfg.allocation.analyze : cfg.allocation.unified;
+  cfg.triageReady = isSlotReady(triageSlot);
+  cfg.analyzeEnabled = analyzeEnabled;
+  cfg.analyzeReady = analyzeEnabled && isSlotReady(analyzeSlot);
+  const primarySlot = analyzeSlot ?? triageSlot;
+  const primaryProv =
+    (primarySlot ? cfg.providers.find((p) => p.id === primarySlot.providerId) : null) ?? cfg.providers[0];
+  if (primaryProv) {
+    state.model = {
+      presetId: primaryProv.presetId,
+      baseUrl: primaryProv.baseUrl,
+      model: primarySlot?.model ?? primaryProv.models[0] ?? '',
+      thinking: primaryProv.thinking,
+      maxRounds: primaryProv.maxRounds,
+      timeoutSecs: primaryProv.timeoutSecs,
+      hasKey: primaryProv.hasKey,
+      requiresKey: primaryProv.requiresKey,
+    };
+  }
+  return cfg;
+}
 
 function clone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v));
@@ -534,6 +628,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
           ...t,
           projectIds: nextIds,
           projectPath: nextPrimary ?? '',
+          routingMode: nextIds.length === 0 ? 'revoked' : t.routingMode,
           status: nextIds.length === 0 && ['pending', 'detecting'].includes(t.status) ? 'stopped' : t.status,
           updatedAt: Date.now(),
         };
@@ -661,14 +756,14 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       const matched = ids
         .map((pid) => state.projects.find((proj) => proj.id === pid))
         .filter((proj): proj is NonNullable<typeof proj> => Boolean(proj));
-      if (matched.length === 0) {
-        throw new Error('请至少选择一个关联项目');
-      }
       todo.projectIds = matched.map((proj) => proj.id);
-      todo.projectPath = matched[0].path;
-      todo.routingMode = 'manual';
-      todo.routingReason = `已手动改派关联项目：${matched.map((proj) => proj.name).join('、')}`;
-      if (!['done', 'voided', 'ignored'].includes(todo.status)) {
+      todo.projectPath = matched[0]?.path ?? '';
+      todo.routingMode = matched.length > 0 ? 'manual' : 'unassigned';
+      todo.routingReason =
+        matched.length > 0
+          ? `已手动改派关联项目：${matched.map((proj) => proj.name).join('、')}`
+          : '已清空关联项目，将基于对话上下文进行分析';
+      if (!['done', 'voided', 'ignored', 'captured'].includes(todo.status)) {
         todo.status = 'stopped';
         todo.error = null;
         todo.reportMd = null;
@@ -700,8 +795,14 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       );
       if (['done', 'voided', 'ignored'].includes(todo.status)) {
         const hasReport = Boolean(todo.reportMd?.trim());
-        const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
-        todo.status = hasReport ? 'reviewing' : hasProject ? 'pending' : 'stopped';
+        const cfg = recomputeMockModelConfig();
+        todo.status = hasReport
+          ? 'reviewing'
+          : todo.routingMode === 'revoked'
+            ? 'stopped'
+            : cfg.analyzeEnabled
+              ? 'pending'
+              : 'captured';
         if (todo.intent === 'chitchat') todo.intent = 'general';
         todo.error = null;
         todo.completedAt = null;
@@ -711,13 +812,20 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     }
     case 'todo.recheck':
     case 'todo.reopen': {
+      const cfg = recomputeMockModelConfig();
+      if (!cfg.analyzeEnabled) {
+        throw new Error('当前未启用「任务分析」模型，请先在「AI 引擎与设置 → 模型服务」中选择任务分析模型');
+      }
+      if (!cfg.analyzeReady) {
+        throw new Error('当前「任务分析」模型尚未配置完成（API 地址、模型与 API Key）');
+      }
       const todo = requireItem(
         state.todos.find((t) => t.id === p.id),
         '任务',
       );
-      const hasProject = todo.projectIds.length > 0 || Boolean(todo.projectPath.trim());
-      todo.status = hasProject ? 'pending' : 'stopped';
+      todo.status = 'pending';
       if (todo.intent === 'chitchat') todo.intent = 'general';
+      if (todo.routingMode === 'revoked') todo.routingMode = 'unassigned';
       todo.error = null;
       todo.reportMd = null;
       todo.replyDraft = null;
@@ -830,13 +938,16 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
     }
     case 'model.save': {
       const input = p as unknown as ModelSaveInput;
-      const sameOrigin = sameApiOrigin(state.model.baseUrl, input.baseUrl);
+      const cfg = state.modelConfig!;
+      const defProv = cfg.providers.find((x) => x.id === 'default');
+      const prevBase = defProv?.baseUrl ?? state.model.baseUrl;
+      const sameOrigin = sameApiOrigin(prevBase, input.baseUrl);
       const hasKey = input.clearKey
         ? false
         : Boolean(input.apiKey?.trim())
           ? true
           : sameOrigin
-            ? state.model.hasKey
+            ? (defProv?.hasKey ?? state.model.hasKey)
             : false;
       const next: ModelInfo = {
         presetId: input.presetId,
@@ -848,16 +959,154 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
         hasKey,
         requiresKey: !isLoopbackBaseUrl(input.baseUrl),
       };
+      if (defProv) {
+        defProv.presetId = next.presetId;
+        defProv.baseUrl = next.baseUrl;
+        defProv.thinking = next.thinking;
+        defProv.timeoutSecs = next.timeoutSecs;
+        defProv.hasKey = next.hasKey;
+        defProv.requiresKey = next.requiresKey;
+        if (next.model && !defProv.models.includes(next.model)) {
+          defProv.models.unshift(next.model);
+        }
+      } else {
+        cfg.providers.unshift({
+          id: 'default',
+          name: presetById(next.presetId).name,
+          presetId: next.presetId,
+          baseUrl: next.baseUrl,
+          models: next.model ? [next.model] : [],
+          thinking: next.thinking,
+          maxRounds: 24,
+          timeoutSecs: next.timeoutSecs,
+          hasKey: next.hasKey,
+          requiresKey: next.requiresKey,
+        });
+      }
+      if (!cfg.allocation.advancedSplit && next.model) {
+        const slot = { providerId: 'default', model: next.model };
+        cfg.allocation.unified = slot;
+        cfg.allocation.triage = slot;
+        cfg.allocation.analyze = slot;
+      }
+      recomputeMockModelConfig();
       state.model = next;
       return clone(next) as T;
     }
+    case 'model.saveProvider': {
+      const input = p as unknown as ModelProviderSaveInput;
+      const cfg = recomputeMockModelConfig();
+      const wasTriageReady = cfg.triageReady;
+      const models = Array.from(new Set((input.models ?? []).map((m) => m.trim()).filter(Boolean)));
+      if (models.length === 0) throw new Error('请至少保留或添加一个可用模型');
+      const id = input.id?.trim() || `prov_${Date.now()}`;
+      const existingIdx = cfg.providers.findIndex((x) => x.id === id);
+      const prev = existingIdx >= 0 ? cfg.providers[existingIdx] : null;
+      const sameOrigin = prev ? sameApiOrigin(prev.baseUrl, input.baseUrl) : false;
+      const hasKey = input.clearKey
+        ? false
+        : Boolean(input.apiKey?.trim())
+          ? true
+          : sameOrigin && prev
+            ? prev.hasKey
+            : false;
+      const nextProv: ModelProviderInfo = {
+        id,
+        name: input.name?.trim() || presetById(input.presetId || 'compatible').name,
+        presetId: input.presetId || 'compatible',
+        baseUrl: input.baseUrl.trim(),
+        models,
+        thinking: input.thinking || 'default',
+        maxRounds: 24,
+        timeoutSecs: Math.min(600, Math.max(15, Math.round(input.timeoutSecs || 120))),
+        hasKey,
+        requiresKey: !isLoopbackBaseUrl(input.baseUrl),
+      };
+      if (existingIdx >= 0) {
+        cfg.providers[existingIdx] = nextProv;
+      } else {
+        cfg.providers.push(nextProv);
+      }
+      if (!wasTriageReady && nextProv.baseUrl && (nextProv.hasKey || !nextProv.requiresKey)) {
+        const activeSlot = cfg.allocation.advancedSplit ? cfg.allocation.triage : cfg.allocation.unified;
+        const chosenModel =
+          activeSlot && activeSlot.providerId === nextProv.id && nextProv.models.includes(activeSlot.model)
+            ? activeSlot.model
+            : nextProv.models[0];
+        if (chosenModel) {
+          const slot = { providerId: nextProv.id, model: chosenModel };
+          if (cfg.allocation.advancedSplit) {
+            if (!cfg.allocation.triage) cfg.allocation.triage = slot;
+          } else {
+            const prevUnified = cfg.allocation.unified;
+            const eq = (a: typeof prevUnified, b: typeof prevUnified) =>
+              a?.providerId === b?.providerId && a?.model === b?.model;
+            const triageDefault = !cfg.allocation.triage || eq(cfg.allocation.triage, prevUnified);
+            const analyzeDefault = !cfg.allocation.analyze || eq(cfg.allocation.analyze, prevUnified);
+            cfg.allocation.unified = slot;
+            if (triageDefault) cfg.allocation.triage = slot;
+            if (analyzeDefault) cfg.allocation.analyze = slot;
+          }
+        }
+      }
+      return clone(recomputeMockModelConfig()) as T;
+    }
+    case 'model.deleteProvider': {
+      const id = String(p.id ?? '').trim();
+      const cfg = state.modelConfig!;
+      if (cfg.providers.length <= 1) throw new Error('至少需保留 1 个模型服务商配置');
+      const analyzePointed = cfg.allocation.analyze?.providerId === id;
+      const before = cfg.providers.length;
+      cfg.providers = cfg.providers.filter((x) => x.id !== id);
+      if (cfg.providers.length === before) throw new Error('要删除的模型服务商不存在');
+      recomputeMockModelConfig();
+      if (!cfg.allocation.advancedSplit && analyzePointed) {
+        cfg.allocation.analyze = cfg.allocation.unified;
+        recomputeMockModelConfig();
+      }
+      return clone(cfg) as T;
+    }
+    case 'model.saveAllocation': {
+      const input = p as unknown as ModelAllocationInput;
+      const cfg = state.modelConfig!;
+      const validateSlot = (slot: ModelSlotRef | null | undefined, label: string) => {
+        if (!slot) return null;
+        const prov = cfg.providers.find((x) => x.id === slot.providerId);
+        if (!prov) throw new Error(`${label}所选服务商不存在`);
+        if (!prov.models.includes(slot.model)) throw new Error(`${label}所选模型不在该服务商的可用列表中`);
+        return slot;
+      };
+      const unified = validateSlot(input.unified, '统一模型');
+      const triage = validateSlot(input.triage, '任务识别模型');
+      const analyze =
+        input.analyze === undefined ? cfg.allocation.analyze : validateSlot(input.analyze, '任务分析模型');
+      if (input.advancedSplit && !triage) throw new Error('请为「任务识别」选择一个可用模型');
+      if (!input.advancedSplit && !unified) throw new Error('请为「任务识别 + 任务分析」选择一个可用模型');
+      cfg.allocation = {
+        advancedSplit: Boolean(input.advancedSplit),
+        unified: unified ?? cfg.allocation.unified,
+        triage: triage ?? cfg.allocation.triage,
+        analyze,
+      };
+      return clone(recomputeMockModelConfig()) as T;
+    }
     case 'model.probe': {
-      const targetUrl = String(p.baseUrl ?? state.model.baseUrl);
+      const cfg = state.modelConfig!;
+      const providerId = typeof p.providerId === 'string' ? p.providerId.trim() : '';
+      const primarySlot = cfg.allocation.advancedSplit
+        ? (cfg.allocation.analyze ?? cfg.allocation.triage ?? cfg.allocation.unified)
+        : cfg.allocation.unified;
+      const storedProv = providerId
+        ? (cfg.providers.find((x) => x.id === providerId) ?? null)
+        : ((primarySlot ? cfg.providers.find((x) => x.id === primarySlot.providerId) : null) ??
+          cfg.providers[0] ??
+          null);
+      const targetUrl = String(p.baseUrl ?? storedProv?.baseUrl ?? '');
       const needsKey = !isLoopbackBaseUrl(targetUrl);
       const ignoreStored = Boolean(p.ignoreStoredKey);
-      const sameOrigin = sameApiOrigin(state.model.baseUrl, targetUrl);
+      const sameOrigin = storedProv ? sameApiOrigin(storedProv.baseUrl, targetUrl) : false;
       const effectiveKey =
-        Boolean(String(p.apiKey ?? '').trim()) || (!ignoreStored && sameOrigin && state.model.hasKey);
+        Boolean(String(p.apiKey ?? '').trim()) || (!ignoreStored && sameOrigin && Boolean(storedProv?.hasKey));
       if (needsKey && !effectiveKey) {
         const probe: ModelProbe = { ok: false, message: '请先填写 API Key', latencyMs: null };
         return probe as T;

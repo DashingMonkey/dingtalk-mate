@@ -23,6 +23,48 @@ use crate::{
 /// 引用 `reviewing`/`failed`/`stopped` 旧任务时允许走轻量裁判快轨的最大跨度（24 小时），
 /// 超过此跨度的一律交回 Stage 3 分诊，避免无界复活陈旧任务。
 const QUOTE_SUPERVISION_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+/// 传递给任务分析模型的一手短窗口原始会话前文时间窗（30 分钟）、最大条数与字符上限。
+const RECENT_CONTEXT_WINDOW_MS: i64 = 30 * 60 * 1000;
+const RECENT_CONTEXT_MAX_MESSAGES: usize = 12;
+const RECENT_CONTEXT_MAX_CHARS: usize = 2_000;
+
+fn format_recent_context_excerpt(history: &[HistoryMessage], trigger_time_ms: i64) -> String {
+    let min_ts = trigger_time_ms.saturating_sub(RECENT_CONTEXT_WINDOW_MS);
+    let windowed: Vec<&HistoryMessage> = history
+        .iter()
+        .filter(|m| m.created_at >= min_ts && m.created_at < trigger_time_ms)
+        .collect();
+    if windowed.is_empty() {
+        return String::new();
+    }
+    let start = windowed.len().saturating_sub(RECENT_CONTEXT_MAX_MESSAGES);
+    let slice = &windowed[start..];
+    let mut lines: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for m in slice.iter().rev() {
+        let who = if m.is_mine {
+            "我".to_string()
+        } else if m.sender_name.trim().is_empty() {
+            "对方".to_string()
+        } else {
+            m.sender_name.clone()
+        };
+        let line = format!(
+            "[{}] {}：{}",
+            crate::inference::media::format_time(m.created_at),
+            who,
+            crate::inference::media::summarize_line(&m.text, 240)
+        );
+        let len = line.chars().count() + 1;
+        if total + len > RECENT_CONTEXT_MAX_CHARS && !lines.is_empty() {
+            break;
+        }
+        total += len;
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.join("\n")
+}
 
 pub enum BatchEventOutcome {
     Deferred { first_time: i64 },
@@ -87,6 +129,37 @@ pub fn append_batch_silent(
             m.sender_name.as_str()
         };
         if store.insert_task_message_silent_with_images(
+            task_id,
+            &m.msg_ref,
+            &m.sender_id,
+            sender_name,
+            false,
+            &m.text,
+            m.effective_reply_body(),
+            m.created_at,
+            true,
+            &m.images,
+        )? {
+            any_inserted = true;
+        }
+    }
+    Ok(any_inserted)
+}
+
+/// 将实质性追问消息追加进无需重排的任务时间线（刷新 `updated_at` 并返回是否插入新消息以触发 UI 通知，适用于 `captured` 或关闭任务分析模式）。
+fn append_batch_touch(
+    store: &AppStore,
+    task_id: &str,
+    batch: &ingest::MessageBatch,
+) -> Result<bool> {
+    let mut any_inserted = false;
+    for m in &batch.messages {
+        let sender_name = if m.sender_name.is_empty() {
+            batch.sender_name.as_str()
+        } else {
+            m.sender_name.as_str()
+        };
+        if store.insert_task_message_with_images(
             task_id,
             &m.msg_ref,
             &m.sender_id,
@@ -210,7 +283,7 @@ pub fn handle_batch_event<H: PipelineHost>(
             {
                 let is_unfinished = matches!(
                     quoted_todo.status.as_str(),
-                    "pending" | "detecting" | "reviewing" | "failed" | "stopped"
+                    "captured" | "pending" | "detecting" | "reviewing" | "failed" | "stopped"
                 );
                 // 群聊中未 @我 且明确 @了其他同事时不允许借引用快轨串台复活任务
                 let group_quote_allowed = conv.kind == ConvKind::Direct
@@ -221,10 +294,6 @@ pub fn handle_batch_event<H: PipelineHost>(
                     let paused_by_live_chat =
                         matches!(quoted_todo.status.as_str(), "stopped" | "reviewing")
                             && ingest::is_live_human_takeover(&quoted_todo, batch.last_time);
-                    let has_live_projects = quoted_todo
-                        .project_ids
-                        .iter()
-                        .any(|pid| projects.iter().any(|p| &p.id == pid));
                     let last_msg_time = quoted_todo
                         .messages
                         .last()
@@ -235,7 +304,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                             || batch.first_time.saturating_sub(last_msg_time)
                                 <= QUOTE_SUPERVISION_MAX_AGE_MS;
 
-                    if is_ack || paused_by_live_chat || !has_live_projects {
+                    if is_ack {
                         let _ = append_batch_silent(store, &quoted_todo.id, &batch)?;
                         record_triage_audit_at(
                             TriageAuditParams {
@@ -248,13 +317,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                                 is_outbound_reply: false,
                                 stage: "fast_path",
                                 outcome: "append_silent",
-                                matched_rule: if is_ack {
-                                    "quote_active_ack_silent"
-                                } else if !has_live_projects {
-                                    "quote_unassigned_silent"
-                                } else {
-                                    "quote_live_takeover_silent"
-                                },
+                                matched_rule: "quote_active_ack_silent",
                                 target_todo_id: Some(quoted_todo.id.clone()),
                                 model: "",
                                 raw_response: "",
@@ -274,33 +337,70 @@ pub fn handle_batch_event<H: PipelineHost>(
                             &projects,
                         )
                     {
-                        // 无论 pending/detecting 还是 reviewing/failed/stopped，非短确认引用回复一律经由轻量裁判
-                        // 甄别「已解决/不用查了」「旁白」「换话题」或「有效追问」，严禁无条件复活重排
-                        let rep = batch.as_representative();
-                        let fallback_cand = ingest::match_incoming(
-                            &rep,
-                            &conv,
-                            &bindings,
-                            &projects,
-                            ctx.settings.fallback_all_projects,
-                            Some(&quoted_todo),
-                        );
-                        let unfinished =
-                            store.list_unfinished_todos_in_conv(&batch.source, &batch.cid, 50)?;
-                        let closed_since = now.saturating_sub(ingest::CLOSED_CONTEXT_WINDOW_MS);
-                        let recent_closed = store
-                            .recent_closed_todos_in_conv(&batch.source, &batch.cid, closed_since, 2)
-                            .unwrap_or_default();
-                        Some(FastPath::NeedsSupervision(Box::new(
-                            SupervisionContextData {
-                                target: quoted_todo,
-                                trigger: "quote".to_string(),
-                                fallback_cand,
-                                unfinished,
-                                recent_closed,
-                                projects: projects.clone(),
-                            },
-                        )))
+                        if paused_by_live_chat {
+                            let _ = append_batch_silent(store, &quoted_todo.id, &batch)?;
+                            record_triage_audit_at(
+                                TriageAuditParams {
+                                    store,
+                                    audit_enabled: ctx.settings.audit_enabled,
+                                    batch: &batch,
+                                    conv_type,
+                                    conv_title: &conv.title,
+                                    trigger: "quote",
+                                    is_outbound_reply: false,
+                                    stage: "fast_path",
+                                    outcome: "append_silent",
+                                    matched_rule: "quote_live_takeover_silent",
+                                    target_todo_id: Some(quoted_todo.id.clone()),
+                                    model: "",
+                                    raw_response: "",
+                                    decision_json: "",
+                                    duration_ms: 0,
+                                    usage: None,
+                                },
+                                ctx.clock.now_ms(),
+                            );
+                            settle_batch(store, settled, &batch)?;
+                            Some(FastPath::Handled(false))
+                        } else {
+                            // 无论 captured/pending/detecting 还是 reviewing/failed/stopped/revoked，非短确认且在窗内的引用回复
+                            // 一律经由轻量裁判甄别「已解决/不用查了」「旁白」「换话题」或「有效追问」；
+                            // 其中 captured / revoked / 关闭任务分析模式在 NeedsSupervision 内部已通过 allow_requeue=false 严守 H4 与不重排
+                            let rep = batch.as_representative();
+                            let fallback_cand = ingest::match_incoming(
+                                &rep,
+                                &conv,
+                                &bindings,
+                                &projects,
+                                ctx.settings.fallback_all_projects,
+                                Some(&quoted_todo),
+                            );
+                            let unfinished = store.list_unfinished_todos_in_conv(
+                                &batch.source,
+                                &batch.cid,
+                                50,
+                            )?;
+                            let closed_since =
+                                now.saturating_sub(ingest::CLOSED_CONTEXT_WINDOW_MS);
+                            let recent_closed = store
+                                .recent_closed_todos_in_conv(
+                                    &batch.source,
+                                    &batch.cid,
+                                    closed_since,
+                                    2,
+                                )
+                                .unwrap_or_default();
+                            Some(FastPath::NeedsSupervision(Box::new(
+                                SupervisionContextData {
+                                    target: quoted_todo,
+                                    trigger: "quote".to_string(),
+                                    fallback_cand,
+                                    unfinished,
+                                    recent_closed,
+                                    projects: projects.clone(),
+                                },
+                            )))
+                        }
                     } else {
                         // 超龄旧任务或显式切换到其他项目：交回常规门禁与 Stage 3 分诊
                         None
@@ -615,7 +715,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                     let still_active = latest_target.as_ref().is_some_and(|t| {
                         matches!(
                             t.status.as_str(),
-                            "pending" | "detecting" | "reviewing" | "failed" | "stopped"
+                            "captured" | "pending" | "detecting" | "reviewing" | "failed" | "stopped"
                         )
                     });
                     if !still_active {
@@ -702,14 +802,28 @@ pub fn handle_batch_event<H: PipelineHost>(
                                     &[],
                                     &fresh_projects,
                                 );
-                                let allow_requeue = !paused_by_live_chat && has_projects && proj_ok;
-                                let changed = append_and_steer_or_requeue(
-                                    host,
-                                    store,
-                                    &fresh_target.id,
-                                    &batch,
-                                    allow_requeue,
-                                )?;
+                                let allow_requeue = !paused_by_live_chat
+                                    && ctx.analyze_enabled
+                                    && fresh_target.status != "captured"
+                                    && fresh_target.routing_mode != "revoked"
+                                    && (fresh_target.status != "stopped" || has_projects)
+                                    && proj_ok;
+                                let notify_captured = !allow_requeue
+                                    && !paused_by_live_chat
+                                    && fresh_target.routing_mode != "revoked"
+                                    && proj_ok
+                                    && (!ctx.analyze_enabled || fresh_target.status == "captured");
+                                let changed = if notify_captured {
+                                    append_batch_touch(store, &fresh_target.id, &batch)?
+                                } else {
+                                    append_and_steer_or_requeue(
+                                        host,
+                                        store,
+                                        &fresh_target.id,
+                                        &batch,
+                                        allow_requeue,
+                                    )?
+                                };
                                 (
                                     if allow_requeue {
                                         "append"
@@ -1011,7 +1125,17 @@ pub fn handle_batch_event<H: PipelineHost>(
             ""
         };
 
-    // 阶段 4：短持锁读取最新项目列表并落库分诊结果（防止分诊期间删除的项目被写入新任务）
+    // 若识别模型标记依赖前文、产生了前文备注，或消息较短/含指代词，提取触发前 30 分钟内的一手原始会话前文直传 Stage 2
+    let recent_context = if triage_outcome.decision.needs_context
+        || !triage_outcome.decision.context_summary.trim().is_empty()
+        || ingest::needs_recent_context_heuristic(&reply_body)
+    {
+        format_recent_context_excerpt(&history, batch.first_time)
+    } else {
+        String::new()
+    };
+
+    // 阶段 4：短持锁读取最新项目列表并落库任务识别结果（防止识别期间删除的项目被写入新任务）
     let created_now = ctx.clock.now_ms();
     let changed = host.with_store_and_settled(|store, settled| {
         let fresh_projects = store.list_projects()?;
@@ -1027,6 +1151,7 @@ pub fn handle_batch_event<H: PipelineHost>(
             &fresh_bound_projects,
             &fresh_projects,
             ctx.settings.fallback_all_projects,
+            ctx.analyze_enabled,
             &batch,
             conv_type,
             &conv.title,
@@ -1036,6 +1161,7 @@ pub fn handle_batch_event<H: PipelineHost>(
             &recent_closed,
             triage_outcome.decision,
             &preceding,
+            &recent_context,
             triage_outcome.usage.as_ref(),
             triage_model,
         )?;
@@ -1078,6 +1204,7 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
     bound_projects: &[Project],
     all_projects: &[Project],
     fallback_all: bool,
+    analyze_enabled: bool,
     batch: &ingest::MessageBatch,
     conv_type: &str,
     conv_title: &str,
@@ -1087,6 +1214,7 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
     recent_closed: &[Todo],
     decision: TriageDecision,
     preceding: &[PrecedingMessage],
+    recent_context: &str,
     triage_usage: Option<&TokenUsage>,
     triage_model: &str,
 ) -> Result<AppliedTriage> {
@@ -1102,7 +1230,7 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
                     && t.cid == batch.cid
                     && matches!(
                         t.status.as_str(),
-                        "pending" | "detecting" | "reviewing" | "failed" | "stopped"
+                        "captured" | "pending" | "detecting" | "reviewing" | "failed" | "stopped"
                     )
             })
         } else {
@@ -1175,9 +1303,22 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
                 .project_ids
                 .iter()
                 .any(|pid| all_projects.iter().any(|p| &p.id == pid));
-            let allow_requeue = !is_ack && !paused_by_live_chat && has_projects;
-            let changed =
-                append_and_steer_or_requeue(host, store, target_id, batch, allow_requeue)?;
+            let allow_requeue = !is_ack
+                && !paused_by_live_chat
+                && analyze_enabled
+                && target.status != "captured"
+                && target.routing_mode != "revoked"
+                && (target.status != "stopped" || has_projects);
+            let notify_captured = !allow_requeue
+                && !is_ack
+                && !paused_by_live_chat
+                && target.routing_mode != "revoked"
+                && (!analyze_enabled || target.status == "captured");
+            let changed = if notify_captured {
+                append_batch_touch(store, target_id, batch)?
+            } else {
+                append_and_steer_or_requeue(host, store, target_id, batch, allow_requeue)?
+            };
             return Ok(AppliedTriage {
                 changed,
                 outcome: if allow_requeue {
@@ -1234,26 +1375,17 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
         bound_projects
     };
     let mut valid_project_ids = resolve_project_refs(&decision.project_ids, alias_scope);
-    // 禁止全量项目关键词命中覆写 AI 已选定的有效项目（避免通用别名劫持绑定路由）；
-    // 仅当 AI 未给出任何有效项目时，才优先在绑定项目内、其次（开启兜底时）在全量项目内按别名补全。
-    if valid_project_ids.is_empty() {
+    // 任务识别阶段不再主动猜全量项目：仅优先附带该会话已绑定的默认项目（零 AI 成本）；
+    // 未绑定项目的任务留空，由任务分析模型在 Stage 2 按需决定是否查本地项目库或纯上下文分析。
+    if valid_project_ids.is_empty() && decision.action != "ignore" {
         let bound_hits = match_projects_by_alias(&reply_body, bound_projects);
         if !bound_hits.is_empty() {
             valid_project_ids = bound_hits;
-        } else if fallback_all {
-            let all_hits = match_projects_by_alias(&reply_body, all_projects);
-            if !all_hits.is_empty() {
-                valid_project_ids = all_hits;
-            }
-        }
-    }
-    let explicit_unassigned = decision.routing_mode == "unassigned";
-    let preserve_single_bound =
-        valid_project_ids.is_empty() && decision.action != "ignore" && bound_projects.len() == 1;
-    if valid_project_ids.is_empty() && (!explicit_unassigned || preserve_single_bound) {
-        for p in bound_projects {
-            if !valid_project_ids.contains(&p.id) {
-                valid_project_ids.push(p.id.clone());
+        } else {
+            for p in bound_projects {
+                if !valid_project_ids.contains(&p.id) {
+                    valid_project_ids.push(p.id.clone());
+                }
             }
         }
     }
@@ -1263,12 +1395,18 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
         let mode = if !bound_projects.is_empty() {
             "bound"
         } else {
-            "fallback"
+            "unassigned"
         };
         (mode.to_string(), decision.routing_reason.clone())
     } else if valid_project_ids.is_empty() {
         let reason = if decision.routing_reason.trim().is_empty() {
-            "未匹配到合适的项目，请手动选择关联项目后点击「重新分析」".to_string()
+            if !analyze_enabled {
+                "任务分析未启用，已生成待处理任务".to_string()
+            } else if fallback_all && !all_projects.is_empty() {
+                "未预先绑定项目，将在任务分析阶段按需匹配项目或基于对话分析".to_string()
+            } else {
+                "未关联本地项目，将基于对话上下文进行分析".to_string()
+            }
         } else {
             decision.routing_reason.clone()
         };
@@ -1278,24 +1416,7 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
             .iter()
             .all(|pid| bound_ids.contains(&pid.as_str()));
         let mode = if all_bound { "bound" } else { "fallback" };
-        let mut reason = decision.routing_reason.clone();
-        if preserve_single_bound {
-            if !reason.is_empty() {
-                reason.push('；');
-            }
-            if fallback_all && explicit_unassigned {
-                reason.push_str(&format!(
-                    "全量项目库未命中其他项目，已回退保留本会话唯一绑定项目「{}」",
-                    bound_projects[0].name
-                ));
-            } else {
-                reason.push_str(&format!(
-                    "已回退保留本会话唯一绑定项目「{}」",
-                    bound_projects[0].name
-                ));
-            }
-        }
-        (mode.to_string(), reason)
+        (mode.to_string(), decision.routing_reason.clone())
     };
 
     let primary_path = valid_project_ids
@@ -1331,6 +1452,7 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
         created_at: now_ms,
         custom_prompt: custom_prompt.to_string(),
         context_summary: decision.context_summary.trim().to_string(),
+        recent_context: recent_context.trim().to_string(),
         usage: triage_usage.cloned(),
         usage_model: if triage_usage.is_some() {
             triage_model.to_string()
@@ -1341,10 +1463,10 @@ pub(crate) fn apply_triage_decision<H: PipelineHost>(
 
     let initial_status = if decision.action == "ignore" {
         "ignored"
-    } else if new_todo.project_ids.is_empty() {
-        "stopped"
-    } else {
+    } else if analyze_enabled {
         "pending"
+    } else {
+        "captured"
     };
     let preceding_slice: &[PrecedingMessage] = if decision.action == "ignore" {
         &[]

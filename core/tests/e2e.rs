@@ -615,7 +615,16 @@ fn service_ingests_projects_bindings_and_runs_detection() {
     assert_eq!(reassigned_voided.project_ids, vec![shop.id.clone()]);
     assert_eq!(reassigned_voided.project_path, shop_path);
     assert_eq!(reassigned_voided.routing_mode, "manual");
-    assert!(service.set_todo_projects(&other_todo.id, &[]).is_err());
+    let cleared_voided = service.set_todo_projects(&other_todo.id, &[]).unwrap();
+    assert_eq!(cleared_voided.status, "voided");
+    assert!(cleared_voided.project_ids.is_empty());
+    assert!(cleared_voided.project_path.is_empty());
+    assert_eq!(cleared_voided.routing_mode, "unassigned");
+    assert!(
+        service
+            .set_todo_projects(&other_todo.id, &["non_existent_proj".to_string()])
+            .is_err()
+    );
 
     // 停止：pending → stopped 后不会被自动分析
     let requeued = service.recheck_todo(&reviewing_todo.id).unwrap();
@@ -828,15 +837,15 @@ fn service_pauses_until_projects_and_ai_are_ready() {
         })
         .unwrap();
 
-    // 既没有项目也没有 AI：暂停监听，不读取聊天记录、不建任务、不推进游标
+    // 未配置 AI 时：即使无项目也保持暂停监听，不读取聊天记录、不建任务、不推进游标
     let _ = service.poll_source(true).unwrap();
     let boot = service.bootstrap().unwrap();
     assert!(boot.source.paused);
     assert!(boot.todos.is_empty());
     assert!(boot.cursor_ms.is_none());
-    assert!(boot.source.pause_reason.unwrap().contains("项目资产"));
+    assert!(boot.source.pause_reason.unwrap().contains("任务识别"));
 
-    // 只添加项目但未配置 AI：仍暂停
+    // 只添加项目但仍未配置 AI：依然暂停
     service
         .save_project(ProjectInput {
             id: None,

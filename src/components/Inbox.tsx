@@ -33,7 +33,6 @@ import {
   formatRelativeTime,
   formatTaskExportMarkdown,
   isActiveStatus,
-  isModelReady,
   matchDateFilter,
   parseLocalYMDStart,
   sourceLabel,
@@ -121,7 +120,7 @@ export function Inbox() {
   const projects = useApp((s) => s.projects);
   const bindings = useApp((s) => s.bindings);
   const source = useApp((s) => s.source);
-  const model = useApp((s) => s.model);
+  const modelConfig = useApp((s) => s.modelConfig);
   const setPage = useApp((s) => s.setPage);
   const openSettings = useApp((s) => s.openSettings);
   const deskTab = useApp((s) => s.deskTab);
@@ -540,10 +539,10 @@ export function Inbox() {
   const hasSearch = Boolean(searchQuery.trim());
   const emptyResetLabel = hasDateFilter && hasSearch ? '重置筛选' : hasSearch ? '清空搜索' : '查看全部日期';
 
-  const engineReady = isModelReady(model);
+  const engineReady = modelConfig.triageReady;
   const sourceReady = source.configured || source.ok;
   const hasProjects = projects.length > 0;
-  const allRequiredReady = sourceReady && hasProjects && engineReady;
+  const allRequiredReady = sourceReady && engineReady;
   const sourceListening = source.ok && !source.paused;
   const bulkDisabled = acting || exporting;
 
@@ -860,7 +859,13 @@ export function Inbox() {
                           <span className={`badge ${intent.cls}`}>{intent.short}</span>
                           <StatusPill status={todo.status} />
                           {todo.routingMode === 'fallback' && <span className="proj-pill fallback">兜底</span>}
-                          {todo.routingMode === 'unassigned' && <span className="proj-pill fallback">待选项目</span>}
+                          {todo.routingMode === 'revoked' && linkedProjects.length === 0 && (
+                            <span className="proj-pill fallback">原项目已删</span>
+                          )}
+                          {todo.routingMode === 'unassigned' &&
+                            todo.status === 'stopped' &&
+                            projects.length > 0 &&
+                            linkedProjects.length === 0 && <span className="proj-pill fallback">待选项目</span>}
                         </div>
                         <span className="task-card-time" title={timeTitle}>
                           {formatRelativeTime(displayTs, nowMs)}
@@ -956,13 +961,13 @@ export function Inbox() {
             <li>
               <button
                 type="button"
-                className={`onboarding-row${hasProjects ? ' is-done' : ''}`}
-                onClick={() => setPage('projects')}
+                className={`onboarding-row${engineReady ? ' is-done' : ''}`}
+                onClick={() => openSettings('providers')}
               >
-                <FolderGit2 size={15} className="onboarding-icon" />
-                <span className="onboarding-label">添加本地项目</span>
+                <Sparkles size={15} className="onboarding-icon" />
+                <span className="onboarding-label">配置 AI 模型</span>
                 <span className="onboarding-tail">
-                  {hasProjects ? (
+                  {engineReady ? (
                     <Check size={15} className="onboarding-check" />
                   ) : (
                     <ArrowRight size={14} className="onboarding-arrow" />
@@ -974,13 +979,16 @@ export function Inbox() {
             <li>
               <button
                 type="button"
-                className={`onboarding-row${engineReady ? ' is-done' : ''}`}
-                onClick={() => openSettings('providers')}
+                className={`onboarding-row is-optional${hasProjects ? ' is-done' : ''}`}
+                onClick={() => setPage('projects')}
               >
-                <Sparkles size={15} className="onboarding-icon" />
-                <span className="onboarding-label">配置 AI 模型</span>
+                <FolderGit2 size={15} className="onboarding-icon" />
+                <span className="onboarding-label">
+                  添加本地项目
+                  <span className="onboarding-optional">可选</span>
+                </span>
                 <span className="onboarding-tail">
-                  {engineReady ? (
+                  {hasProjects ? (
                     <Check size={15} className="onboarding-check" />
                   ) : (
                     <ArrowRight size={14} className="onboarding-arrow" />

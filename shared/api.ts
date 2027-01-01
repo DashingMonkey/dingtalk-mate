@@ -6,7 +6,16 @@ export type BindingKind = 'group' | 'direct';
 export type ConversationType = 'group' | 'single';
 export type ThinkingMode = 'default' | 'disabled' | 'enabled' | 'low' | 'medium' | 'high';
 export type TaskIntent = 'bug' | 'field' | 'feasibility' | 'sql' | 'general' | 'chitchat';
-export type TodoStatus = 'pending' | 'detecting' | 'reviewing' | 'failed' | 'stopped' | 'done' | 'voided' | 'ignored';
+export type TodoStatus =
+  | 'captured'
+  | 'pending'
+  | 'detecting'
+  | 'reviewing'
+  | 'failed'
+  | 'stopped'
+  | 'done'
+  | 'voided'
+  | 'ignored';
 export type Trigger = 'mention' | 'direct' | 'mention_all' | 'followup' | (string & {});
 
 export interface SourceConfig {
@@ -97,6 +106,7 @@ export interface ModelSaveInput {
 }
 
 export interface ModelProbeInput {
+  providerId?: string;
   presetId?: string;
   baseUrl?: string;
   model?: string;
@@ -104,6 +114,59 @@ export interface ModelProbeInput {
   apiKey?: string;
   /** 为 true 时忽略本地已保存的 Key（例如点选清除后尚未保存或切换不同源前测活） */
   ignoreStoredKey?: boolean;
+}
+
+export interface ModelProviderInfo {
+  id: string;
+  name: string;
+  presetId: string;
+  baseUrl: string;
+  models: string[];
+  thinking: ThinkingMode;
+  maxRounds: number;
+  timeoutSecs: number;
+  hasKey: boolean;
+  requiresKey?: boolean;
+}
+
+export interface ModelSlotRef {
+  providerId: string;
+  model: string;
+}
+
+export interface ModelAllocation {
+  advancedSplit: boolean;
+  unified: ModelSlotRef | null;
+  triage: ModelSlotRef | null;
+  /** 高级设置开启时为 null 表示「暂不启用（仅生成任务）」 */
+  analyze: ModelSlotRef | null;
+}
+
+export interface ModelConfigInfo {
+  providers: ModelProviderInfo[];
+  allocation: ModelAllocation;
+  triageReady: boolean;
+  analyzeEnabled: boolean;
+  analyzeReady: boolean;
+}
+
+export interface ModelProviderSaveInput {
+  id?: string | null;
+  name?: string;
+  presetId?: string;
+  baseUrl: string;
+  models: string[];
+  thinking?: ThinkingMode;
+  timeoutSecs?: number;
+  apiKey?: string;
+  clearKey?: boolean;
+}
+
+export interface ModelAllocationInput {
+  advancedSplit: boolean;
+  unified?: ModelSlotRef | null;
+  triage?: ModelSlotRef | null;
+  analyze?: ModelSlotRef | null;
 }
 
 export interface ModelProbe {
@@ -182,7 +245,7 @@ export interface Todo {
   intent: TaskIntent;
   projectPath: string;
   projectIds: string[];
-  routingMode: 'bound' | 'fallback' | 'manual' | 'unassigned' | (string & {});
+  routingMode: 'bound' | 'fallback' | 'manual' | 'unassigned' | 'revoked' | (string & {});
   routingReason: string;
   content: string;
   /** 触发消息附带的本地图片路径 */
@@ -205,6 +268,8 @@ export interface Todo {
   completedAt: number | null;
   customPrompt: string;
   contextSummary: string;
+  /** 触发前短窗口的原始会话前文摘录（直接传给任务分析模型阅读一手上下文） */
+  recentContext?: string;
 }
 
 export interface SourceStatus {
@@ -236,6 +301,7 @@ export interface Bootstrap {
   source: SourceStatus;
   sources?: SourceStatus[];
   model: ModelInfo;
+  modelConfig?: ModelConfigInfo;
   cursorMs: number | null;
   appVersion: string;
 }

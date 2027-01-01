@@ -266,21 +266,30 @@ pub fn tool_definitions_for(allow_expand: bool) -> Vec<Value> {
         }),
     ];
     if allow_expand {
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "expand_projects",
-                "description": "仅当问题明显属于另一个独立业务项目、而非当前项目时才调用：请求开放全量项目库继续只读检索。若只是第三方依赖包或商业版框架封装源码不在本地仓库，不要调用此工具。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "reason": { "type": "string", "description": "为什么判断问题属于另一个业务项目而非当前项目" }
-                    }
-                }
-            }
-        }));
+        tools.push(expand_projects_tool_definition());
     }
     tools
+}
+
+pub fn expand_projects_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "expand_projects",
+            "description": "当需要查阅本地项目库中的源码、文档、SQL、配置或 Git 历史（或问题属于另一个独立业务项目）时调用：开放全量项目库的只读工具继续检索。若问题无需查本地代码、或只是第三方依赖包源码不在本地，不要调用此工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "需要挂载或切换检索哪个本地项目以及原因" }
+                }
+            }
+        }
+    })
+}
+
+/// 尚未挂载任何本地项目目录，但允许任务分析模型按需开放全量项目库时使用的最小工具集。
+pub fn expand_projects_only_tool_definitions() -> Vec<Value> {
+    vec![expand_projects_tool_definition()]
 }
 
 fn reject_hidden_path(normalized: &str) -> Result<()> {
@@ -2044,6 +2053,18 @@ pub struct MultiToolBox {
 }
 
 impl MultiToolBox {
+    /// 创建一个不含任何本地目录的空工具箱（用于无项目纯上下文分析或等待 Stage 2 按需 `expand_projects`）。
+    pub fn empty() -> Self {
+        Self {
+            boxes: Vec::new(),
+            skipped_warnings: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.boxes.is_empty()
+    }
+
     pub fn from_projects(projects: &[Project], fallback_path: &str) -> Result<Self> {
         let mut boxes = Vec::new();
         let mut skipped_warnings = Vec::new();
@@ -2101,6 +2122,14 @@ impl MultiToolBox {
         args: &Value,
         budget: ToolBudget<'_>,
     ) -> (String, Result<String>) {
+        if self.boxes.is_empty() {
+            return (
+                String::new(),
+                Err(CoreError::msg(
+                    "当前未挂载任何本地项目目录，请先调用 expand_projects 开放项目库或直接基于对话上下文分析回复",
+                )),
+            );
+        }
         let wanted = arg_str(args, "project");
         let tb = if wanted.is_empty() {
             &self.boxes[0]
