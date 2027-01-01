@@ -130,6 +130,7 @@ const DEFAULT_SETTINGS: Settings = {
   dingtalkDir: '',
   uid: '',
   pollIntervalSecs: 5,
+  autoRecognizeUnbound: true,
   fallbackAllProjects: true,
   autoMergeFollowups: true,
   filterChitchat: true,

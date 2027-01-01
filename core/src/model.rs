@@ -6,6 +6,11 @@ pub const THEMES: [&str; 3] = ["system", "light", "dark"];
 pub const ACCENTS: [&str; 4] = ["blue", "amber", "slate", "rose"];
 pub const THINKING_MODES: [&str; 6] = ["default", "disabled", "enabled", "low", "medium", "high"];
 pub const INTENTS: [&str; 6] = ["bug", "field", "feasibility", "sql", "general", "chitchat"];
+pub const GROUP_TRIGGER_MODES: [&str; 2] = ["mention", "all"];
+
+fn default_group_trigger_mode() -> String {
+    "mention".to_string()
+}
 
 pub fn default_source_id() -> String {
     DEFAULT_DINGTALK_SOURCE_ID.to_string()
@@ -33,6 +38,9 @@ pub struct Settings {
     /// 多数据源实例配置列表（默认包含 `dingtalk:main`）
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    /// 未在「会话关联」中配置/启用的会话，是否按默认规则（群聊 @我 / 单聊全部）自动识别任务
+    #[serde(default = "default_true")]
+    pub auto_recognize_unbound: bool,
     /// 未命中群/人关联项目时，允许 AI 看到全量项目库做兜底路由
     #[serde(default = "default_true")]
     pub fallback_all_projects: bool,
@@ -63,6 +71,7 @@ impl Default for Settings {
             uid: String::new(),
             poll_interval_secs: 5,
             sources: vec![SourceConfig::default_dingtalk("", "", 5)],
+            auto_recognize_unbound: true,
             fallback_all_projects: true,
             auto_merge_followups: true,
             filter_chitchat: true,
@@ -711,6 +720,9 @@ pub struct Binding {
     /// 由「完成/复制答案」自动沉淀的关联项目 ID（手动编辑保存后保留来源标记）
     #[serde(default)]
     pub auto_project_ids: Vec<String>,
+    /// 群聊触发时机：`mention`（仅 @我 时） | `all`（群内所有消息，不含明确 @他人）；单聊忽略此字段
+    #[serde(default = "default_group_trigger_mode")]
+    pub trigger_mode: String,
     /// 该会话专属的补充说明（如指定分支、客户环境等）
     #[serde(default)]
     pub hint: String,
@@ -732,6 +744,9 @@ pub struct BindingInput {
     pub target_name: String,
     #[serde(default)]
     pub project_ids: Vec<String>,
+    /// 群聊触发时机：`mention` | `all`；更新已有规则时省略则保留原值，新建省略默认 `mention`。
+    #[serde(default)]
+    pub trigger_mode: Option<String>,
     #[serde(default)]
     pub hint: String,
     #[serde(default = "default_true")]

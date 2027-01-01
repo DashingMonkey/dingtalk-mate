@@ -472,6 +472,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
             target_id: "g1".into(),
             target_name: "电商中台研发群".into(),
             project_ids: vec![shop.id.clone()],
+            trigger_mode: None,
             hint: "本群看 release/1.2 分支".into(),
             enabled: true,
         })
@@ -484,6 +485,7 @@ fn service_ingests_projects_bindings_and_runs_detection() {
             target_id: "2000".into(),
             target_name: "张三".into(),
             project_ids: vec![rec.id.clone(), shop.id.clone()],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -986,6 +988,7 @@ fn service_coalesces_bursts_filters_outbound_replies_and_respects_closed_cooldow
             target_id: "2000".into(),
             target_name: "张三".into(),
             project_ids: vec![shop.id.clone()],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -1123,6 +1126,7 @@ fn service_defers_quiet_window_binds_quote_mid_and_blocks_voided_cooldown() {
             target_id: "2000".into(),
             target_name: "张三".into(),
             project_ids: vec![shop.id.clone()],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -1340,6 +1344,7 @@ fn audit_records_and_exports_interleaved_markdown_with_post_done_replies() {
             target_id: "g_audit".into(),
             target_name: "华东研发支持群".into(),
             project_ids: vec![proj.id.clone()],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -1641,6 +1646,7 @@ fn followup_during_detecting_cancels_stale_run_keeps_pending_and_reruns() {
             target_id: "2000".into(),
             target_name: "张三".into(),
             project_ids: vec![proj.id],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -1923,6 +1929,7 @@ fn followup_during_deep_detection_steers_in_place_without_cancel() {
             target_id: "2000".into(),
             target_name: "张三".into(),
             project_ids: vec![proj.id],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -2083,6 +2090,7 @@ fn human_takeover_pauses_pending_and_recalled_message_auto_ignores_without_coold
             target_id: "2000".into(),
             target_name: "张三".into(),
             project_ids: vec![proj.id.clone()],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -2095,6 +2103,7 @@ fn human_takeover_pauses_pending_and_recalled_message_auto_ignores_without_coold
             target_id: "2001".into(),
             target_name: "李四".into(),
             project_ids: vec![proj.id],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -2364,6 +2373,7 @@ fn single_bound_project_preserved_and_compact_audit_export_works() {
             target_id: "2000".into(),
             target_name: "张三".into(),
             project_ids: vec![proj.id.clone()],
+            trigger_mode: None,
             hint: String::new(),
             enabled: true,
         })
@@ -2716,6 +2726,7 @@ fn ai_supervisor_handles_silent_append_steer_and_human_resolved_stop() {
                 target_id: uid.into(),
                 target_name: name.into(),
                 project_ids: vec![proj.id.clone()],
+                trigger_mode: None,
                 hint: String::new(),
                 enabled: true,
             })

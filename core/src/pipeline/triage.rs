@@ -285,10 +285,15 @@ pub fn handle_batch_event<H: PipelineHost>(
                     quoted_todo.status.as_str(),
                     "captured" | "pending" | "detecting" | "reviewing" | "failed" | "stopped"
                 );
+                // 群聊开启「群内所有消息」时，同群其他成员引用未完成任务（未 @他人）也允许走引用快轨补充或结清
+                let group_all_enabled = conv.kind == ConvKind::Group
+                    && ingest::find_group_binding(&bindings, &conv.source, &conv.conv_id)
+                        .is_some_and(|b| b.trigger_mode == "all");
                 // 群聊中未 @我 且明确 @了其他同事时不允许借引用快轨串台复活任务
                 let group_quote_allowed = conv.kind == ConvKind::Direct
                     || batch.mentions_me
-                    || (!batch.mentions_others && batch.sender_id == quoted_todo.sender_id);
+                    || (!batch.mentions_others
+                        && (batch.sender_id == quoted_todo.sender_id || group_all_enabled));
                 if is_unfinished && ctx.settings.auto_merge_followups && group_quote_allowed {
                     let is_ack = ingest::is_batch_short_non_actionable_ack(&batch);
                     let paused_by_live_chat =
@@ -372,7 +377,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                                 &conv,
                                 &bindings,
                                 &projects,
-                                ctx.settings.fallback_all_projects,
+                                ctx.settings.auto_recognize_unbound,
                                 Some(&quoted_todo),
                             );
                             let unfinished = store.list_unfinished_todos_in_conv(
@@ -487,15 +492,38 @@ pub fn handle_batch_event<H: PipelineHost>(
             &conv,
             &bindings,
             &projects,
-            ctx.settings.fallback_all_projects,
+            ctx.settings.auto_recognize_unbound,
             active_in_conv.as_ref(),
         ) {
             None => {
+                let matched_binding = match conv.kind {
+                    ConvKind::Group => {
+                        ingest::find_group_binding(&bindings, &conv.source, &conv.conv_id)
+                    }
+                    ConvKind::Direct => ingest::find_direct_binding(
+                        &bindings,
+                        &conv.source,
+                        &conv.conv_id,
+                        &batch.sender_id,
+                        &conv.peer_id,
+                    ),
+                };
+                let group_all_binding = conv.kind == ConvKind::Group
+                    && matched_binding.is_some_and(|b| b.trigger_mode == "all");
                 if conv.kind == ConvKind::Direct
                     || batch.mentions_me
                     || batch.mentions_all
                     || active_in_conv.is_some()
+                    || group_all_binding
                 {
+                    let skip_rule =
+                        if !ctx.settings.auto_recognize_unbound && matched_binding.is_none() {
+                            "unbound_whitelist_skip"
+                        } else if group_all_binding && !batch.mentions_me && batch.mentions_others {
+                            "group_all_mentions_others"
+                        } else {
+                            "not_matched_trigger"
+                        };
                     record_triage_audit_at(
                         TriageAuditParams {
                             store,
@@ -507,7 +535,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                             is_outbound_reply: false,
                             stage: "rule_filter",
                             outcome: "skip",
-                            matched_rule: "not_matched_trigger",
+                            matched_rule: skip_rule,
                             target_todo_id: None,
                             model: "",
                             raw_response: "",
@@ -532,7 +560,7 @@ pub fn handle_batch_event<H: PipelineHost>(
                         && batch.first_time >= last_t
                         && batch.first_time - last_t <= ingest::FOLLOWUP_WINDOW_MS
                 });
-                if matches!(cand.trigger.as_str(), "direct")
+                if matches!(cand.trigger.as_str(), "direct" | "group_all")
                     && active_in_ack_window
                     && ingest::is_batch_short_non_actionable_ack(&batch)
                 {
@@ -551,6 +579,33 @@ pub fn handle_batch_event<H: PipelineHost>(
                             outcome: "append_silent",
                             matched_rule: "active_ack_silent",
                             target_todo_id: Some(active_id),
+                            model: "",
+                            raw_response: "",
+                            decision_json: "",
+                            duration_ms: 0,
+                            usage: None,
+                        },
+                        ctx.clock.now_ms(),
+                    );
+                    settle_batch(store, settled, &batch)?;
+                    Ok(FastPath::Handled(false))
+                } else if cand.trigger == "group_all"
+                    && ctx.settings.filter_chitchat
+                    && ingest::is_batch_short_non_actionable_ack(&batch)
+                {
+                    record_triage_audit_at(
+                        TriageAuditParams {
+                            store,
+                            audit_enabled: ctx.settings.audit_enabled,
+                            batch: &batch,
+                            conv_type,
+                            conv_title: &conv.title,
+                            trigger: &cand.trigger,
+                            is_outbound_reply: false,
+                            stage: "rule_filter",
+                            outcome: "skip",
+                            matched_rule: "group_all_non_actionable_ack",
+                            target_todo_id: None,
                             model: "",
                             raw_response: "",
                             decision_json: "",
@@ -949,7 +1004,8 @@ pub fn handle_batch_event<H: PipelineHost>(
     if let Some(latest_done) = recent_closed.iter().find(|t| t.status == "done") {
         let sender_ok = conv.kind == ConvKind::Direct
             || batch.sender_id == latest_done.sender_id
-            || batch.mentions_me;
+            || batch.mentions_me
+            || cand.trigger == "group_all";
         if sender_ok
             && batch.first_time >= latest_done.msg_time
             && batch.first_time

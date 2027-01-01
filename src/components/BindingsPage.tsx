@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Link2, Pencil, RefreshCw, Search, Trash2, User, Users, X } from 'lucide-react';
 import { useApp } from '../state';
-import type { Binding, BindingKind, BindingSaveInput, ConversationInfo } from '../../shared/api';
+import type { Binding, BindingKind, BindingSaveInput, ConversationInfo, GroupTriggerMode } from '../../shared/api';
 import { ConversationPickerModal, conversationOptionKey, conversationSource } from './ConversationPickerModal';
 import { confirmDialog } from './ConfirmDialog';
 import { InfoTip } from './InfoTip';
@@ -35,6 +35,8 @@ interface BindingForm {
   targetId: string;
   targetName: string;
   projectIds: string[];
+  triggerMode: GroupTriggerMode;
+  triggerModeTouched: boolean;
   hint: string;
   enabled: boolean;
 }
@@ -47,6 +49,8 @@ const EMPTY_BINDING: BindingForm = {
   targetId: '',
   targetName: '',
   projectIds: [],
+  triggerMode: 'mention',
+  triggerModeTouched: false,
   hint: '',
   enabled: true,
 };
@@ -108,11 +112,13 @@ function findExistingBindingForTarget(t: SelectedTarget, list: Binding[]): Bindi
 }
 
 export function BindingsPage() {
+  const settings = useApp((s) => s.settings);
   const bindings = useApp((s) => s.bindings);
   const projects = useApp((s) => s.projects);
   const conversations = useApp((s) => s.conversations);
   const refreshingSource = useApp((s) => s.refreshingSource);
   const refreshSource = useApp((s) => s.refreshSource);
+  const saveSettings = useApp((s) => s.saveSettings);
   const saveBinding = useApp((s) => s.saveBinding);
   const saveBindingsBatch = useApp((s) => s.saveBindingsBatch);
   const deleteBinding = useApp((s) => s.deleteBinding);
@@ -166,6 +172,7 @@ export function BindingsPage() {
 
   const groupCount = useMemo(() => bindings.filter((b) => b.kind === 'group').length, [bindings]);
   const directCount = bindings.length - groupCount;
+  const enabledCount = useMemo(() => bindings.filter((b) => b.enabled).length, [bindings]);
 
   const q = query.trim().toLowerCase();
 
@@ -174,7 +181,8 @@ export function BindingsPage() {
       if (kindFilter !== 'all' && b.kind !== kindFilter) return false;
       if (!q) return true;
       const projNames = b.projectIds.map((pid) => projectMap.get(pid)?.name ?? '').join(' ');
-      return `${b.targetName} ${b.targetId} ${b.hint} ${projNames}`.toLowerCase().includes(q);
+      const triggerText = b.kind === 'group' && b.triggerMode === 'all' ? '全消息 全部消息' : '';
+      return `${b.targetName} ${b.targetId} ${b.hint} ${projNames} ${triggerText}`.toLowerCase().includes(q);
     });
     const groups = sortBindings(matched.filter((b) => b.kind === 'group'));
     const directs = sortBindings(matched.filter((b) => b.kind === 'direct'));
@@ -264,6 +272,8 @@ export function BindingsPage() {
       targetId: b.targetId,
       targetName: b.targetName,
       projectIds: [...b.projectIds],
+      triggerMode: b.kind === 'group' && b.triggerMode === 'all' ? 'all' : 'mention',
+      triggerModeTouched: false,
       hint: b.hint,
       enabled: b.enabled,
     });
@@ -285,6 +295,7 @@ export function BindingsPage() {
           return;
         }
       }
+      const existingForRepick = findExistingBindingForTarget(first, bindings);
       setForm((prev) => ({
         ...prev,
         targets: [first],
@@ -292,6 +303,14 @@ export function BindingsPage() {
         kind: first.kind,
         targetId: first.targetId,
         targetName: first.targetName,
+        triggerMode:
+          first.kind !== 'group'
+            ? 'mention'
+            : prev.triggerModeTouched
+              ? prev.triggerMode
+              : existingForRepick && existingForRepick.kind === 'group'
+                ? existingForRepick.triggerMode
+                : 'mention',
       }));
       setShowManual(false);
       return;
@@ -308,6 +327,10 @@ export function BindingsPage() {
         kind: first.kind,
         targetId: existingSingle?.targetId ?? first.targetId,
         targetName: existingSingle?.targetName ?? first.targetName,
+        triggerMode:
+          !prev.triggerModeTouched && existingSingle && existingSingle.kind === 'group'
+            ? existingSingle.triggerMode
+            : prev.triggerMode,
       }));
       setShowManual(false);
       return;
@@ -325,6 +348,8 @@ export function BindingsPage() {
       targetId: existing?.targetId ?? first.targetId,
       targetName: existing?.targetName ?? first.targetName,
       projectIds: existing ? [...existing.projectIds] : [],
+      triggerMode: existing && existing.kind === 'group' && existing.triggerMode === 'all' ? 'all' : 'mention',
+      triggerModeTouched: false,
       hint: existing?.hint ?? '',
       enabled: existing?.enabled ?? true,
     });
@@ -363,6 +388,10 @@ export function BindingsPage() {
         kind: first.kind,
         targetId: existingSingle?.targetId ?? first.targetId,
         targetName: existingSingle?.targetName ?? first.targetName,
+        triggerMode:
+          !prev.triggerModeTouched && existingSingle && existingSingle.kind === 'group'
+            ? existingSingle.triggerMode
+            : prev.triggerMode,
       };
     });
   };
@@ -372,10 +401,6 @@ export function BindingsPage() {
     const latest = useApp.getState().bindings.find((x) => x.id === bindingId);
     if (!latest) return;
     const remaining = latest.projectIds.filter((id) => id !== pid);
-    if (remaining.length === 0) {
-      toast('至少保留一个关联项目，如需清空请直接删除该关联规则', 'warning');
-      return;
-    }
     setBusyBindingIds((prev) => new Set(prev).add(bindingId));
     try {
       await saveBinding({
@@ -385,6 +410,7 @@ export function BindingsPage() {
         targetId: latest.targetId,
         targetName: latest.targetName,
         projectIds: remaining,
+        triggerMode: latest.triggerMode,
         hint: latest.hint,
         enabled: latest.enabled,
       });
@@ -455,10 +481,6 @@ export function BindingsPage() {
   }, [form.kind, form.source, form.targetId, form.targets, conversations]);
 
   const handleSave = async () => {
-    if (form.projectIds.length === 0) {
-      toast('请至少勾选一个关联项目', 'error');
-      return;
-    }
     const session = modalSessionRef.current;
 
     if (isBatchForm) {
@@ -477,6 +499,12 @@ export function BindingsPage() {
             projectIds: existing
               ? Array.from(new Set([...existing.projectIds, ...form.projectIds]))
               : [...form.projectIds],
+            triggerMode:
+              t.kind === 'group'
+                ? existing && !form.triggerModeTouched
+                  ? existing.triggerMode
+                  : form.triggerMode
+                : 'mention',
             hint: trimmedHint || existing?.hint || '',
             enabled: existing?.enabled ?? true,
           };
@@ -524,6 +552,7 @@ export function BindingsPage() {
         targetId: form.targetId.trim(),
         targetName: form.targetName.trim(),
         projectIds: form.projectIds,
+        triggerMode: form.kind === 'group' ? form.triggerMode : 'mention',
         hint: form.hint.trim(),
         enabled: form.enabled,
       });
@@ -551,13 +580,24 @@ export function BindingsPage() {
         <div className="binding-cell-target">
           <span
             className={`binding-kind-icon ${b.kind === 'group' ? 'is-group' : 'is-direct'}`}
-            title={b.kind === 'group' ? '群聊：@我时触发' : '单聊：收到消息即触发'}
+            title={
+              b.kind === 'group'
+                ? b.triggerMode === 'all'
+                  ? '群聊：群内所有消息触发'
+                  : '群聊：仅 @我 时触发'
+                : '单聊：收到消息即触发'
+            }
           >
             {b.kind === 'group' ? <Users size={13} /> : <User size={13} />}
           </span>
           <span className="binding-name" title={b.targetName}>
             {b.targetName}
           </span>
+          {b.kind === 'group' && b.triggerMode === 'all' && (
+            <span className="binding-trigger-pill" title="群内所有消息均触发任务识别（不含明确 @他人）">
+              全消息
+            </span>
+          )}
         </div>
 
         <div className="binding-cell-projects">
@@ -595,7 +635,9 @@ export function BindingsPage() {
               +{overflowProjects.length}
             </button>
           )}
-          {boundProjects.length === 0 && <span className="field-hint">未绑定有效项目</span>}
+          {boundProjects.length === 0 && (
+            <span className="field-hint">{b.projectIds.length === 0 ? '不限定项目' : '未绑定有效项目'}</span>
+          )}
           {b.hint && (
             <span className="binding-hint-tip">
               <InfoTip text={`专属提示词：${b.hint}`} />
@@ -659,6 +701,10 @@ export function BindingsPage() {
 
   const singleNick = form.kind === 'direct' ? (singleTargetMeta?.nickName ?? '').trim() : '';
   const showSingleNick = Boolean(singleNick && singleNick !== form.targetName.trim());
+  const hasGroupInForm = isBatchForm ? form.targets.some((t) => t.kind === 'group') : form.kind === 'group';
+  const hasMixedKindsInBatch = isBatchForm && hasGroupInForm && form.targets.some((t) => t.kind === 'direct');
+  const isWhitelistMode = !settings.autoRecognizeUnbound;
+  const isWhitelistEmpty = isWhitelistMode && enabledCount === 0;
 
   return (
     <>
@@ -685,6 +731,29 @@ export function BindingsPage() {
                 <User size={14} />
                 新增单聊关联
               </button>
+            </div>
+          </div>
+
+          <div
+            className={`binding-policy-bar${isWhitelistEmpty ? ' is-warn' : isWhitelistMode ? ' is-whitelist' : ''}`}
+          >
+            <div className="binding-policy-left">
+              <span className="binding-policy-title">仅监听已关联会话</span>
+              <InfoTip text="关闭（默认）：未在下方配置的群聊（@我）和单聊也会自动识别任务。开启（白名单）：仅监听下方已启用的会话，其余会话不再新建任务（已有未完成任务的引用回复仍可正常收尾）。" />
+              <span className="binding-policy-sub">
+                {!isWhitelistMode
+                  ? '未在下方配置的会话按默认规则触发（群聊 @我 · 单聊全部）'
+                  : isWhitelistEmpty
+                    ? '当前没有已启用的关联会话，将不会识别新任务，请在下方新增或开启会话'
+                    : `仅监听下方 ${enabledCount} 个已启用的会话，其余会话不再新建任务`}
+              </span>
+            </div>
+            <div className="binding-policy-right">
+              <Toggle
+                checked={isWhitelistMode}
+                onChange={(v) => void saveSettings({ autoRecognizeUnbound: !v })}
+                label="仅监听已关联会话"
+              />
             </div>
           </div>
 
@@ -781,7 +850,7 @@ export function BindingsPage() {
         initialBatchMode={pickerMode === 'rebatch'}
         initialSelectedKeys={pickerMode === 'rebatch' ? pickerInitialKeys : undefined}
         confirmLabel={
-          pickerMode === 'repick' ? '确认更换' : pickerMode === 'rebatch' ? '确认更新已选' : '下一步：选择项目'
+          pickerMode === 'repick' ? '确认更换' : pickerMode === 'rebatch' ? '确认更新已选' : '下一步：配置关联'
         }
         onClose={() => setPickerOpen(false)}
         onConfirm={handlePickerConfirm}
@@ -803,7 +872,7 @@ export function BindingsPage() {
       />
 
       {modalOpen && (
-        <div className="modal-backdrop" onMouseDown={tryCloseModal}>
+        <div className="modal-backdrop align-top" onMouseDown={tryCloseModal}>
           <div
             className="modal"
             role="dialog"
@@ -897,8 +966,8 @@ export function BindingsPage() {
                           }));
                         }}
                         options={[
-                          { value: 'group', label: '群聊（@我时触发）' },
-                          { value: 'direct', label: '单聊联系人（发消息即触发）' },
+                          { value: 'group', label: '群聊' },
+                          { value: 'direct', label: '单聊联系人' },
                         ]}
                       />
                     </div>
@@ -992,10 +1061,31 @@ export function BindingsPage() {
                 </div>
               )}
 
+              {hasGroupInForm && (
+                <div className="binding-trigger-row">
+                  <span className="field-label" style={{ margin: 0 }}>
+                    {hasMixedKindsInBatch ? '群聊触发时机（仅群聊）' : '群聊触发时机'}
+                  </span>
+                  <Segmented<GroupTriggerMode>
+                    value={form.triggerMode}
+                    onChange={(v) => setForm((prev) => ({ ...prev, triggerMode: v, triggerModeTouched: true }))}
+                    options={[
+                      { value: 'mention', label: '仅 @我 时' },
+                      { value: 'all', label: '群内所有消息' },
+                    ]}
+                  />
+                </div>
+              )}
+
               <div className="form-field">
-                <label className="field-label">关联项目 *</label>
+                <label className="field-label">
+                  <span>
+                    关联项目
+                    <span className="field-label-opt">（可选，留空表示不限定项目）</span>
+                  </span>
+                </label>
                 {projects.length === 0 ? (
-                  <div className="field-hint">请先在「项目资产库」添加项目</div>
+                  <div className="field-hint">暂未添加本地项目，保存后将不限定项目</div>
                 ) : (
                   <div className="project-check-grid">
                     {projects.map((p) => {
@@ -1031,7 +1121,8 @@ export function BindingsPage() {
                 />
                 {isBatchForm && batchMergeCount > 0 && (
                   <div className="field-hint">
-                    已选会话中包含 {batchMergeCount} 条已有规则：留空将保留原提示词，填写则会统一覆盖。
+                    已选会话中包含 {batchMergeCount} 条已有规则：专属提示词留空将保留原值，填写则统一覆盖
+                    {hasGroupInForm ? '；未切换群聊触发时机则保留原设置' : ''}。
                   </div>
                 )}
               </div>

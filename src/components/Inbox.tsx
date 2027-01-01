@@ -119,6 +119,7 @@ export function Inbox() {
   const todos = useApp((s) => s.todos);
   const projects = useApp((s) => s.projects);
   const bindings = useApp((s) => s.bindings);
+  const settings = useApp((s) => s.settings);
   const source = useApp((s) => s.source);
   const modelConfig = useApp((s) => s.modelConfig);
   const setPage = useApp((s) => s.setPage);
@@ -542,6 +543,8 @@ export function Inbox() {
   const engineReady = modelConfig.triageReady;
   const sourceReady = source.configured || source.ok;
   const hasProjects = projects.length > 0;
+  const enabledBindingsCount = useMemo(() => bindings.filter((b) => b.enabled).length, [bindings]);
+  const hasEnabledBindings = enabledBindingsCount > 0;
   const allRequiredReady = sourceReady && engineReady;
   const sourceListening = source.ok && !source.paused;
   const bulkDisabled = acting || exporting;
@@ -1000,16 +1003,16 @@ export function Inbox() {
             <li>
               <button
                 type="button"
-                className={`onboarding-row is-optional${bindings.length > 0 ? ' is-done' : ''}`}
+                className={`onboarding-row${settings.autoRecognizeUnbound ? ' is-optional' : ''}${hasEnabledBindings ? ' is-done' : ''}`}
                 onClick={() => setPage('bindings')}
               >
                 <Link2 size={15} className="onboarding-icon" />
                 <span className="onboarding-label">
                   关联会话
-                  <span className="onboarding-optional">可选</span>
+                  {settings.autoRecognizeUnbound && <span className="onboarding-optional">可选</span>}
                 </span>
                 <span className="onboarding-tail">
-                  {bindings.length > 0 ? (
+                  {hasEnabledBindings ? (
                     <Check size={15} className="onboarding-check" />
                   ) : (
                     <ArrowRight size={14} className="onboarding-arrow" />
@@ -1022,10 +1025,22 @@ export function Inbox() {
       ) : todos.length === 0 ? (
         <div className="empty-state onboarding-canvas">
           {sourceListening ? (
-            <div className="onboarding-ready">
-              <Check size={15} className="onboarding-check" />
-              <span>正在监听钉钉，等待新提问</span>
-            </div>
+            !settings.autoRecognizeUnbound && !hasEnabledBindings ? (
+              <button type="button" className="onboarding-status-btn" onClick={() => setPage('bindings')}>
+                <AlertCircle size={15} className="onboarding-warn-icon" />
+                <span>白名单模式下尚未启用任何会话</span>
+                <ArrowRight size={14} className="onboarding-arrow" />
+              </button>
+            ) : (
+              <div className="onboarding-ready">
+                <Check size={15} className="onboarding-check" />
+                <span>
+                  {settings.autoRecognizeUnbound
+                    ? '正在监听钉钉，等待新提问'
+                    : `白名单监听中（${enabledBindingsCount} 个会话）`}
+                </span>
+              </div>
+            )
           ) : (
             <button
               type="button"

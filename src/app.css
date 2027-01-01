@@ -1935,6 +1935,79 @@
 }
 
 /* Binding List (Compact Grouped Single-Row) */
+.binding-policy-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  min-height: 44px;
+  padding: 9px 14px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
+}
+.binding-policy-bar.is-whitelist {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+.binding-policy-bar.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--border));
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+}
+.binding-policy-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+.binding-policy-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.binding-policy-sub {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.binding-policy-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.binding-trigger-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 36%, transparent);
+}
+.binding-trigger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.field-label-opt {
+  font-weight: 400;
+  color: var(--text-3);
+  margin-left: 2px;
+}
+
 .binding-toolbar {
   display: flex;
   align-items: center;
@@ -2327,6 +2400,12 @@
   justify-content: center;
   padding: 20px;
 }
+.modal-backdrop.align-top {
+  align-items: flex-start;
+  /* 与 ConversationPickerModal（height: min(620px, 88vh)）保持完全一致的顶部落点，既不贴顶又消除切换抖动 */
+  padding-top: max(20px, calc((100vh - min(620px, 88vh)) / 2));
+  padding-bottom: 20px;
+}
 :root[data-theme='dark'] .modal-backdrop {
   background: rgba(0, 0, 0, 0.58);
 }
@@ -2341,6 +2420,9 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+.modal-backdrop.align-top .modal {
+  max-height: min(620px, 88vh, calc(100vh - 40px));
 }
 .modal-head {
   padding: 14px 18px;

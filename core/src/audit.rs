@@ -916,7 +916,8 @@ fn render_audit_markdown_with_limit(
     };
     let _ = writeln!(
         md,
-        "- 当前引擎配置：{engine_desc} | 全量项目兜底：{} | 自动归并：{} | 过滤寒暄：{} | 包含机器人：{} | 精简模式：{}",
+        "- 当前引擎配置：{engine_desc} | 未关联自动识别：{} | 全量项目兜底：{} | 自动归并：{} | 过滤寒暄：{} | 包含机器人：{} | 精简模式：{}",
+        yn(opts.settings.auto_recognize_unbound),
         yn(opts.settings.fallback_all_projects),
         yn(opts.settings.auto_merge_followups),
         yn(opts.settings.filter_chitchat),

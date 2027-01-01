@@ -3,6 +3,7 @@ export type Accent = 'blue' | 'amber' | 'slate' | 'rose';
 export type Page = 'desk' | 'projects' | 'bindings';
 export type SettingsTab = 'providers' | 'triage' | 'source' | 'appearance';
 export type BindingKind = 'group' | 'direct';
+export type GroupTriggerMode = 'mention' | 'all';
 export type ConversationType = 'group' | 'single';
 export type ThinkingMode = 'default' | 'disabled' | 'enabled' | 'low' | 'medium' | 'high';
 export type TaskIntent = 'bug' | 'field' | 'feasibility' | 'sql' | 'general' | 'chitchat';
@@ -16,7 +17,7 @@ export type TodoStatus =
   | 'done'
   | 'voided'
   | 'ignored';
-export type Trigger = 'mention' | 'direct' | 'mention_all' | 'followup' | (string & {});
+export type Trigger = 'mention' | 'direct' | 'mention_all' | 'followup' | 'group_all' | (string & {});
 
 export interface SourceConfig {
   id: string;
@@ -33,6 +34,7 @@ export interface Settings {
   uid: string;
   pollIntervalSecs: number;
   sources?: SourceConfig[];
+  autoRecognizeUnbound: boolean;
   fallbackAllProjects: boolean;
   autoMergeFollowups: boolean;
   filterChitchat: boolean;
@@ -67,6 +69,8 @@ export interface Binding {
   projectIds: string[];
   /** 通过「复制答案时提示添加」沉淀的关联项目 ID */
   autoProjectIds: string[];
+  /** 群聊触发时机：mention（仅 @我 时） | all（群内所有消息，不含明确 @他人） */
+  triggerMode: GroupTriggerMode;
   hint: string;
   enabled: boolean;
   createdAt: number;
@@ -80,6 +84,7 @@ export interface BindingSaveInput {
   targetId: string;
   targetName: string;
   projectIds: string[];
+  triggerMode?: GroupTriggerMode;
   hint: string;
   enabled: boolean;
 }

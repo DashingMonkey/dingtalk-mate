@@ -353,6 +353,8 @@ pub fn triage_message_with_provider(
 
     let followup_rule = if ctx.trigger == "followup" {
         "\n4.1 【群聊跟进模式】当前群消息没有 @我，系统只考虑它是否是对上方某个未完成任务的直接补充/追问（无法新建任务）。如果对方是在跟群里其他同事讨论别的事情、或与已有未完成任务并非同一具体问题，必须直接返回 action=\"ignore\"，严禁强行归并。"
+    } else if ctx.trigger == "group_all" {
+        "\n4.1 【群全消息监听模式】当前群聊开启了全消息监听，本条消息未 @我。请先判断它是否为需要我处理、排查或回复的问题/请求：若只是群成员间闲聊、内部同步、或群里其他同事已明确接手/完整解答的问题，直接返回 action=\"ignore\"；若与上方未完成任务属于同一具体问题则归并，若为新问题则 action=\"create\"。"
     } else {
         ""
     };

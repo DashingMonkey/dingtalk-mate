@@ -19,9 +19,9 @@ use crate::{
     clock::{Clock, SystemClock},
     error::{CoreError, Result},
     model::{
-        AuditStats, Binding, BindingInput, ConversationInfo, DetectionRunEntry, ModelConfig,
-        ModelSettings, NewTodo, Project, ProjectInput, Settings, TaskMessage, Todo, TokenUsage,
-        ToolTraceEntry, TriageLogEntry,
+        AuditStats, Binding, BindingInput, ConversationInfo, DetectionRunEntry,
+        GROUP_TRIGGER_MODES, ModelConfig, ModelSettings, NewTodo, Project, ProjectInput, Settings,
+        TaskMessage, Todo, TokenUsage, ToolTraceEntry, TriageLogEntry,
     },
 };
 
@@ -186,15 +186,16 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 
 CREATE TABLE IF NOT EXISTS bindings (
-  id          TEXT PRIMARY KEY,
-  source      TEXT NOT NULL DEFAULT 'dingtalk:main',
-  kind        TEXT NOT NULL CHECK (kind IN ('group','direct')),
-  target_id   TEXT NOT NULL,
-  target_name TEXT NOT NULL DEFAULT '',
-  hint        TEXT NOT NULL DEFAULT '',
-  enabled     INTEGER NOT NULL DEFAULT 1,
-  created_at  INTEGER NOT NULL,
-  updated_at  INTEGER NOT NULL
+  id           TEXT PRIMARY KEY,
+  source       TEXT NOT NULL DEFAULT 'dingtalk:main',
+  kind         TEXT NOT NULL CHECK (kind IN ('group','direct')),
+  target_id    TEXT NOT NULL,
+  target_name  TEXT NOT NULL DEFAULT '',
+  trigger_mode TEXT NOT NULL DEFAULT 'mention',
+  hint         TEXT NOT NULL DEFAULT '',
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS binding_projects (
@@ -550,12 +551,14 @@ fn ensure_v2_extensions(conn: &Connection) -> Result<()> {
     let needs_runs_uniq = !index_exists(conn, "idx_detection_runs_todo_seq")?;
     let needs_conv_nick = !column_exists(conn, "conversations", "nick_name")?;
     let needs_todo_recent_ctx = !column_exists(conn, "todos", "recent_context")?;
+    let needs_binding_trigger_mode = !column_exists(conn, "bindings", "trigger_mode")?;
     if !needs_settled
         && !needs_todos_idx
         && !needs_bindings_uniq
         && !needs_runs_uniq
         && !needs_conv_nick
         && !needs_todo_recent_ctx
+        && !needs_binding_trigger_mode
     {
         return Ok(());
     }
@@ -570,6 +573,11 @@ fn ensure_v2_extensions(conn: &Connection) -> Result<()> {
     if needs_todo_recent_ctx {
         tx.execute_batch(
             "ALTER TABLE todos ADD COLUMN recent_context TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if needs_binding_trigger_mode {
+        tx.execute_batch(
+            "ALTER TABLE bindings ADD COLUMN trigger_mode TEXT NOT NULL DEFAULT 'mention';",
         )?;
     }
     if needs_settled {
@@ -777,6 +785,41 @@ pub struct CreateTodoAtomicParams<'a> {
 pub struct AppStore {
     conn: Connection,
     clock: Arc<dyn Clock>,
+}
+
+fn normalize_binding_trigger_mode(
+    kind: &str,
+    raw: Option<&str>,
+    fallback: &str,
+) -> Result<String> {
+    if kind != "group" {
+        return Ok("mention".to_string());
+    }
+    let default_mode = if fallback.eq_ignore_ascii_case("all") {
+        "all"
+    } else {
+        "mention"
+    };
+    let Some(val) = raw else {
+        return Ok(default_mode.to_string());
+    };
+    let trimmed = val.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(default_mode.to_string());
+    }
+    if GROUP_TRIGGER_MODES.contains(&trimmed.as_str()) {
+        Ok(trimmed)
+    } else {
+        Err(CoreError::msg("群聊触发时机只能是 mention 或 all"))
+    }
+}
+
+fn sanitize_stored_trigger_mode(kind: &str, raw: String) -> String {
+    if kind == "group" && raw.trim().eq_ignore_ascii_case("all") {
+        "all".to_string()
+    } else {
+        "mention".to_string()
+    }
 }
 
 impl AppStore {
@@ -1222,23 +1265,26 @@ impl AppStore {
 
     pub fn list_bindings(&self) -> Result<Vec<Binding>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, source, kind, target_id, target_name, hint, enabled, created_at, updated_at \
+            "SELECT id, source, kind, target_id, target_name, trigger_mode, hint, enabled, created_at, updated_at \
              FROM bindings ORDER BY updated_at DESC",
         )?;
         let raw: Vec<Binding> = stmt
             .query_map([], |row| {
+                let kind: String = row.get(2)?;
+                let trigger_mode = sanitize_stored_trigger_mode(&kind, row.get(5)?);
                 Ok(Binding {
                     id: row.get(0)?,
                     source: row.get(1)?,
-                    kind: row.get(2)?,
+                    kind,
                     target_id: row.get(3)?,
                     target_name: row.get(4)?,
                     project_ids: Vec::new(),
                     auto_project_ids: Vec::new(),
-                    hint: row.get(5)?,
-                    enabled: row.get::<_, i64>(6)? != 0,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
+                    trigger_mode,
+                    hint: row.get(6)?,
+                    enabled: row.get::<_, i64>(7)? != 0,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1285,22 +1331,25 @@ impl AppStore {
         let mut b: Option<Binding> = self
             .conn
             .query_row(
-                "SELECT id, source, kind, target_id, target_name, hint, enabled, created_at, updated_at \
+                "SELECT id, source, kind, target_id, target_name, trigger_mode, hint, enabled, created_at, updated_at \
                  FROM bindings WHERE id = ?1",
                 params![id],
                 |row| {
+                    let kind: String = row.get(2)?;
+                    let trigger_mode = sanitize_stored_trigger_mode(&kind, row.get(5)?);
                     Ok(Binding {
                         id: row.get(0)?,
                         source: row.get(1)?,
-                        kind: row.get(2)?,
+                        kind,
                         target_id: row.get(3)?,
                         target_name: row.get(4)?,
                         project_ids: Vec::new(),
                         auto_project_ids: Vec::new(),
-                        hint: row.get(5)?,
-                        enabled: row.get::<_, i64>(6)? != 0,
-                        created_at: row.get(7)?,
-                        updated_at: row.get(8)?,
+                        trigger_mode,
+                        hint: row.get(6)?,
+                        enabled: row.get::<_, i64>(7)? != 0,
+                        created_at: row.get(8)?,
+                        updated_at: row.get(9)?,
                     })
                 },
             )
@@ -1355,14 +1404,22 @@ impl AppStore {
                     format!("会话「{label}」已存在关联规则，请直接编辑原规则或选择其他会话")
                 }));
             }
+            let fallback_mode = if old.kind == "group" {
+                old.trigger_mode.as_str()
+            } else {
+                "mention"
+            };
+            let trigger_mode =
+                normalize_binding_trigger_mode(kind, input.trigger_mode.as_deref(), fallback_mode)?;
             tx.execute(
-                "UPDATE bindings SET source=?2, kind=?3, target_id=?4, target_name=?5, hint=?6, enabled=?7, updated_at=?8 WHERE id=?1",
+                "UPDATE bindings SET source=?2, kind=?3, target_id=?4, target_name=?5, trigger_mode=?6, hint=?7, enabled=?8, updated_at=?9 WHERE id=?1",
                 params![
                     old.id,
                     source,
                     kind,
                     target_id,
                     input.target_name.trim(),
+                    trigger_mode,
                     hint,
                     if input.enabled { 1 } else { 0 },
                     now
@@ -1372,19 +1429,22 @@ impl AppStore {
         } else {
             let source = explicit_source.unwrap_or(DEFAULT_DINGTALK_SOURCE_ID);
             // 若同 (source, kind, target_id) 已存在记录，执行平滑更新而非唯一约束报错
-            let duplicate_id: Option<String> = tx
+            let duplicate: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT id FROM bindings WHERE source = ?1 AND kind = ?2 AND target_id = ?3 LIMIT 1",
+                    "SELECT id, trigger_mode FROM bindings WHERE source = ?1 AND kind = ?2 AND target_id = ?3 LIMIT 1",
                     params![source, kind, target_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some(dup_id) = duplicate_id {
+            if let Some((dup_id, old_mode)) = duplicate {
+                let trigger_mode =
+                    normalize_binding_trigger_mode(kind, input.trigger_mode.as_deref(), &old_mode)?;
                 tx.execute(
-                    "UPDATE bindings SET target_name=?2, hint=?3, enabled=?4, updated_at=?5 WHERE id=?1",
+                    "UPDATE bindings SET target_name=?2, trigger_mode=?3, hint=?4, enabled=?5, updated_at=?6 WHERE id=?1",
                     params![
                         dup_id,
                         input.target_name.trim(),
+                        trigger_mode,
                         hint,
                         if input.enabled { 1 } else { 0 },
                         now
@@ -1393,15 +1453,18 @@ impl AppStore {
                 dup_id
             } else {
                 let id = Uuid::new_v4().to_string();
+                let trigger_mode =
+                    normalize_binding_trigger_mode(kind, input.trigger_mode.as_deref(), "mention")?;
                 tx.execute(
-                    "INSERT INTO bindings (id, source, kind, target_id, target_name, hint, enabled, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO bindings (id, source, kind, target_id, target_name, trigger_mode, hint, enabled, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         id,
                         source,
                         kind,
                         target_id,
                         input.target_name.trim(),
+                        trigger_mode,
                         hint,
                         if input.enabled { 1 } else { 0 },
                         now,
@@ -4207,6 +4270,7 @@ mod tests {
                 target_id: "wx_room".into(),
                 target_name: "微信群".into(),
                 project_ids: vec![p1.id.clone()],
+                trigger_mode: None,
                 hint: String::new(),
                 enabled: true,
             })
@@ -4222,6 +4286,7 @@ mod tests {
                 target_id: "wx_room".into(),
                 target_name: "微信群（改名）".into(),
                 project_ids: vec![p1.id],
+                trigger_mode: None,
                 hint: "补充说明".into(),
                 enabled: true,
             })
@@ -4261,6 +4326,7 @@ mod tests {
                 target_id: "cid-1".into(),
                 target_name: "华东实施群".into(),
                 project_ids: vec![p1.id.clone(), p2.id.clone()],
+                trigger_mode: None,
                 hint: "优先看 release/2.4".into(),
                 enabled: true,
             })
@@ -4548,6 +4614,7 @@ mod tests {
                 target_id: "cid_g1".into(),
                 target_name: "研发群".into(),
                 project_ids: vec![p1.id.clone(), p3.id.clone()],
+                trigger_mode: None,
                 hint: "优先 release/2.0".into(),
                 enabled: true,
             })
@@ -5198,6 +5265,7 @@ mod tests {
                 target_id: "cid_a".into(),
                 target_name: "群A".into(),
                 project_ids: vec![p.id.clone()],
+                trigger_mode: None,
                 hint: String::new(),
                 enabled: true,
             })
@@ -5210,6 +5278,7 @@ mod tests {
                 target_id: "cid_b".into(),
                 target_name: "群B".into(),
                 project_ids: vec![p.id.clone()],
+                trigger_mode: None,
                 hint: String::new(),
                 enabled: true,
             })
@@ -5223,11 +5292,132 @@ mod tests {
                 target_id: "cid_b".into(),
                 target_name: "群B".into(),
                 project_ids: vec![p.id],
+                trigger_mode: None,
                 hint: String::new(),
                 enabled: true,
             })
             .expect_err("编辑冲突必须返回友好中文错误而非原始 UNIQUE 报错");
         let msg = err.to_string();
         assert!(msg.contains("群B") && msg.contains("已存在关联规则"), "msg={msg}");
+    }
+
+    #[test]
+    fn binding_trigger_mode_crud_migration_and_zero_projects() {
+        let (_dir, store) = open_temp();
+        let p1 = store
+            .save_project(&ProjectInput {
+                id: None,
+                name: "OMS".into(),
+                aliases: vec![],
+                path: "/tmp/oms".into(),
+                notes: String::new(),
+            })
+            .unwrap();
+
+        let created = store
+            .save_binding(&BindingInput {
+                id: None,
+                source: Some(DEFAULT_DINGTALK_SOURCE_ID.into()),
+                kind: "group".into(),
+                target_id: "cid_vip_support".into(),
+                target_name: "华东客户反馈群".into(),
+                project_ids: vec![],
+                trigger_mode: Some("all".into()),
+                hint: "客户反馈全量跟进".into(),
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(created.trigger_mode, "all");
+        assert!(created.project_ids.is_empty());
+
+        let preserved = store
+            .save_binding(&BindingInput {
+                id: Some(created.id.clone()),
+                source: None,
+                kind: "group".into(),
+                target_id: "cid_vip_support".into(),
+                target_name: "华东客户反馈群（改名）".into(),
+                project_ids: vec![],
+                trigger_mode: None,
+                hint: "客户反馈全量跟进".into(),
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(preserved.trigger_mode, "all");
+
+        let auto_added = store
+            .add_auto_binding_projects(
+                DEFAULT_DINGTALK_SOURCE_ID,
+                "group",
+                "cid_vip_support",
+                "华东客户反馈群",
+                &[],
+                std::slice::from_ref(&p1.id),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(auto_added.trigger_mode, "all");
+        assert_eq!(auto_added.project_ids, vec![p1.id.clone()]);
+
+        assert!(
+            store
+                .save_binding(&BindingInput {
+                    id: Some(created.id.clone()),
+                    source: None,
+                    kind: "group".into(),
+                    target_id: "cid_vip_support".into(),
+                    target_name: "华东客户反馈群".into(),
+                    project_ids: vec![],
+                    trigger_mode: Some("invalid".into()),
+                    hint: String::new(),
+                    enabled: true,
+                })
+                .is_err()
+        );
+
+        let as_direct = store
+            .save_binding(&BindingInput {
+                id: Some(created.id.clone()),
+                source: None,
+                kind: "direct".into(),
+                target_id: "30001".into(),
+                target_name: "大客户联系人".into(),
+                project_ids: vec![],
+                trigger_mode: Some("all".into()),
+                hint: String::new(),
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(as_direct.trigger_mode, "mention");
+
+        let mig_dir = tempfile::tempdir().unwrap();
+        let legacy_path = mig_dir.path().join("legacy_v2.db");
+        {
+            let legacy_store = AppStore::open(&legacy_path).unwrap();
+            legacy_store
+                .conn
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     DROP TABLE bindings;
+                     CREATE TABLE bindings (
+                       id          TEXT PRIMARY KEY,
+                       source      TEXT NOT NULL DEFAULT 'dingtalk:main',
+                       kind        TEXT NOT NULL CHECK (kind IN ('group','direct')),
+                       target_id   TEXT NOT NULL,
+                       target_name TEXT NOT NULL DEFAULT '',
+                       hint        TEXT NOT NULL DEFAULT '',
+                       enabled     INTEGER NOT NULL DEFAULT 1,
+                       created_at  INTEGER NOT NULL,
+                       updated_at  INTEGER NOT NULL
+                     );
+                     INSERT INTO bindings (id, source, kind, target_id, target_name, hint, enabled, created_at, updated_at)
+                     VALUES ('b_old', 'dingtalk:main', 'group', 'cid_old', '老群', '', 1, 1, 1);
+                     PRAGMA foreign_keys = ON;",
+                )
+                .unwrap();
+        }
+        let migrated = AppStore::open(&legacy_path).unwrap();
+        let b_old = migrated.get_binding("b_old").unwrap().unwrap();
+        assert_eq!(b_old.trigger_mode, "mention");
     }
 }

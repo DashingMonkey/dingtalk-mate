@@ -941,17 +941,22 @@ fn dispatch(
         "binding.save" => {
             let input: BindingInput =
                 serde_json::from_value(params).map_err(|e| format!("关联参数错误：{e}"))?;
-            to_value(service.save_binding(input).map_err(err)?)
+            let saved = service.save_binding(input).map_err(err)?;
+            wakes.wake_ingest();
+            to_value(saved)
         }
         "binding.delete" => {
             let id: String = field(&params, "id")?;
             service.delete_binding(&id).map_err(err)?;
+            wakes.wake_ingest();
             ok()
         }
         "binding.toggle" => {
             let id: String = field(&params, "id")?;
             let enabled: bool = field(&params, "enabled")?;
-            to_value(service.toggle_binding(&id, enabled).map_err(err)?)
+            let saved = service.toggle_binding(&id, enabled).map_err(err)?;
+            wakes.wake_ingest();
+            to_value(saved)
         }
 
         "settings.save" => {

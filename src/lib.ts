@@ -288,6 +288,8 @@ export function triggerLabel(trigger: Trigger): string {
       return '私聊';
     case 'followup':
       return '后续追问';
+    case 'group_all':
+      return '群全消息';
     default:
       return trigger;
   }
