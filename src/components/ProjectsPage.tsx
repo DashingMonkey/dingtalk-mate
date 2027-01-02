@@ -152,7 +152,7 @@ export function ProjectsPage() {
     <ScrollArea layout="fill" viewportClassName="page-scroll">
       <div className="page-inner">
         <div className="page-header">
-          <h1 className="page-title">项目资产库</h1>
+          <h1 className="page-title">项目</h1>
           <button type="button" className="btn primary" onClick={openNew}>
             <Plus size={15} />
             新增项目

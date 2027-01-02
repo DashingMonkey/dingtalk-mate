@@ -2079,7 +2079,7 @@ impl MultiToolBox {
         }
         if boxes.is_empty() {
             return Err(CoreError::msg(
-                "未找到可访问的本地项目目录，请在「项目资产库」确认目录路径是否存在",
+                "未找到可访问的本地项目目录，请在「项目」确认目录路径是否存在",
             ));
         }
         Ok(Self {

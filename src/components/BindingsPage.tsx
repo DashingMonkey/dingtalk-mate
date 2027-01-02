@@ -711,7 +711,7 @@ export function BindingsPage() {
       <ScrollArea layout="fill" viewportClassName="page-scroll">
         <div className="page-inner">
           <div className="page-header">
-            <h1 className="page-title">会话关联</h1>
+            <h1 className="page-title">会话</h1>
             <div className="binding-header-actions">
               <button
                 type="button"
@@ -739,7 +739,6 @@ export function BindingsPage() {
           >
             <div className="binding-policy-left">
               <span className="binding-policy-title">仅监听已关联会话</span>
-              <InfoTip text="关闭（默认）：未在下方配置的群聊（@我）和单聊也会自动识别任务。开启（白名单）：仅监听下方已启用的会话，其余会话不再新建任务（已有未完成任务的引用回复仍可正常收尾）。" />
               <span className="binding-policy-sub">
                 {!isWhitelistMode
                   ? '未在下方配置的会话按默认规则触发（群聊 @我 · 单聊全部）'

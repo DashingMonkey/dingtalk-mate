@@ -246,7 +246,7 @@ export function ProjectPicker({
             <ScrollArea visibility="subtle" viewportClassName="proj-popover-list">
               {filteredProjects.length === 0 ? (
                 <div className="proj-popover-empty">
-                  {projects.length === 0 ? '请先在「项目资产库」添加项目' : '没有匹配的项目'}
+                  {projects.length === 0 ? '请先在「项目」添加项目' : '没有匹配的项目'}
                 </div>
               ) : (
                 filteredProjects.map((p) => {

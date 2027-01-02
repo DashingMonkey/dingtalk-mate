@@ -16,9 +16,9 @@ export function Sidebar() {
   const enabledBindings = bindings.filter((b) => b.enabled).length;
 
   const items: { id: Page; label: string; icon: typeof Inbox; badge?: number }[] = [
-    { id: 'desk', label: '任务应答台', icon: Inbox, badge: activeCount },
-    { id: 'projects', label: '项目资产库', icon: FolderGit2, badge: projects.length },
-    { id: 'bindings', label: '会话关联', icon: Link2, badge: enabledBindings },
+    { id: 'desk', label: '任务', icon: Inbox, badge: activeCount },
+    { id: 'projects', label: '项目', icon: FolderGit2, badge: projects.length },
+    { id: 'bindings', label: '会话', icon: Link2, badge: enabledBindings },
   ];
 
   return (

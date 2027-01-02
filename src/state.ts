@@ -627,7 +627,7 @@ export const useApp = create<AppStore>((set, get) => ({
   saveProject: async (input) => {
     const saved = await rpc<Project>('project.save', input);
     await get().load();
-    get().toast(input.id ? '已更新项目信息' : '已添加项目到资产库', 'success');
+    get().toast(input.id ? '已更新项目信息' : '已添加项目', 'success');
     return saved;
   },
 
