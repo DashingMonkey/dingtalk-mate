@@ -290,7 +290,7 @@ export function ProjectPicker({
               <span className="proj-popover-hint">
                 {selected.length === 0
                   ? canFallbackProjects(settings, projects)
-                    ? '不指定项目（按需匹配项目库）'
+                    ? '不指定项目（按需检索所有项目）'
                     : '不关联项目（纯对话分析）'
                   : `已选 ${selected.length} 个项目`}
               </span>

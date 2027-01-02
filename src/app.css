@@ -1946,8 +1946,8 @@
   gap: 8px;
 }
 
-/* Binding List (Compact Grouped Single-Row) */
-.binding-policy-bar {
+/* Shared Scope Policy Bar (Bindings & Projects) */
+.policy-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1963,32 +1963,28 @@
     border-color 0.14s ease,
     background-color 0.14s ease;
 }
-.binding-policy-bar.is-whitelist {
+.policy-bar.is-strict {
   border-color: var(--accent-border);
   background: color-mix(in srgb, var(--accent) 5%, var(--surface));
 }
-.binding-policy-bar.is-warn {
-  border-color: color-mix(in srgb, var(--warn) 48%, var(--border));
-  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
-}
-.binding-policy-left {
+.policy-bar-left {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 10px;
   min-width: 0;
 }
-.binding-policy-title {
+.policy-bar-title {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
   white-space: nowrap;
 }
-.binding-policy-sub {
+.policy-bar-sub {
   font-size: 12px;
   color: var(--text-3);
 }
-.binding-policy-right {
+.policy-bar-right {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
@@ -2411,6 +2407,9 @@
   align-items: center;
   justify-content: center;
   padding: 20px;
+}
+.modal-backdrop.is-nested {
+  z-index: 1600;
 }
 .modal-backdrop.align-top {
   align-items: flex-start;

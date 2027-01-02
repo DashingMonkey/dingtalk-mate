@@ -761,7 +761,7 @@ export const useApp = create<AppStore>((set, get) => ({
         get().toast(
           updated.status === 'stopped' && analyzeEnabled
             ? allowFallback
-              ? '已清空关联项目，点击「开始分析」将按需匹配项目或基于对话分析'
+              ? '已清空关联项目，点击「开始分析」将按需检索所有项目或基于对话分析'
               : '已清空关联项目，点击「开始分析」将基于对话上下文分析'
             : '已清空关联项目',
           'success',

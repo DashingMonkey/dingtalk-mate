@@ -982,16 +982,16 @@ export function Inbox() {
             <li>
               <button
                 type="button"
-                className={`onboarding-row is-optional${hasProjects ? ' is-done' : ''}`}
-                onClick={() => setPage('projects')}
+                className={`onboarding-row${settings.autoRecognizeUnbound ? ' is-optional' : ''}${hasEnabledBindings ? ' is-done' : ''}`}
+                onClick={() => setPage('bindings')}
               >
-                <FolderGit2 size={15} className="onboarding-icon" />
+                <Link2 size={15} className="onboarding-icon" />
                 <span className="onboarding-label">
-                  添加本地项目
-                  <span className="onboarding-optional">可选</span>
+                  关联会话
+                  {settings.autoRecognizeUnbound && <span className="onboarding-optional">可选</span>}
                 </span>
                 <span className="onboarding-tail">
-                  {hasProjects ? (
+                  {hasEnabledBindings ? (
                     <Check size={15} className="onboarding-check" />
                   ) : (
                     <ArrowRight size={14} className="onboarding-arrow" />
@@ -1003,16 +1003,16 @@ export function Inbox() {
             <li>
               <button
                 type="button"
-                className={`onboarding-row${settings.autoRecognizeUnbound ? ' is-optional' : ''}${hasEnabledBindings ? ' is-done' : ''}`}
-                onClick={() => setPage('bindings')}
+                className={`onboarding-row is-optional${hasProjects ? ' is-done' : ''}`}
+                onClick={() => setPage('projects')}
               >
-                <Link2 size={15} className="onboarding-icon" />
+                <FolderGit2 size={15} className="onboarding-icon" />
                 <span className="onboarding-label">
-                  关联会话
-                  {settings.autoRecognizeUnbound && <span className="onboarding-optional">可选</span>}
+                  添加本地项目
+                  <span className="onboarding-optional">可选</span>
                 </span>
                 <span className="onboarding-tail">
-                  {hasEnabledBindings ? (
+                  {hasProjects ? (
                     <Check size={15} className="onboarding-check" />
                   ) : (
                     <ArrowRight size={14} className="onboarding-arrow" />

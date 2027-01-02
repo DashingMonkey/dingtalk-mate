@@ -17,8 +17,8 @@ export function Sidebar() {
 
   const items: { id: Page; label: string; icon: typeof Inbox; badge?: number }[] = [
     { id: 'desk', label: '任务', icon: Inbox, badge: activeCount },
-    { id: 'projects', label: '项目', icon: FolderGit2, badge: projects.length },
     { id: 'bindings', label: '会话', icon: Link2, badge: enabledBindings },
+    { id: 'projects', label: '项目', icon: FolderGit2, badge: projects.length },
   ];
 
   return (

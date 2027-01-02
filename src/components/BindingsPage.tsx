@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Link2, Pencil, RefreshCw, Search, Trash2, User, Users, X } from 'lucide-react';
+import { ChevronDown, Link2, Pencil, Plus, RefreshCw, Search, Trash2, User, Users, X } from 'lucide-react';
 import { canFallbackProjects } from '../lib';
 import { useApp } from '../state';
 import type { Binding, BindingKind, BindingSaveInput, ConversationInfo, GroupTriggerMode } from '../../shared/api';
 import { ConversationPickerModal, conversationOptionKey, conversationSource } from './ConversationPickerModal';
 import { confirmDialog } from './ConfirmDialog';
 import { InfoTip } from './InfoTip';
+import { ProjectFormModal } from './ProjectFormModal';
 import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
 import { Select } from './Select';
@@ -135,10 +136,12 @@ export function BindingsPage() {
 
   // 关联项目配置弹窗状态
   const [modalOpen, setModalOpen] = useState(false);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [form, setForm] = useState<BindingForm>(EMPTY_BINDING);
   const [saving, setSaving] = useState(false);
   const [busyBindingIds, setBusyBindingIds] = useState<Set<string>>(() => new Set());
   const confirmingDeleteRef = useRef<Set<string>>(new Set());
+  const addProjectBtnRef = useRef<HTMLButtonElement>(null);
   const modalSessionRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -159,7 +162,7 @@ export function BindingsPage() {
   });
 
   useEffect(() => {
-    if (!modalOpen || pickerOpen) return;
+    if (!modalOpen || pickerOpen || projectModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -168,7 +171,7 @@ export function BindingsPage() {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [modalOpen, pickerOpen, saving]);
+  }, [modalOpen, pickerOpen, projectModalOpen, saving]);
 
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
 
@@ -360,8 +363,15 @@ export function BindingsPage() {
   };
 
   const tryCloseModal = () => {
-    if (saving) return;
+    if (saving || projectModalOpen) return;
     setModalOpen(false);
+  };
+
+  const closeProjectModal = () => {
+    setProjectModalOpen(false);
+    window.requestAnimationFrame(() => {
+      if (mountedRef.current) addProjectBtnRef.current?.focus();
+    });
   };
 
   const toggleProjectInForm = (pid: string) => {
@@ -483,6 +493,7 @@ export function BindingsPage() {
   }, [form.kind, form.source, form.targetId, form.targets, conversations]);
 
   const handleSave = async () => {
+    if (saving || pickerOpen || projectModalOpen) return;
     const session = modalSessionRef.current;
 
     if (isBatchForm) {
@@ -639,7 +650,11 @@ export function BindingsPage() {
           )}
           {boundProjects.length === 0 && (
             <span className="field-hint">
-              {b.projectIds.length === 0 ? (allowFallbackProjects ? '按需匹配项目库' : '仅对话分析') : '未绑定有效项目'}
+              {b.projectIds.length === 0
+                ? allowFallbackProjects
+                  ? '按需检索所有项目'
+                  : '仅对话分析'
+                : '未绑定有效项目'}
             </span>
           )}
           {b.hint && (
@@ -738,12 +753,10 @@ export function BindingsPage() {
             </div>
           </div>
 
-          <div
-            className={`binding-policy-bar${isWhitelistEmpty ? ' is-warn' : isWhitelistMode ? ' is-whitelist' : ''}`}
-          >
-            <div className="binding-policy-left">
-              <span className="binding-policy-title">仅监听已关联会话</span>
-              <span className="binding-policy-sub">
+          <div className={`policy-bar${isWhitelistMode ? ' is-strict' : ''}`}>
+            <div className="policy-bar-left">
+              <span className="policy-bar-title">仅监听已关联会话</span>
+              <span className="policy-bar-sub">
                 {!isWhitelistMode
                   ? '未配置或未启用的会话按默认规则触发（群聊 @我 · 单聊全部）'
                   : isWhitelistEmpty
@@ -751,7 +764,7 @@ export function BindingsPage() {
                     : `仅监听下方 ${enabledCount} 个已启用的会话，其余会话不再新建任务`}
               </span>
             </div>
-            <div className="binding-policy-right">
+            <div className="policy-bar-right">
               <Toggle
                 checked={isWhitelistMode}
                 onChange={(v) => void saveSettings({ autoRecognizeUnbound: !v })}
@@ -875,7 +888,7 @@ export function BindingsPage() {
       />
 
       {modalOpen && (
-        <div className="modal-backdrop align-top" onMouseDown={tryCloseModal}>
+        <div className="modal-backdrop align-top" inert={pickerOpen || projectModalOpen} onMouseDown={tryCloseModal}>
           <div
             className="modal"
             role="dialog"
@@ -1081,20 +1094,34 @@ export function BindingsPage() {
               )}
 
               <div className="form-field">
-                <label className="field-label">
-                  <span>
-                    关联项目
-                    <span className="field-label-opt">
-                      {settings.fallbackAllProjects
-                        ? '（可选，留空则按需匹配全量项目库）'
-                        : '（可选，留空则仅基于对话分析，不查本地项目）'}
+                <div className="binding-target-head">
+                  <label className="field-label" style={{ margin: 0 }}>
+                    <span>
+                      关联项目
+                      <span className="field-label-opt">
+                        {settings.fallbackAllProjects
+                          ? '（可选，留空则按需检索所有项目）'
+                          : '（可选，留空则仅基于对话分析，不查本地项目）'}
+                      </span>
                     </span>
-                  </span>
-                </label>
+                  </label>
+                  <div className="binding-target-tools">
+                    <button
+                      ref={addProjectBtnRef}
+                      type="button"
+                      className="btn sm"
+                      disabled={saving}
+                      onClick={() => setProjectModalOpen(true)}
+                    >
+                      <Plus size={12} />
+                      新增项目
+                    </button>
+                  </div>
+                </div>
                 {projects.length === 0 ? (
                   <div className="field-hint">
                     {settings.fallbackAllProjects
-                      ? '暂未添加本地项目，保存后将仅基于对话分析（添加项目后可按需匹配）'
+                      ? '暂未添加本地项目，保存后将仅基于对话分析（添加项目后可按需检索）'
                       : '暂未添加本地项目，保存后将仅基于对话分析'}
                   </div>
                 ) : (
@@ -1150,6 +1177,18 @@ export function BindingsPage() {
           </div>
         </div>
       )}
+
+      <ProjectFormModal
+        open={projectModalOpen}
+        nested
+        onClose={closeProjectModal}
+        onSaved={(created) => {
+          setForm((prev) => ({
+            ...prev,
+            projectIds: prev.projectIds.includes(created.id) ? prev.projectIds : [...prev.projectIds, created.id],
+          }));
+        }}
+      />
     </>
   );
 }

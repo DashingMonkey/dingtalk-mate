@@ -1012,20 +1012,8 @@ export function SettingsModal() {
                 <div className="section-head">
                   <h2 className="section-title">
                     <Sparkles size={16} style={{ color: 'var(--accent)' }} />
-                    任务识别、项目兜底与讨论归并
+                    任务识别与讨论归并
                   </h2>
-                </div>
-
-                <div className="setting-toggle-row">
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                    <span style={{ fontWeight: 600 }}>允许全量项目库按需兜底</span>
-                    <InfoTip text="当会话未绑定项目或关联项目里找不到相关资料时，允许任务分析阶段按需查阅所有项目名、别名和备注并展开检索。" />
-                  </div>
-                  <Toggle
-                    checked={settings.fallbackAllProjects}
-                    onChange={(v) => void saveSettings({ fallbackAllProjects: v })}
-                    label="允许全量项目库按需兜底"
-                  />
                 </div>
 
                 <div className="setting-toggle-row">
@@ -1056,7 +1044,7 @@ export function SettingsModal() {
                   <span>
                     数据外传提示：使用云端模型时，任务识别阶段会附带当前会话近 1 小时内最多 30 条（本机模型 24
                     条）非机器人聊天记录作为上下文；任务分析阶段在依赖前文时会附带近 30 分钟内最多 12
-                    条一手原始上下文，且仅读取已授权项目目录内的非隐藏文件。
+                    条一手原始上下文，且仅读取已授权项目目录内的非隐藏文件（可在「会话」「项目」页分别控制监听与检索范围）。
                   </span>
                 </div>
               </section>
