@@ -22,7 +22,7 @@ import type {
 } from '../shared/api';
 import { rpc } from './bridge';
 import { evictTodoImages } from './components/TimelineImages';
-import { type DateFilter, isActiveStatus, isModelReady, presetById } from './lib';
+import { type DateFilter, canFallbackProjects, isActiveStatus, isModelReady, presetById } from './lib';
 import { applyAppearance } from './theme';
 import { createToast, dropToast, pushToast, type Toast, type ToastOptions, type ToastTone } from './toast';
 
@@ -696,7 +696,7 @@ export const useApp = create<AppStore>((set, get) => ({
     try {
       await rpc('binding.delete', { id });
       await get().load();
-      get().toast('已删除关联规则', 'info');
+      get().toast('已删除会话关联', 'info');
     } catch (e) {
       get().toast(`删除关联失败：${String(e)}`, 'error');
     }
@@ -755,9 +755,15 @@ export const useApp = create<AppStore>((set, get) => ({
     try {
       const updated = await rpc<Todo>('todo.setProjects', { id, projectIds });
       await get().load();
+      const analyzeEnabled = get().modelConfig.analyzeEnabled;
+      const allowFallback = canFallbackProjects(get().settings, get().projects);
       if (projectIds.length === 0) {
         get().toast(
-          updated.status === 'stopped' ? '已清空关联项目，点击「开始分析」基于对话上下文分析' : '已清空关联项目',
+          updated.status === 'stopped' && analyzeEnabled
+            ? allowFallback
+              ? '已清空关联项目，点击「开始分析」将按需匹配项目或基于对话分析'
+              : '已清空关联项目，点击「开始分析」将基于对话上下文分析'
+            : '已清空关联项目',
           'success',
         );
       } else {
@@ -766,7 +772,7 @@ export const useApp = create<AppStore>((set, get) => ({
           .filter((n): n is string => Boolean(n));
         const label = names.length > 0 ? `「${names.join('、')}」` : '所选项目';
         get().toast(
-          updated.status === 'stopped'
+          updated.status === 'stopped' && analyzeEnabled
             ? `已切换关联项目为${label}，点击「开始分析」按新项目重新分析`
             : `已切换关联项目为${label}`,
           'success',

@@ -26,6 +26,7 @@ import { isTauriRuntime, rpc } from '../bridge';
 import {
   type DateFilter,
   INTENT_META,
+  canFallbackProjects,
   downloadMarkdownFile,
   formatDateTime,
   formatDayGroupLabel,
@@ -547,6 +548,7 @@ export function Inbox() {
   const hasEnabledBindings = enabledBindingsCount > 0;
   const allRequiredReady = sourceReady && engineReady;
   const sourceListening = source.ok && !source.paused;
+  const allowFallbackProjects = canFallbackProjects(settings, projects);
   const bulkDisabled = acting || exporting;
 
   return (
@@ -865,10 +867,6 @@ export function Inbox() {
                           {todo.routingMode === 'revoked' && linkedProjects.length === 0 && (
                             <span className="proj-pill fallback">原项目已删</span>
                           )}
-                          {todo.routingMode === 'unassigned' &&
-                            todo.status === 'stopped' &&
-                            projects.length > 0 &&
-                            linkedProjects.length === 0 && <span className="proj-pill fallback">待选项目</span>}
                         </div>
                         <span className="task-card-time" title={timeTitle}>
                           {formatRelativeTime(displayTs, nowMs)}
@@ -884,7 +882,9 @@ export function Inbox() {
                           <span className="task-card-ai-text">
                             {todo.toolTrace.length > 0
                               ? `AI 正在检索分析中（已调用 ${todo.toolTrace.length} 次工具）…`
-                              : 'AI 正在分析上下文与检索项目资料…'}
+                              : linkedProjects.length > 0 || allowFallbackProjects
+                                ? 'AI 正在分析上下文与检索项目资料…'
+                                : 'AI 正在分析对话上下文…'}
                           </span>
                         </div>
                       )}

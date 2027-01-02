@@ -1,6 +1,6 @@
 import { ChevronDown, Copy, Minus, RefreshCw, Settings2, Square, X } from 'lucide-react';
 import { isTauriRuntime, rpc, type DesktopPlatform } from '../bridge';
-import { presetById } from '../lib';
+import { modelMissingReason, presetById } from '../lib';
 import { useApp } from '../state';
 import { BrandLogo } from './BrandLogo';
 
@@ -16,7 +16,9 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const model = useApp((s) => s.model);
   const modelConfig = useApp((s) => s.modelConfig);
   const settings = useApp((s) => s.settings);
+  const bindings = useApp((s) => s.bindings);
   const refreshing = useApp((s) => s.refreshingSource);
+  const setPage = useApp((s) => s.setPage);
   const refreshSource = useApp((s) => s.refreshSource);
   const openSettings = useApp((s) => s.openSettings);
   const toast = useApp((s) => s.toast);
@@ -29,6 +31,8 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
   const triageReady = modelConfig.triageReady;
   const engineReady = triageReady && (!modelConfig.analyzeEnabled || modelConfig.analyzeReady);
   const sourceReady = source.configured || source.ok;
+  const enabledBindingsCount = bindings.filter((b) => b.enabled).length;
+  const isWhitelistMode = !settings.autoRecognizeUnbound;
 
   const pillAction = !loaded
     ? {
@@ -59,12 +63,26 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
               onClick: () => openSettings('source'),
             }
           : source.ok
-            ? {
-                tone: 'ok' as const,
-                label: `SQLite 只读监听中 · ${source.conversationCount} 会话`,
-                title: '查看钉钉本地 SQLite 只读监听状态',
-                onClick: () => openSettings('source'),
-              }
+            ? isWhitelistMode && enabledBindingsCount === 0
+              ? {
+                  tone: 'warn' as const,
+                  label: '白名单未启用会话',
+                  title: '已开启「仅监听已关联会话」，但尚未启用任何会话，点击前往「会话」配置',
+                  onClick: () => setPage('bindings'),
+                }
+              : isWhitelistMode
+                ? {
+                    tone: 'ok' as const,
+                    label: `白名单监听中 · ${enabledBindingsCount} 会话`,
+                    title: `仅监听已启用的 ${enabledBindingsCount} 个会话（钉钉共同步 ${source.conversationCount} 个会话），点击查看数据源状态`,
+                    onClick: () => openSettings('source'),
+                  }
+                : {
+                    tone: 'ok' as const,
+                    label: `SQLite 只读监听中 · ${source.conversationCount} 会话`,
+                    title: '查看钉钉本地 SQLite 只读监听状态',
+                    onClick: () => openSettings('source'),
+                  }
             : source.error
               ? {
                   tone: 'warn' as const,
@@ -97,14 +115,37 @@ export function TitleBar({ platform, maximized }: TitleBarProps) {
       ? '识别 + 分析双模型'
       : `仅任务识别 · ${triageLabel || '未选择'}`
     : `${triageLabel || `${preset.name} · ${model.model || '未选择模型'}`}`;
-  const splitStatusHint = !modelConfig.triageReady
-    ? '任务识别模型未就绪'
-    : modelConfig.analyzeEnabled && !modelConfig.analyzeReady
-      ? '任务分析模型未就绪（请检查 API Key 或地址）'
+  const slotMissingReason = (slot: { providerId: string; model: string } | null | undefined): string | null => {
+    if (modelConfig.providers.length === 0) return '服务商未配置';
+    if (!slot || !slot.model.trim()) return '未选择模型';
+    const prov = modelConfig.providers.find((p) => p.id === slot.providerId);
+    if (!prov) return '服务商未配置';
+    return modelMissingReason({
+      baseUrl: prov.baseUrl,
+      model: slot.model,
+      hasKey: prov.hasKey,
+      requiresKey: prov.requiresKey,
+    });
+  };
+  const triageMissing = !modelConfig.triageReady
+    ? (slotMissingReason(modelConfig.allocation.triage) ?? '未就绪')
+    : null;
+  const analyzeMissing =
+    modelConfig.analyzeEnabled && !modelConfig.analyzeReady
+      ? (slotMissingReason(modelConfig.allocation.analyze) ?? '未就绪')
+      : null;
+  const splitStatusHint = triageMissing
+    ? `任务识别${triageMissing}`
+    : analyzeMissing
+      ? `任务分析${analyzeMissing}`
       : '';
+  const unifiedMissingReason = !engineReady
+    ? (slotMissingReason(modelConfig.allocation.unified) ?? '模型未就绪')
+    : null;
+  const unifiedPrefix = triageLabel || (model.model ? `${preset.name} · ${model.model}` : preset.name);
   const engineTitle = modelConfig.allocation.advancedSplit
     ? `任务识别：${triageLabel || '未配置'} | 任务分析：${analyzeLabel || '未配置'}${splitStatusHint ? ` · ${splitStatusHint}` : ''} · 点击配置模型`
-    : `${triageLabel || `${preset.name} · ${model.model || '未选择模型'}`}${engineReady ? '' : ' · 未配置 API Key'} · 点击配置模型`;
+    : `${unifiedPrefix}${unifiedMissingReason ? ` · ${unifiedMissingReason}` : ''} · 点击配置模型`;
 
   const handleClose = async () => {
     try {

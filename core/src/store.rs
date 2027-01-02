@@ -1399,9 +1399,9 @@ impl AppStore {
             if let Some(conflict_name) = conflict {
                 let label = conflict_name.trim();
                 return Err(CoreError::msg(if label.is_empty() {
-                    "目标会话已存在另一条关联规则，请直接编辑原规则或选择其他会话".to_string()
+                    "目标会话已存在另一条会话关联，请直接编辑原关联或选择其他会话".to_string()
                 } else {
-                    format!("会话「{label}」已存在关联规则，请直接编辑原规则或选择其他会话")
+                    format!("会话「{label}」已存在会话关联，请直接编辑原关联或选择其他会话")
                 }));
             }
             let fallback_mode = if old.kind == "group" {
@@ -5298,7 +5298,7 @@ mod tests {
             })
             .expect_err("编辑冲突必须返回友好中文错误而非原始 UNIQUE 报错");
         let msg = err.to_string();
-        assert!(msg.contains("群B") && msg.contains("已存在关联规则"), "msg={msg}");
+        assert!(msg.contains("群B") && msg.contains("已存在会话关联"), "msg={msg}");
     }
 
     #[test]

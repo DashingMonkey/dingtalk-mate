@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, FolderOpen, Search } from 'lucide-react';
 import { rpc } from '../bridge';
+import { canFallbackProjects } from '../lib';
 import { useApp } from '../state';
 import type { Todo } from '../../shared/api';
 import { ScrollArea } from './ScrollArea';
@@ -21,6 +22,7 @@ export function ProjectPicker({
   onProjectsReassigned?: () => void;
 }) {
   const projects = useApp((s) => s.projects);
+  const settings = useApp((s) => s.settings);
   const setTodoProjects = useApp((s) => s.setTodoProjects);
   const toast = useApp((s) => s.toast);
 
@@ -286,7 +288,11 @@ export function ProjectPicker({
 
             <div className="proj-popover-foot">
               <span className="proj-popover-hint">
-                {selected.length === 0 ? '不关联项目（纯对话分析）' : `已选 ${selected.length} 个项目`}
+                {selected.length === 0
+                  ? canFallbackProjects(settings, projects)
+                    ? '不指定项目（按需匹配项目库）'
+                    : '不关联项目（纯对话分析）'
+                  : `已选 ${selected.length} 个项目`}
               </span>
               <div style={{ display: 'flex', gap: 6 }}>
                 <button type="button" className="btn sm ghost" disabled={saving} onClick={() => setOpen(false)}>

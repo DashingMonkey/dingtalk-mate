@@ -58,7 +58,7 @@ export function ProjectsPage() {
     try {
       confirmed = await confirmDialog({
         title: '删除项目',
-        message: `确定要删除项目「${p.name}」吗？相关联规则中的该项目引用也将被移除。`,
+        message: `确定要删除项目「${p.name}」吗？会话关联与进行中任务中的该项目引用也将被移除。`,
         confirmLabel: '删除',
         tone: 'danger',
       });
@@ -239,11 +239,11 @@ export function ProjectsPage() {
             className="modal"
             role="dialog"
             aria-modal="true"
-            aria-label={form.id ? '编辑项目资产' : '新增项目资产'}
+            aria-label={form.id ? '编辑项目' : '新增项目'}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <div className="modal-head">
-              <h3>{form.id ? '编辑项目资产' : '新增项目资产'}</h3>
+              <h3>{form.id ? '编辑项目' : '新增项目'}</h3>
               <button
                 type="button"
                 className="win-btn"

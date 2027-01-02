@@ -1,4 +1,14 @@
-import type { Accent, ModelInfo, TaskIntent, ThinkingMode, Todo, TodoStatus, Trigger } from '../shared/api';
+import type {
+  Accent,
+  ModelInfo,
+  Project,
+  Settings,
+  TaskIntent,
+  ThinkingMode,
+  Todo,
+  TodoStatus,
+  Trigger,
+} from '../shared/api';
 
 /** 与后端 model::is_loopback_base_url 同源：严格校验 http/https 协议并按 URL host 判定回环地址（localhost / 127.x / [::1]）。 */
 export function isLoopbackBaseUrl(raw?: string | null): boolean {
@@ -17,10 +27,36 @@ export function isLoopbackBaseUrl(raw?: string | null): boolean {
   }
 }
 
+/** 返回模型未就绪的具体缺失原因；就绪时返回 null。与 `isModelReady` 判定口径保持一致。 */
+export function modelMissingReason(
+  model: Pick<ModelInfo, 'baseUrl' | 'model' | 'hasKey' | 'requiresKey'> | null | undefined,
+): string | null {
+  if (!model || !model.model.trim()) return '未选择模型';
+  if (!model.baseUrl.trim()) return '未配置 Base URL';
+  const requiresKey = model.requiresKey ?? !isLoopbackBaseUrl(model.baseUrl);
+  if (requiresKey && !model.hasKey) return '未配置 API Key';
+  return null;
+}
+
 /** 判断模型配置是否就绪（API 地址、模型名非空，且非本机回环时已保存 API Key）。 */
 export function isModelReady(model: Pick<ModelInfo, 'baseUrl' | 'model' | 'hasKey' | 'requiresKey'>): boolean {
-  const requiresKey = model.requiresKey ?? !isLoopbackBaseUrl(model.baseUrl);
-  return Boolean(model.baseUrl.trim() && model.model.trim()) && (!requiresKey || model.hasKey);
+  return modelMissingReason(model) === null;
+}
+
+/** 当前是否允许且能够按需查阅全量项目库（已开启兜底且至少登记了 1 个本地项目）。 */
+export function canFallbackProjects(
+  settings: Pick<Settings, 'fallbackAllProjects'>,
+  projects: readonly Pick<Project, 'id'>[],
+): boolean {
+  return settings.fallbackAllProjects && projects.length > 0;
+}
+
+/** 任务是否关联了至少一个当前仍存在的本地项目。 */
+export function todoHasLinkedProject(
+  todo: Pick<Todo, 'projectIds'>,
+  projects: readonly Pick<Project, 'id'>[],
+): boolean {
+  return todo.projectIds.some((pid) => projects.some((p) => p.id === pid));
 }
 
 /** 与后端 service::same_api_origin 同源：比较两个 API Base URL 是否属于同一来源（协议 + 主机 + 有效端口）。 */

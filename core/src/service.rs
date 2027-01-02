@@ -2031,7 +2031,7 @@ impl Service {
             (
                 String::new(),
                 "unassigned",
-                "已清空关联项目，将基于对话上下文进行分析".to_string(),
+                "已手动清空关联项目".to_string(),
             )
         } else {
             let names: Vec<&str> = matched.iter().map(|p| p.name.as_str()).collect();

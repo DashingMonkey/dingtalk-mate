@@ -662,7 +662,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
               x.targetId === input.targetId,
           );
           if (conflict) {
-            throw new Error(`会话「${conflict.targetName}」已存在关联规则，请直接编辑原规则或选择其他会话`);
+            throw new Error(`会话「${conflict.targetName}」已存在会话关联，请直接编辑原关联或选择其他会话`);
           }
           const autoProjectIds = (input.projectIds ?? []).filter((pid) => (old.autoProjectIds ?? []).includes(pid));
           state.bindings[idx] = {
@@ -721,7 +721,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       const enabled = Boolean(p.enabled);
       const item = requireItem(
         state.bindings.find((x) => x.id === id),
-        '关联规则',
+        '会话关联',
       );
       item.enabled = enabled;
       item.updatedAt = Date.now();
@@ -776,7 +776,7 @@ export async function mockRpc<T>(method: RpcMethod, params: unknown = {}): Promi
       todo.routingReason =
         matched.length > 0
           ? `已手动改派关联项目：${matched.map((proj) => proj.name).join('、')}`
-          : '已清空关联项目，将基于对话上下文进行分析';
+          : '已手动清空关联项目';
       if (!['done', 'voided', 'ignored', 'captured'].includes(todo.status)) {
         todo.status = 'stopped';
         todo.error = null;

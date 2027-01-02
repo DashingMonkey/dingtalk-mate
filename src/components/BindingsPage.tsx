@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Link2, Pencil, RefreshCw, Search, Trash2, User, Users, X } from 'lucide-react';
+import { canFallbackProjects } from '../lib';
 import { useApp } from '../state';
 import type { Binding, BindingKind, BindingSaveInput, ConversationInfo, GroupTriggerMode } from '../../shared/api';
 import { ConversationPickerModal, conversationOptionKey, conversationSource } from './ConversationPickerModal';
@@ -124,6 +125,7 @@ export function BindingsPage() {
   const deleteBinding = useApp((s) => s.deleteBinding);
   const toggleBinding = useApp((s) => s.toggleBinding);
   const toast = useApp((s) => s.toast);
+  const allowFallbackProjects = canFallbackProjects(settings, projects);
 
   // 独立会话选择弹窗状态
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -291,7 +293,7 @@ export function BindingsPage() {
       if (form.id) {
         const conflict = findExistingBindingForTarget(first, bindings);
         if (conflict && conflict.id !== form.id) {
-          toast(`「${conflict.targetName || first.targetName}」已存在关联规则，如需调整请直接编辑原规则`, 'warning');
+          toast(`「${conflict.targetName || first.targetName}」已存在会话关联，如需调整请直接编辑原关联`, 'warning');
           return;
         }
       }
@@ -431,8 +433,8 @@ export function BindingsPage() {
     let confirmed = false;
     try {
       confirmed = await confirmDialog({
-        title: '删除关联规则',
-        message: `确定要删除「${binding.targetName}」的关联规则吗？`,
+        title: '删除会话关联',
+        message: `确定要删除「${binding.targetName}」的会话关联吗？`,
         confirmLabel: '删除',
         tone: 'danger',
       });
@@ -607,15 +609,15 @@ export function BindingsPage() {
               <span
                 key={p.id}
                 className={`proj-pill${isAuto ? ' auto' : ''}`}
-                title={isAuto ? `${p.name}（复制答案时自动关联，点击 × 移除）` : p.name}
+                title={isAuto ? `${p.name}（复制答案时快捷添加，点击 × 移除）` : p.name}
               >
                 <span className="binding-pill-label">{p.name}</span>
                 {isAuto && (
                   <button
                     type="button"
                     className="proj-pill-remove"
-                    title="移除该自动关联"
-                    aria-label={`移除自动关联项目 ${p.name}`}
+                    title="移除该快捷关联"
+                    aria-label={`移除快捷关联项目 ${p.name}`}
                     disabled={busyBindingIds.has(b.id)}
                     onClick={() => void removeAutoProject(b.id, p.id)}
                   >
@@ -636,7 +638,9 @@ export function BindingsPage() {
             </button>
           )}
           {boundProjects.length === 0 && (
-            <span className="field-hint">{b.projectIds.length === 0 ? '不限定项目' : '未绑定有效项目'}</span>
+            <span className="field-hint">
+              {b.projectIds.length === 0 ? (allowFallbackProjects ? '按需匹配项目库' : '仅对话分析') : '未绑定有效项目'}
+            </span>
           )}
           {b.hint && (
             <span className="binding-hint-tip">
@@ -741,7 +745,7 @@ export function BindingsPage() {
               <span className="binding-policy-title">仅监听已关联会话</span>
               <span className="binding-policy-sub">
                 {!isWhitelistMode
-                  ? '未在下方配置的会话按默认规则触发（群聊 @我 · 单聊全部）'
+                  ? '未配置或未启用的会话按默认规则触发（群聊 @我 · 单聊全部）'
                   : isWhitelistEmpty
                     ? '当前没有已启用的关联会话，将不会识别新任务，请在下方新增或开启会话'
                     : `仅监听下方 ${enabledCount} 个已启用的会话，其余会话不再新建任务`}
@@ -1005,7 +1009,7 @@ export function BindingsPage() {
                               )}
                               {showNick && <span className="binding-selected-meta">{cleanNick}</span>}
                               {willMerge && (
-                                <span className="binding-selected-merge" title="该会话已有规则，保存时将合并关联项目">
+                                <span className="binding-selected-merge" title="该会话已有关联，保存时将合并关联项目">
                                   将合并
                                 </span>
                               )}
@@ -1080,11 +1084,19 @@ export function BindingsPage() {
                 <label className="field-label">
                   <span>
                     关联项目
-                    <span className="field-label-opt">（可选，留空表示不限定项目）</span>
+                    <span className="field-label-opt">
+                      {settings.fallbackAllProjects
+                        ? '（可选，留空则按需匹配全量项目库）'
+                        : '（可选，留空则仅基于对话分析，不查本地项目）'}
+                    </span>
                   </span>
                 </label>
                 {projects.length === 0 ? (
-                  <div className="field-hint">暂未添加本地项目，保存后将不限定项目</div>
+                  <div className="field-hint">
+                    {settings.fallbackAllProjects
+                      ? '暂未添加本地项目，保存后将仅基于对话分析（添加项目后可按需匹配）'
+                      : '暂未添加本地项目，保存后将仅基于对话分析'}
+                  </div>
                 ) : (
                   <div className="project-check-grid">
                     {projects.map((p) => {
@@ -1120,7 +1132,7 @@ export function BindingsPage() {
                 />
                 {isBatchForm && batchMergeCount > 0 && (
                   <div className="field-hint">
-                    已选会话中包含 {batchMergeCount} 条已有规则：专属提示词留空将保留原值，填写则统一覆盖
+                    已选会话中包含 {batchMergeCount} 条已有关联：专属提示词留空将保留原值，填写则统一覆盖
                     {hasGroupInForm ? '；未切换群聊触发时机则保留原设置' : ''}。
                   </div>
                 )}

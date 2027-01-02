@@ -166,7 +166,7 @@ export function ConversationPickerModal({
   allowBatch = true,
   initialBatchMode = false,
   initialSelectedKeys,
-  confirmLabel = '下一步：选择项目',
+  confirmLabel = '下一步：配置关联',
   onClose,
   onConfirm,
   onManualFallback,
@@ -549,7 +549,7 @@ export function ConversationPickerModal({
         aria-label={isGroup ? '选择群聊' : '选择单聊'}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {/* 顶栏：群聊 / 单聊一键切换 + 触发说明 */}
+        {/* 顶栏：群聊 / 单聊一键切换 */}
         <div className="modal-head conv-picker-head">
           <div className="conv-picker-head-left">
             <Segmented<BindingKind>
@@ -560,7 +560,6 @@ export function ConversationPickerModal({
                 { value: 'direct', label: '单聊', count: directCount },
               ]}
             />
-            <span className="conv-picker-trigger-hint">{isGroup ? '@我时触发分析' : '发消息即触发分析'}</span>
           </div>
           <button type="button" className="win-btn" aria-label="关闭会话选择器" onClick={onClose}>
             <X size={15} />
@@ -625,7 +624,7 @@ export function ConversationPickerModal({
             </div>
 
             {allowBatch && (
-              <label className="conv-picker-chip-check" title="开启后可一次勾选多个会话批量绑定同一批项目">
+              <label className="conv-picker-chip-check" title="开启后可一次勾选多个会话批量配置关联">
                 <input type="checkbox" checked={batchMode} onChange={(e) => handleToggleBatch(e.target.checked)} />
                 <span>批量多选</span>
               </label>
@@ -800,7 +799,7 @@ export function ConversationPickerModal({
               取消
             </button>
             <button type="button" className="btn primary" disabled={selectedCount === 0} onClick={handleConfirmClick}>
-              {batchMode && selectedCount > 0 ? `下一步：批量绑定 (${selectedCount})` : confirmLabel}
+              {batchMode && selectedCount > 0 ? `下一步：批量配置 (${selectedCount})` : confirmLabel}
             </button>
           </div>
         </div>

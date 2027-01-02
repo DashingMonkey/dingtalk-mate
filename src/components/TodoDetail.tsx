@@ -22,6 +22,7 @@ import {
 import { isTauriRuntime, rpc } from '../bridge';
 import {
   INTENT_META,
+  canFallbackProjects,
   formatDateTime,
   formatDuration,
   formatRelativeTime,
@@ -29,6 +30,7 @@ import {
   isActiveStatus,
   isRunningStatus,
   sourceLabel,
+  todoHasLinkedProject,
   triggerLabel,
 } from '../lib';
 import { type DraftSaveOutcome, registerActiveDraftFlusher, saveDraftOutcome, useApp } from '../state';
@@ -45,6 +47,60 @@ import { TokenUsagePill } from './TokenUsagePill';
 
 const REPLY_DEFAULT_MIN_HEIGHT = 220;
 const REPLY_AUTO_MAX_HEIGHT = 440;
+const ANALYZE_DISABLED_TIP = '当前未启用任务分析模型，请先在「设置 → 模型服务」中选择分析模型';
+
+function getReplyPlaceholder(opts: {
+  running: boolean;
+  status: Todo['status'];
+  neverAnalyzed: boolean;
+  analyzeEnabled: boolean;
+}): string {
+  if (opts.running) return '正在生成回复...';
+  if (opts.status === 'captured') {
+    return opts.analyzeEnabled
+      ? '当前未自动分析，可直接跟进并在上方标记完成，或点击「开始分析」'
+      : '当前未启用任务分析模型（仅生成任务），可直接跟进并标记完成，或在「设置 → 模型服务」启用分析';
+  }
+  if (opts.status === 'stopped') {
+    if (opts.neverAnalyzed) {
+      return opts.analyzeEnabled
+        ? '可选择关联项目或直接点击「开始分析」'
+        : '当前未启用任务分析模型，可直接跟进并在上方标记完成';
+    }
+    return opts.analyzeEnabled
+      ? '分析已停止，点击「重新分析」'
+      : '分析已停止，可在「设置 → 模型服务」启用分析模型后重试';
+  }
+  return '可微调回复内容，失焦自动保存';
+}
+
+function getEmptyReportHint(opts: {
+  running: boolean;
+  status: Todo['status'];
+  neverAnalyzed: boolean;
+  analyzeEnabled: boolean;
+  canAccessProjects: boolean;
+}): string {
+  if (opts.running) {
+    return opts.canAccessProjects ? '正在分析上下文与关联资料...' : '正在分析对话上下文...';
+  }
+  if (opts.status === 'captured') {
+    return opts.analyzeEnabled
+      ? '尚未运行任务分析，可直接处理并在上方标记完成，或点击「开始分析」。'
+      : '当前未启用任务分析模型（仅生成任务），可直接处理并在上方标记完成，或前往「设置 → 模型服务」启用分析模型。';
+  }
+  if (opts.status === 'stopped') {
+    if (opts.neverAnalyzed) {
+      return opts.analyzeEnabled
+        ? '尚未运行任务分析，点击「开始分析」继续。'
+        : '尚未运行任务分析，可在「设置 → 模型服务」启用分析模型后继续。';
+    }
+    return opts.analyzeEnabled
+      ? '分析已停止，点击「重新分析」继续。'
+      : '分析已停止，可在「设置 → 模型服务」启用分析模型后重新分析。';
+  }
+  return '暂无分析报告。';
+}
 
 export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const copyText = useApp((s) => s.copyText);
@@ -54,6 +110,9 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
   const recheckTodo = useApp((s) => s.recheckTodo);
   const deleteTodo = useApp((s) => s.deleteTodo);
   const auditEnabled = useApp((s) => s.settings.auditEnabled);
+  const settings = useApp((s) => s.settings);
+  const projects = useApp((s) => s.projects);
+  const analyzeEnabled = useApp((s) => s.modelConfig.analyzeEnabled);
   const exportingTasks = useApp((s) => s.exportingTasks);
   const toast = useApp((s) => s.toast);
 
@@ -520,6 +579,7 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
     Boolean(todo.durationMs) ||
     (todo.status === 'done' && Boolean(todo.completedAt));
   const neverAnalyzed = !todo.reportMd && !todo.replyDraft && (todo.status === 'captured' || todo.status === 'stopped');
+  const canAccessProjects = todoHasLinkedProject(todo, projects) || canFallbackProjects(settings, projects);
   const actionDisabled = busy || Boolean(exportingMode) || exportingTasks;
 
   return (
@@ -581,21 +641,29 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
             </button>
           )}
           {!running && (
-            <button
-              type="button"
-              className="btn sm"
-              data-skip-draft-blur="true"
-              disabled={actionDisabled}
-              onClick={handleRecheck}
-              title={
-                neverAnalyzed
-                  ? '调用任务分析模型，基于关联项目或对话上下文生成分析与建议回复'
-                  : '基于当前关联项目与最新讨论时间线重新分析并生成回复'
-              }
+            <span
+              style={{ display: 'inline-flex', cursor: !analyzeEnabled ? 'not-allowed' : undefined }}
+              title={!analyzeEnabled ? ANALYZE_DISABLED_TIP : undefined}
             >
-              <RotateCcw size={13} />
-              {neverAnalyzed ? '开始分析' : '重新分析'}
-            </button>
+              <button
+                type="button"
+                className="btn sm"
+                data-skip-draft-blur="true"
+                disabled={actionDisabled || !analyzeEnabled}
+                style={!analyzeEnabled ? { pointerEvents: 'none' } : undefined}
+                onClick={handleRecheck}
+                title={
+                  analyzeEnabled
+                    ? neverAnalyzed
+                      ? '调用任务分析模型，基于关联项目或对话上下文生成分析与建议回复'
+                      : '基于当前关联项目与最新讨论时间线重新分析并生成回复'
+                    : undefined
+                }
+              >
+                <RotateCcw size={13} />
+                {neverAnalyzed ? '开始分析' : '重新分析'}
+              </button>
+            </span>
           )}
 
           <div className="detail-more-wrap" ref={moreWrapRef}>
@@ -865,17 +933,12 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
               if (nextTarget?.closest?.('[data-skip-draft-blur="true"]')) return;
               void flushDraft();
             }}
-            placeholder={
-              running
-                ? '正在生成回复...'
-                : todo.status === 'captured'
-                  ? '当前未自动分析，可直接跟进并在上方标记完成，或点击「开始分析」'
-                  : todo.status === 'stopped'
-                    ? neverAnalyzed
-                      ? '可选择关联项目或直接点击「开始分析」'
-                      : '分析已停止，点击「重新分析」'
-                    : '可微调回复内容，失焦自动保存'
-            }
+            placeholder={getReplyPlaceholder({
+              running,
+              status: todo.status,
+              neverAnalyzed,
+              analyzeEnabled,
+            })}
           />
 
           {todo.copiedAt && (
@@ -975,15 +1038,13 @@ export function TodoDetail({ todo, nowMs }: { todo: Todo; nowMs?: number }) {
                 <MarkdownText text={todo.reportMd} />
               ) : (
                 <p style={{ margin: 0, color: 'var(--text-3)', fontSize: 12.5 }}>
-                  {running
-                    ? '正在分析上下文与关联资料...'
-                    : todo.status === 'captured'
-                      ? '尚未运行任务分析，可直接处理并在上方标记完成，或点击「开始分析」。'
-                      : todo.status === 'stopped'
-                        ? neverAnalyzed
-                          ? '尚未运行任务分析，点击「开始分析」继续。'
-                          : '分析已停止，点击「重新分析」继续。'
-                        : '暂无分析报告。'}
+                  {getEmptyReportHint({
+                    running,
+                    status: todo.status,
+                    neverAnalyzed,
+                    analyzeEnabled,
+                    canAccessProjects,
+                  })}
                 </p>
               )}
 
