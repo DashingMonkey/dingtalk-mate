@@ -923,12 +923,15 @@ dialog.confirm-dialog.is-closing::backdrop {
   border: none;
   background: transparent;
   color: var(--text-2);
-  padding: 4px 10px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: 7px;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   transition:
     background 0.15s,
@@ -940,10 +943,17 @@ dialog.confirm-dialog.is-closing::backdrop {
   box-shadow: var(--shadow-sm);
 }
 .segmented .seg-count {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--bg-subtle);
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text-2);
 }
 .segmented button.active .seg-count {

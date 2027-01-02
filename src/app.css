@@ -243,6 +243,18 @@
   flex-direction: column;
   gap: 8px;
 }
+.desk-list-header .segmented {
+  display: flex;
+  width: 100%;
+}
+.desk-list-header .segmented button {
+  flex: 1;
+  min-width: 0;
+  justify-content: center;
+  padding: 0 6px;
+  gap: 4px;
+  white-space: nowrap;
+}
 .desk-search-row {
   display: flex;
   align-items: center;
